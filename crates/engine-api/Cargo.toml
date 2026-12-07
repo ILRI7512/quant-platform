@@ -1,0 +1,18 @@
+[package]
+name = "quant-engine-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Transport-agnostic application layer of the Quant Platform core engine"
+
+[dependencies]
+quant-engine.workspace = true
+tokio = { workspace = true }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

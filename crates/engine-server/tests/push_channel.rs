@@ -1,0 +1,590 @@
+// Tests assert with `unwrap`/`expect`/`panic!` on purpose: a failing check
+// must abort the test, and the panic message is the report.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+//! WebSocket push-channel interface tests.
+//!
+//! Every test talks to a real engine over a real TCP socket using the same
+//! protobuf frames a browser will send, so the handshake, the subscription
+//! filter and the shutdown sequence are exercised end to end rather than
+//! through a mock.
+
+mod common;
+
+use std::time::Duration;
+
+use common::TestEngine;
+use futures_util::{SinkExt, StreamExt};
+use prost::Message;
+use quant_engine_api::RequestContext;
+use quant_proto::v1::common as pb_common;
+use quant_proto::v1::events as pb_events;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+/// Connection to the push channel.
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a connection to the push channel.
+async fn connect(engine: &TestEngine) -> Socket {
+    let (socket, _response) = tokio_tungstenite::connect_async(engine.push_url())
+        .await
+        .expect("the push channel must accept the connection");
+    socket
+}
+
+/// Sends one protobuf message as a binary frame.
+async fn send(socket: &mut Socket, message: pb_events::ClientMessage) {
+    socket
+        .send(WsMessage::Binary(message.encode_to_vec().into()))
+        .await
+        .expect("frame must be sent");
+}
+
+/// Receives the next binary frame, skipping the transport's own control frames.
+///
+/// Returns `None` when the server closes the connection or the read fails.
+async fn next_binary(socket: &mut Socket) -> Option<pb_events::ServerMessage> {
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("the server must answer within 5s")
+            .expect("the socket must not fail") // transport error
+            .expect("the frame must be valid");
+        match frame {
+            WsMessage::Binary(bytes) => {
+                return Some(
+                    <pb_events::ServerMessage as Message>::decode(&bytes[..])
+                        .expect("every frame must decode"),
+                );
+            }
+            WsMessage::Close(_) => return None,
+            // Ping/Pong/Text are not part of the application protocol.
+            _ => continue,
+        }
+    }
+}
+
+/// Sends `Hello` and returns the `Welcome` body.
+async fn handshake(socket: &mut Socket, subscribe: Vec<pb_events::Channel>) -> pb_events::Welcome {
+    send(
+        socket,
+        pb_events::ClientMessage {
+            request_id: "hello-1".to_owned(),
+            body: Some(pb_events::client_message::Body::Hello(pb_events::Hello {
+                protocol: Some(pb_common::ProtocolVersion { major: 1, minor: 0 }),
+                client: "integration-test/1.0".to_owned(),
+                subscribe: subscribe.iter().map(|c| *c as i32).collect(),
+                resume_after: 0,
+            })),
+        },
+    )
+    .await;
+
+    match next_binary(socket).await.expect("a Welcome is required").body {
+        Some(pb_events::server_message::Body::Welcome(welcome)) => welcome,
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+}
+
+/// Sends `Hello` resuming after `resume_after` and returns the `Welcome` body.
+async fn handshake_resuming(
+    socket: &mut Socket,
+    subscribe: Vec<pb_events::Channel>,
+    resume_after: u64,
+) -> pb_events::Welcome {
+    send(
+        socket,
+        pb_events::ClientMessage {
+            request_id: "hello-2".to_owned(),
+            body: Some(pb_events::client_message::Body::Hello(pb_events::Hello {
+                protocol: Some(pb_common::ProtocolVersion { major: 1, minor: 0 }),
+                client: "integration-test/1.0".to_owned(),
+                subscribe: subscribe.iter().map(|c| *c as i32).collect(),
+                resume_after,
+            })),
+        },
+    )
+    .await;
+
+    match next_binary(socket).await.expect("a Welcome is required").body {
+        Some(pb_events::server_message::Body::Welcome(welcome)) => welcome,
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+}
+
+/// Drains frames until a log record with `message` arrives, or gives up.
+async fn wait_for_log(socket: &mut Socket, message: &str) -> bool {
+    for _ in 0..20 {
+        match next_binary(socket).await {
+            Some(frame) => {
+                if let Some(pb_events::server_message::Body::Log(log)) = frame.body {
+                    if log.message == message {
+                        return true;
+                    }
+                }
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Sends a `Subscribe` for one channel and returns the sequence of the `Ack`.
+async fn subscribe(socket: &mut Socket, channel: pb_events::Channel) {
+    send(
+        socket,
+        pb_events::ClientMessage {
+            request_id: "sub-1".to_owned(),
+            body: Some(pb_events::client_message::Body::Subscribe(
+                pb_events::Subscribe {
+                    channels: vec![channel as i32],
+                },
+            )),
+        },
+    )
+    .await;
+
+    let ack = next_binary(socket).await.expect("an Ack is required");
+    match ack.body {
+        Some(pb_events::server_message::Body::Ack(ack)) => {
+            assert!(ack.accepted, "the subscription must be accepted");
+            assert_eq!(ack.request_id, "sub-1");
+        }
+        other => panic!("expected an Ack, got {other:?}"),
+    }
+}
+
+/// Correlation context for events a test publishes itself.
+fn context() -> RequestContext {
+    RequestContext::new(Some("req-it-1".to_owned()), "integration-test/1.0")
+        .expect("a named client and a request id are always valid")
+}
+
+#[tokio::test]
+async fn hello_negotiates_a_session() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+
+    let welcome = handshake(&mut socket, vec![pb_events::Channel::System]).await;
+
+    assert!(
+        !welcome.connection_id.is_empty(),
+        "a connection id is what makes server logs correlatable"
+    );
+    assert_eq!(
+        welcome.channels,
+        vec![pb_events::Channel::System as i32],
+        "the server echoes the channels it granted"
+    );
+    assert!(!welcome.resync_required, "a fresh session needs no resync");
+    assert_eq!(
+        welcome.protocol.expect("the revision is always echoed").major,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_connection_must_start_with_hello() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+
+    send(
+        &mut socket,
+        pb_events::ClientMessage {
+            request_id: "bad-1".to_owned(),
+            body: Some(pb_events::client_message::Body::Ping(pb_events::Ping {})),
+        },
+    )
+    .await;
+
+    // A Ping first is a protocol violation; the server must say so rather than
+    // silently treating it as a session.
+    let message = next_binary(&mut socket).await;
+    match message.map(|m| m.body) {
+        Some(Some(pb_events::server_message::Body::GoingAway(reason))) => {
+            assert_eq!(
+                reason.reason,
+                pb_events::CloseReason::ProtocolError as i32,
+                "the client is told why the connection is ending"
+            );
+        }
+        None => panic!("the server closed without explaining why"),
+        other => panic!("expected GoingAway, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ping_is_answered_with_pong_echoing_the_request_id() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    handshake(&mut socket, vec![pb_events::Channel::System]).await;
+
+    send(
+        &mut socket,
+        pb_events::ClientMessage {
+            request_id: "ping-1".to_owned(),
+            body: Some(pb_events::client_message::Body::Ping(pb_events::Ping {})),
+        },
+    )
+    .await;
+
+    let message = next_binary(&mut socket).await.expect("a Pong is required");
+    assert_eq!(
+        message.request_id, "ping-1",
+        "the correlation id must come back untouched"
+    );
+    assert!(matches!(
+        message.body,
+        Some(pb_events::server_message::Body::Pong(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_published_event_reaches_a_subscribed_client() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    handshake(&mut socket, vec![pb_events::Channel::Log]).await;
+
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "hello");
+
+    let mut record = None;
+    for _ in 0..10 {
+        match next_binary(&mut socket).await {
+            Some(message) => {
+                if let Some(pb_events::server_message::Body::Log(log)) = message.body {
+                    record = Some(log);
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+
+    let record = record.expect("a subscribed client must receive the log record");
+    assert_eq!(record.message, "hello");
+    assert_eq!(record.target, "integration-test");
+}
+
+#[tokio::test]
+async fn an_unsubscribed_channel_is_filtered_out() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    // System only: log records must not be delivered.
+    handshake(&mut socket, vec![pb_events::Channel::System]).await;
+
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "must-not-arrive");
+
+    let outcome = tokio::time::timeout(Duration::from_millis(300), async {
+        while let Some(message) = next_binary(&mut socket).await {
+            if matches!(
+                message.body,
+                Some(pb_events::server_message::Body::Log(_))
+            ) {
+                return;
+            }
+        }
+    })
+    .await;
+
+    assert!(
+        outcome.is_err(),
+        "a log record must not reach a client that never subscribed to logs"
+    );
+}
+
+#[tokio::test]
+async fn a_subscription_takes_effect_after_the_acknowledgement() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    handshake(&mut socket, vec![pb_events::Channel::System]).await;
+
+    subscribe(&mut socket, pb_events::Channel::Log).await;
+
+    engine
+        .app
+        .events()
+        .log(&context(), "warn", "integration-test", "after-subscribe");
+
+    let mut delivered = false;
+    for _ in 0..10 {
+        match next_binary(&mut socket).await {
+            Some(message) => {
+                if let Some(pb_events::server_message::Body::Log(log)) = message.body {
+                    assert_eq!(log.message, "after-subscribe");
+                    delivered = true;
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    assert!(delivered, "the channel must be live once subscribed");
+}
+
+#[tokio::test]
+async fn a_reconnecting_client_receives_the_same_frames_and_can_continue() {
+    let engine = TestEngine::start().await;
+
+    let mut first = connect(&engine).await;
+    handshake(&mut first, vec![pb_events::Channel::Log]).await;
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "before-drop");
+
+    let mut before_drop = Vec::new();
+    for _ in 0..10 {
+        if let Some(message) = next_binary(&mut first).await {
+            let is_log = matches!(
+                message.body,
+                Some(pb_events::server_message::Body::Log(_))
+            );
+            before_drop.push(message);
+            if is_log {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(
+        before_drop
+            .iter()
+            .any(|m| matches!(m.body, Some(pb_events::server_message::Body::Log(_)))),
+        "the first session must have received its log record"
+    );
+
+    // Dropping the socket is what a network failure looks like to the server.
+    drop(first);
+
+    // The client reconnects with the same logical identity and subscribes to
+    // the same channel again; the platform must keep working, not carry state
+    // from the dead session.
+    let mut second = connect(&engine).await;
+    let welcome = handshake(&mut second, vec![pb_events::Channel::Log]).await;
+    assert!(
+        !welcome.connection_id.is_empty(),
+        "the new session gets its own id"
+    );
+
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "after-reconnect");
+
+    let mut delivered = false;
+    for _ in 0..10 {
+        match next_binary(&mut second).await {
+            Some(message) => {
+                if let Some(pb_events::server_message::Body::Log(log)) = message.body {
+                    if log.message == "after-reconnect" {
+                        delivered = true;
+                        break;
+                    }
+                }
+            }
+            None => break,
+        }
+    }
+    assert!(
+        delivered,
+        "the reconnected session must receive new events"
+    );
+}
+
+#[tokio::test]
+async fn a_server_shutdown_sends_going_away_before_closing() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    handshake(&mut socket, vec![pb_events::Channel::System]).await;
+
+    engine.shutdown_push_channel();
+
+    let mut saw_going_away = false;
+    while let Ok(Some(message)) =
+        tokio::time::timeout(Duration::from_secs(2), next_binary(&mut socket)).await
+    {
+        if let Some(pb_events::server_message::Body::GoingAway(away)) = message.body {
+            assert_eq!(away.reason, pb_events::CloseReason::Shutdown as i32);
+            assert!(!away.message.is_empty(), "the reason must be readable");
+            saw_going_away = true;
+        }
+    }
+
+    assert!(
+        saw_going_away,
+        "the server must announce a shutdown so the client can retry deliberately"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_connection_is_reaped() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    handshake(&mut socket, vec![pb_events::Channel::System]).await;
+
+    // The harness shortens the idle timeout to 600ms while the server pings
+    // every 150ms. A transport only answers a ping while it is being polled,
+    // so sleeping here is exactly what a frozen tab looks like to the server.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(WsMessage::Close(_))) | None => return true,
+                Some(Ok(_)) => continue,
+                Some(Err(_)) => return true,
+            }
+        }
+    })
+    .await;
+
+    assert!(
+        matches!(closed, Ok(true)),
+        "a silent client must eventually be disconnected"
+    );
+}
+
+#[tokio::test]
+async fn a_text_frame_is_rejected_as_a_protocol_violation() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    handshake(&mut socket, vec![pb_events::Channel::System]).await;
+
+    socket
+        .send(WsMessage::Text("not protobuf".into()))
+        .await
+        .expect("the frame must be sent");
+
+    // The server answers with GoingAway(PROTOCOL_ERROR); a bare close is also
+    // an acceptable refusal, but silence is not.
+    let mut saw_refusal = false;
+    while let Ok(Some(message)) =
+        tokio::time::timeout(Duration::from_secs(2), next_binary(&mut socket)).await
+    {
+        if let Some(pb_events::server_message::Body::GoingAway(away)) = message.body {
+            assert_eq!(away.reason, pb_events::CloseReason::ProtocolError as i32);
+            saw_refusal = true;
+        }
+    }
+    assert!(saw_refusal, "a text frame must be refused explicitly");
+}
+
+#[tokio::test]
+async fn a_reconnect_during_a_gap_replays_the_missed_events() {
+    // The regression this guards: with a per-session journal, a reconnecting
+    // client is told "up to date" because the new session's ring is empty, so
+    // every event published while it was away is silently lost. Retention has
+    // to span connections or the resume protocol is decorative.
+    let engine = TestEngine::start().await;
+
+    let mut first = connect(&engine).await;
+    handshake(&mut first, vec![pb_events::Channel::Log]).await;
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "seen-before-drop");
+    assert!(
+        wait_for_log(&mut first, "seen-before-drop").await,
+        "the first session must receive a live event"
+    );
+
+    // While no session is connected, the engine keeps working and keeps
+    // publishing. These are exactly the events a naive implementation drops.
+    drop(first);
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "missed-one");
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "missed-two");
+
+    let last_seen = 0;
+    let mut second = connect(&engine).await;
+    let welcome = handshake_resuming(&mut second, vec![pb_events::Channel::Log], last_seen).await;
+    assert!(
+        !welcome.resync_required,
+        "a gap inside the retention window is replayable, not a resync"
+    );
+
+    assert!(
+        wait_for_log(&mut second, "missed-one").await,
+        "the first event published during the gap must be replayed"
+    );
+    assert!(
+        wait_for_log(&mut second, "missed-two").await,
+        "the second event published during the gap must be replayed"
+    );
+}
+
+#[tokio::test]
+async fn a_resume_beyond_retention_asks_for_a_full_resync() {
+    let engine = TestEngine::start().await;
+
+    // Ask for a sequence far beyond anything this process will have, which is
+    // what a client whose journal was wiped by a server restart would send.
+    let mut socket = connect(&engine).await;
+    let welcome = handshake_resuming(&mut socket, vec![pb_events::Channel::Log], 1_000_000).await;
+    assert!(
+        welcome.resync_required,
+        "an unbridgeable gap must be reported so the client can refetch state"
+    );
+}
+
+#[tokio::test]
+async fn an_rpc_call_is_announced_on_the_log_channel() {
+    // Auditability is a stated requirement, and the log channel is the only
+    // surface a running client can watch. This checks the wiring end to end:
+    // a gRPC request on one port becomes a frame on the push channel, carrying
+    // the request id that lets an operator correlate the two.
+    let engine = TestEngine::start().await;
+
+    let mut socket = connect(&engine).await;
+    handshake(&mut socket, vec![pb_events::Channel::Log]).await;
+
+    let mut client = quant_proto::v1::system::system_service_client::SystemServiceClient::connect(
+        engine.endpoint(),
+    )
+    .await
+    .expect("the control plane must accept a gRPC client");
+
+    let mut request = tonic::Request::new(quant_proto::v1::system::GetHealthRequest::default());
+    request
+        .metadata_mut()
+        .insert("x-request-id", "audit-correlation-1".parse().expect("valid header"));
+    client
+        .get_health(request)
+        .await
+        .expect("GetHealth must succeed");
+
+    let mut audit = None;
+    for _ in 0..20 {
+        match next_binary(&mut socket).await {
+            Some(frame) => {
+                if let Some(pb_events::server_message::Body::Log(log)) = frame.body {
+                    if log.target == "rpc" && log.message.contains("GetHealth") {
+                        audit = Some(log);
+                        break;
+                    }
+                }
+            }
+            None => break,
+        }
+    }
+
+    let audit = audit.expect("an RPC must produce an audit record on the log channel");
+    assert_eq!(
+        audit.request_id, "audit-correlation-1",
+        "the audit record must carry the caller's request id"
+    );
+    assert_eq!(audit.level, "info");
+}

@@ -1,0 +1,33 @@
+# Quant Platform — integration-test configuration
+#
+# Identical to dev.toml except that the test harness always binds
+# 127.0.0.1:0 and reads the assigned port back. The port numbers below are
+# therefore never bound; they only satisfy the "distinct ports" invariant that
+# Configuration::validate checks.
+
+mode = "core"
+
+[server]
+host = "127.0.0.1"
+port = 50051
+allowed_origins = []
+max_message_bytes = 4194304
+
+[websocket]
+# Enabled so the integration suite exercises the push channel on every run.
+enabled = true
+host = "127.0.0.1"
+port = 50052
+path = "/ws"
+allowed_origins = []
+max_frame_bytes = 4194304
+event_buffer = 256
+heartbeat_ms = 5000
+
+[logging]
+level = "warn"
+json = false
+
+[safety]
+live_trading_enabled = false
+read_only_account = true

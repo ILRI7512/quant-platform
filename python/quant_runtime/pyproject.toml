@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quant-runtime"
+version = "0.1.0"
+description = "Quant Platform Python runtime: a gRPC client for the Rust core engine."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+  "grpcio>=1.60",
+  "protobuf>=4.25",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest>=8.0",
+  "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+quant-runtime = "quant_runtime.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# src-layout: make the package importable without an editable install, so the
+# tests work in a clean checkout with nothing but pytest installed.
+pythonpath = ["src"]
+markers = [
+  "integration: needs a running engine; skipped unless QUANT_GRPC_ENDPOINT is set",
+]

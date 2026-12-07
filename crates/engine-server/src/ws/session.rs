@@ -1,0 +1,666 @@
+//! One WebSocket connection: handshake, subscription state, outbound queue.
+//!
+//! The loop is a plain `select!` over three sources — client frames, bus
+//! events, and the shutdown signal — so every transition has a single place
+//! where it can be logged and counted.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::extract::ws::{Message, WebSocket};
+use futures_util::StreamExt;
+use quant_engine::error::ProtocolRevision;
+use quant_engine_api::EngineApp;
+use quant_engine_api::events::EngineEvent;
+use quant_proto::v1::common as pb_common;
+use quant_proto::v1::events as pb_events;
+use tokio::sync::broadcast;
+use tokio::time::Instant;
+use tracing::{debug, info, warn};
+
+use crate::conversion;
+use crate::ws::channels;
+use crate::ws::codec::{self, CodecError};
+use crate::ws::hub::{Replay, SharedJournal};
+
+/// Connection-scoped outcome reported to the caller for logging and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// The client closed the connection cleanly.
+    ClientClosed,
+    /// The server is shutting down.
+    ServerShutdown,
+    /// The peer stopped responding to pings.
+    IdleTimeout,
+    /// The client sent something the protocol does not allow.
+    ProtocolViolation(String),
+    /// The transport reported an I/O failure.
+    TransportError(String),
+}
+
+impl SessionEnd {
+    /// Short, log-safe label.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ClientClosed => "client_closed",
+            Self::ServerShutdown => "server_shutdown",
+            Self::IdleTimeout => "idle_timeout",
+            Self::ProtocolViolation(_) => "protocol_violation",
+            Self::TransportError(_) => "transport_error",
+        }
+    }
+}
+
+/// Fixed parameters of one session.
+#[derive(Clone)]
+pub struct SessionConfig {
+    /// Accepted client identity when `Hello.client` is blank.
+    pub default_client: String,
+    /// Largest accepted frame.
+    pub max_frame_bytes: usize,
+    /// How long the client may stay silent before the server gives up.
+    pub idle_timeout: Duration,
+    /// Interval between server-initiated pings.
+    pub ping_interval: Duration,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            default_client: "anonymous/0.1.0".to_owned(),
+            max_frame_bytes: 4 * 1024 * 1024,
+            idle_timeout: Duration::from_secs(90),
+            ping_interval: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Runs one connection to completion.
+///
+/// Returns why the session ended so the caller can log it; a transport failure
+/// is reported as a value rather than an error because a dropped client is a
+/// normal event, not a server fault.
+pub async fn run(
+    mut socket: WebSocket,
+    app: EngineApp,
+    config: Arc<SessionConfig>,
+    journal: SharedJournal,
+    shutdown: broadcast::Receiver<()>,
+) -> SessionEnd {
+    let connection_id = next_connection_id();
+    let mut shutdown = shutdown;
+    let mut bus = app.events().subscribe();
+
+    // The handshake must arrive before anything else, so the first message is
+    // read with its own deadline instead of the steady-state loop.
+    let hello = match read_hello(&mut socket, &config).await {
+        Ok(hello) => hello,
+        Err(end) => {
+            // A client that never completed the handshake still deserves to
+            // know why: dropping the socket silently looks like a network
+            // fault and hides a protocol bug on its side.
+            if let SessionEnd::ProtocolViolation(detail) = &end {
+                let _ = send_going_away(
+                    &mut socket,
+                    &journal,
+                    &app,
+                    &connection_id,
+                    pb_events::CloseReason::ProtocolError,
+                    detail,
+                )
+                .await;
+            }
+            return end;
+        }
+    };
+
+    let channels =
+        match handshake(&mut socket, &journal, &connection_id, &hello, &config).await {
+        Ok(channels) => channels,
+        Err(end) => return end,
+    };
+
+    info!(
+        connection_id = %connection_id,
+        client = %hello.client,
+        channels = channels.len(),
+        "websocket session established"
+    );
+
+    let mut subscribed = channels.clone();
+    let mut ping_at = Instant::now() + config.ping_interval;
+    let mut last_seen = Instant::now();
+
+    loop {
+        tokio::select! {
+            // Client frames.
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        last_seen = Instant::now();
+                        match codec::decode(&bytes, config.max_frame_bytes) {
+                            Ok(message) => {
+                                if let Some(end) = handle_client_message(
+                                    &mut socket,
+                                    &journal,
+                                    &app,
+                                    &connection_id,
+                                    &mut subscribed,
+                                    message,
+                                ).await {
+                                    return end;
+                                }
+                            }
+                            Err(error) => {
+                                return fail(&mut socket, &journal, &app, &connection_id, &error).await;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        // axum answers Pong itself; record liveness only.
+                        last_seen = Instant::now();
+                        drop(payload);
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_seen = Instant::now();
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        debug!(connection_id = %connection_id, "client closed the connection");
+                        return SessionEnd::ClientClosed;
+                    }
+                    Some(Ok(Message::Text(_))) => {
+                        return fail_protocol(
+                            &mut socket,
+                            &journal,
+                            &app,
+                            &connection_id,
+                            "text frames are not accepted; send protobuf binary frames",
+                            pb_events::CloseReason::ProtocolError,
+                        ).await;
+                    }
+                    Some(Err(error)) => {
+                        return SessionEnd::TransportError(error.to_string());
+                    }
+                    None => return SessionEnd::ClientClosed,
+                }
+            }
+
+            // Bus events pushed to this subscriber.
+            event = bus.recv() => {
+                match event {
+                    Ok(event) => {
+                        if !channels::accepts(&subscribed, &event) {
+                            continue;
+                        }
+                        let Some(body) = event_body(&event) else {
+                            continue;
+                        };
+                        let message = journal.push(Some(conversion::now_timestamp()), body);
+                        if send(&mut socket, &message, &config).await.is_err() {
+                            return SessionEnd::TransportError("failed to write event frame".into());
+                        }
+                    }
+                    Err(quant_engine_api::events::BusError::Lagged { skipped }) => {
+                        // The client cannot be silently caught up, so it is
+                        // told to resynchronise instead of receiving a gap.
+                        warn!(
+                            connection_id = %connection_id,
+                            skipped,
+                            "subscriber lagged; requesting resync"
+                        );
+                        if send_going_away(
+                            &mut socket,
+                            &journal,
+                            &app,
+                            &connection_id,
+                            pb_events::CloseReason::SubscriberOverflow,
+                            "client fell behind; reconnect and resynchronise",
+                        ).await.is_err() {
+                            return SessionEnd::TransportError("failed to write going-away".into());
+                        }
+                        return SessionEnd::ProtocolViolation("subscriber overflow".into());
+                    }
+                    Err(quant_engine_api::events::BusError::Closed) => {
+                        return SessionEnd::ServerShutdown;
+                    }
+                }
+            }
+
+            // Server shutdown.
+            _ = shutdown.recv() => {
+                let _ = send_going_away(
+                    &mut socket,
+                    &journal,
+                    &app,
+                    &connection_id,
+                    pb_events::CloseReason::Shutdown,
+                    "server is shutting down",
+                ).await;
+                return SessionEnd::ServerShutdown;
+            }
+
+            // Keepalive and idle detection.
+            _ = tokio::time::sleep_until(ping_at) => {
+                if last_seen.elapsed() > config.idle_timeout {
+                    return SessionEnd::IdleTimeout;
+                }
+                if socket.send(Message::Ping(axum::body::Bytes::new())).await.is_err() {
+                    return SessionEnd::TransportError("failed to write ping".into());
+                }
+                ping_at = Instant::now() + config.ping_interval;
+            }
+        }
+    }
+}
+
+/// Reads and validates the mandatory handshake frame.
+async fn read_hello(
+    socket: &mut WebSocket,
+    config: &SessionConfig,
+) -> Result<pb_events::Hello, SessionEnd> {
+    let deadline = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        let message = codec::decode(&bytes, config.max_frame_bytes)
+                            .map_err(|error| SessionEnd::ProtocolViolation(error.to_string()))?;
+                        return match message.body {
+                            Some(pb_events::client_message::Body::Hello(hello)) => Ok(hello),
+                            _ => Err(SessionEnd::ProtocolViolation(
+                                "the first frame must be Hello".into(),
+                            )),
+                        };
+                    }
+                    Some(Ok(Message::Close(_))) | None => return Err(SessionEnd::ClientClosed),
+                    Some(Ok(_)) => {
+                        return Err(SessionEnd::ProtocolViolation(
+                            "the first frame must be a binary Hello".into(),
+                        ));
+                    }
+                    Some(Err(error)) => return Err(SessionEnd::TransportError(error.to_string())),
+                }
+            }
+            () = &mut deadline => {
+                return Err(SessionEnd::IdleTimeout);
+            }
+        }
+    }
+}
+
+/// Answers `Hello` with `Welcome`, replaying missed messages when possible.
+async fn handshake(
+    socket: &mut WebSocket,
+    journal: &SharedJournal,
+    connection_id: &str,
+    hello: &pb_events::Hello,
+    config: &SessionConfig,
+) -> Result<BTreeSet<i32>, SessionEnd> {
+    let client = if hello.client.trim().is_empty() {
+        config.default_client.clone()
+    } else {
+        hello.client.clone()
+    };
+
+    let revision = conversion::protocol_from_proto(hello.protocol.as_ref());
+    let compatible = revision.major == ProtocolRevision::CURRENT.major;
+
+    let mut requested: Vec<i32> = hello.subscribe.clone();
+    if requested.is_empty() {
+        requested = channels::default_channels().into_iter().collect();
+    }
+    let granted = channels::normalize(&requested);
+
+    let replay = journal.replay_after(hello.resume_after, |message| {
+        message_channel(message).is_some_and(|channel| granted.contains(&channel))
+    });
+
+    let (resync_required, replayed_from, missed) = match replay {
+        Replay::UpToDate => (false, 0, Vec::new()),
+        Replay::Messages(messages) => {
+            let first = messages.first().map_or(0, |m| m.sequence);
+            (false, first, messages)
+        }
+        Replay::Unavailable { oldest } => {
+            warn!(
+                requested_after = hello.resume_after,
+                oldest,
+                "replay window exceeded; client must resynchronise"
+            );
+            (true, 0, Vec::new())
+        }
+    };
+
+    let welcome = pb_events::Welcome {
+        client: client.clone(),
+        protocol: Some(conversion::protocol_to_proto(revision)),
+        channels: granted.iter().copied().collect(),
+        connection_id: connection_id.to_owned(),
+        resync_required,
+        replayed_from,
+    };
+
+    let message = journal.push(
+        Some(conversion::now_timestamp()),
+        pb_events::server_message::Body::Welcome(welcome),
+    );
+    send(socket, &message, config)
+        .await
+        .map_err(|_| SessionEnd::TransportError("failed to write Welcome".into()))?;
+
+    if !compatible {
+        // The Welcome still goes out so the client can read the negotiated
+        // revision; the error frame that follows explains why the session ends.
+        let detail = pb_common::ErrorDetail {
+            code: 3,
+            message: format!(
+                "protocol {}.{} is not compatible with {}.{}",
+                revision.major,
+                revision.minor,
+                ProtocolRevision::CURRENT.major,
+                ProtocolRevision::CURRENT.minor
+            ),
+            request_id: String::new(),
+            metadata: Default::default(),
+        };
+        let error = journal.push(
+            Some(conversion::now_timestamp()),
+            pb_events::server_message::Body::Error(detail),
+        );
+        let _ = send(socket, &error, config).await;
+        return Err(SessionEnd::ProtocolViolation("incompatible protocol".into()));
+    }
+
+    for missed_message in missed {
+        if send(socket, &missed_message, config).await.is_err() {
+            return Err(SessionEnd::TransportError(
+                "failed to write replayed frame".into(),
+            ));
+        }
+    }
+
+    Ok(granted)
+}
+
+/// Handles one decoded client frame. Returns `Some(end)` to stop the session.
+async fn handle_client_message(
+    socket: &mut WebSocket,
+    journal: &SharedJournal,
+    app: &EngineApp,
+    connection_id: &str,
+    subscribed: &mut BTreeSet<i32>,
+    message: pb_events::ClientMessage,
+) -> Option<SessionEnd> {
+    let request_id = message.request_id.clone();
+    match message.body {
+        Some(pb_events::client_message::Body::Hello(_)) => Some(SessionEnd::ProtocolViolation(
+            "Hello was already received on this connection".into(),
+        )),
+        Some(pb_events::client_message::Body::Ping(_)) => {
+            let pong = journal.push(
+                Some(conversion::now_timestamp()),
+                pb_events::server_message::Body::Pong(pb_events::Pong {
+                    server_time: Some(conversion::now_timestamp()),
+                }),
+            );
+            let mut pong = pong;
+            pong.request_id = request_id;
+            send_quiet(socket, &pong).await;
+            None
+        }
+        Some(pb_events::client_message::Body::Subscribe(subscribe)) => {
+            let granted = channels::normalize(&subscribe.channels);
+            for channel in &granted {
+                subscribed.insert(*channel);
+            }
+            let ack = journal.push(
+                Some(conversion::now_timestamp()),
+                pb_events::server_message::Body::Ack(pb_common::Ack {
+                    request_id: request_id.clone(),
+                    accepted: true,
+                }),
+            );
+            let mut ack = ack;
+            ack.request_id = request_id.clone();
+            send_quiet(socket, &ack).await;
+            // A health frame immediately after subscribing makes the channel
+            // observably live without waiting for the next bus tick.
+            let snapshot = app.system().health();
+            let health = journal.push(
+                Some(conversion::now_timestamp()),
+                pb_events::server_message::Body::Health(pb_common::ComponentHealth {
+                    component: "core-engine".to_owned(),
+                    status: conversion::health_status_to_proto(snapshot.overall()),
+                    detail: String::new(),
+                    changed_at: Some(conversion::now_timestamp()),
+                }),
+            );
+            let mut health = health;
+            health.request_id = request_id;
+            send_quiet(socket, &health).await;
+            debug!(connection_id, "subscription updated");
+            None
+        }
+        Some(pb_events::client_message::Body::Unsubscribe(unsubscribe)) => {
+            for channel in unsubscribe.channels {
+                subscribed.remove(&channel);
+            }
+            let ack = journal.push(
+                Some(conversion::now_timestamp()),
+                pb_events::server_message::Body::Ack(pb_common::Ack {
+                    request_id: request_id.clone(),
+                    accepted: true,
+                }),
+            );
+            let mut ack = ack;
+            ack.request_id = request_id;
+            send_quiet(socket, &ack).await;
+            None
+        }
+        None => Some(SessionEnd::ProtocolViolation(
+            "client frame carried no body".into(),
+        )),
+    }
+}
+
+/// Converts a bus event into a protobuf body. `None` means "not pushable yet".
+fn event_body(event: &EngineEvent) -> Option<pb_events::server_message::Body> {
+    match event {
+        EngineEvent::Log(log) => Some(pb_events::server_message::Body::Log(
+            pb_events::LogRecord {
+                at: Some(conversion::now_timestamp()),
+                level: log.level.clone(),
+                target: log.target.clone(),
+                message: log.message.clone(),
+                request_id: log.request_id.clone(),
+                fields: Default::default(),
+            },
+        )),
+        EngineEvent::Health(event) => {
+            let snapshot = &event.snapshot;
+            Some(pb_events::server_message::Body::Health(
+                pb_common::ComponentHealth {
+                    component: "core-engine".to_owned(),
+                    status: conversion::health_status_to_proto(snapshot.overall()),
+                    detail: String::new(),
+                    changed_at: Some(conversion::now_timestamp()),
+                },
+            ))
+        }
+        EngineEvent::Lifecycle(lifecycle) => {
+            // Lifecycle transitions travel as log records so a client needs
+            // only one rendering path for "something happened".
+            Some(pb_events::server_message::Body::Log(pb_events::LogRecord {
+                at: Some(conversion::now_timestamp()),
+                level: "info".to_owned(),
+                target: "lifecycle".to_owned(),
+                message: format!("{}: {}", lifecycle.phase, lifecycle.detail),
+                request_id: String::new(),
+                fields: Default::default(),
+            }))
+        }
+    }
+}
+
+/// Channel of an already-encoded server message, used when replaying.
+fn message_channel(message: &pb_events::ServerMessage) -> Option<i32> {
+    match message.body.as_ref()? {
+        pb_events::server_message::Body::Log(_) => Some(pb_events::Channel::Log as i32),
+        pb_events::server_message::Body::Health(_) => Some(pb_events::Channel::Health as i32),
+        pb_events::server_message::Body::MarketTick(_) => Some(pb_events::Channel::Market as i32),
+        pb_events::server_message::Body::OrderStatus(_) => Some(pb_events::Channel::Orders as i32),
+        pb_events::server_message::Body::GoingAway(_)
+        | pb_events::server_message::Body::Welcome(_)
+        | pb_events::server_message::Body::Error(_)
+        | pb_events::server_message::Body::Pong(_)
+        | pb_events::server_message::Body::Ack(_) => Some(pb_events::Channel::System as i32),
+    }
+}
+
+/// Writes one frame, mapping codec failures onto a transport outcome.
+async fn send(
+    socket: &mut WebSocket,
+    message: &pb_events::ServerMessage,
+    config: &SessionConfig,
+) -> Result<(), CodecError> {
+    let bytes = codec::encode(message, config.max_frame_bytes)?;
+    socket
+        .send(Message::Binary(axum::body::Bytes::from(bytes)))
+        .await
+        .map_err(|err| CodecError::Decode(err.to_string()))
+}
+
+/// Best-effort send used for acknowledgements, where a failure is already
+/// handled by the next loop iteration.
+async fn send_quiet(socket: &mut WebSocket, message: &pb_events::ServerMessage) {
+    if let Ok(bytes) = codec::encode(message, 16 * 1024 * 1024) {
+        let _ = socket.send(Message::Binary(axum::body::Bytes::from(bytes))).await;
+    }
+}
+
+/// Sends `GoingAway`; failures are ignored because the connection is ending.
+async fn send_going_away(
+    socket: &mut WebSocket,
+    journal: &SharedJournal,
+    app: &EngineApp,
+    connection_id: &str,
+    reason: pb_events::CloseReason,
+    detail: &str,
+) -> Result<(), CodecError> {
+    let _ = (app, connection_id);
+    let message = journal.push(
+        Some(conversion::now_timestamp()),
+        pb_events::server_message::Body::GoingAway(pb_events::GoingAway {
+            reason: reason as i32,
+            message: detail.to_owned(),
+            retry_after_ms: 1_000,
+        }),
+    );
+    let bytes = codec::encode(&message, 1024 * 1024)?;
+    let _ = socket.send(Message::Binary(axum::body::Bytes::from(bytes))).await;
+    // Completing the closing handshake keeps the goodbye frame from being lost
+    // in a half-open socket that the client would read as a network failure.
+    let _ = socket.send(Message::Close(None)).await;
+    Ok(())
+}
+
+/// Reports a decode failure to the client, then ends the session.
+async fn fail(
+    socket: &mut WebSocket,
+    journal: &SharedJournal,
+    app: &EngineApp,
+    connection_id: &str,
+    error: &CodecError,
+) -> SessionEnd {
+    let _ = send_going_away(
+        socket,
+        journal,
+        app,
+        connection_id,
+        pb_events::CloseReason::ProtocolError,
+        &error.to_string(),
+    )
+    .await;
+    SessionEnd::ProtocolViolation(error.to_string())
+}
+
+/// Reports a protocol violation to the client, then ends the session.
+async fn fail_protocol(
+    socket: &mut WebSocket,
+    journal: &SharedJournal,
+    app: &EngineApp,
+    connection_id: &str,
+    detail: &str,
+    reason: pb_events::CloseReason,
+) -> SessionEnd {
+    let _ = send_going_away(socket, journal, app, connection_id, reason, detail).await;
+    SessionEnd::ProtocolViolation(detail.to_owned())
+}
+
+/// Process-wide connection counter, used to correlate logs.
+fn next_connection_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("ws-{id:06}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_ids_are_unique_and_ordered() {
+        let first = next_connection_id();
+        let second = next_connection_id();
+        assert_ne!(first, second);
+        assert!(first.starts_with("ws-"));
+    }
+
+    #[test]
+    fn session_end_labels_are_stable() {
+        assert_eq!(SessionEnd::ClientClosed.label(), "client_closed");
+        assert_eq!(SessionEnd::ServerShutdown.label(), "server_shutdown");
+        assert_eq!(SessionEnd::IdleTimeout.label(), "idle_timeout");
+        assert_eq!(
+            SessionEnd::ProtocolViolation("x".into()).label(),
+            "protocol_violation"
+        );
+        assert_eq!(
+            SessionEnd::TransportError("x".into()).label(),
+            "transport_error"
+        );
+    }
+
+    #[test]
+    fn every_server_body_maps_to_a_channel() {
+        let bodies = [
+            pb_events::server_message::Body::Log(pb_events::LogRecord::default()),
+            pb_events::server_message::Body::Health(pb_common::ComponentHealth::default()),
+            pb_events::server_message::Body::MarketTick(pb_events::MarketTick::default()),
+            pb_events::server_message::Body::OrderStatus(pb_events::OrderStatus::default()),
+            pb_events::server_message::Body::GoingAway(pb_events::GoingAway::default()),
+            pb_events::server_message::Body::Welcome(pb_events::Welcome::default()),
+            pb_events::server_message::Body::Error(pb_common::ErrorDetail::default()),
+            pb_events::server_message::Body::Pong(pb_events::Pong::default()),
+            pb_events::server_message::Body::Ack(pb_common::Ack::default()),
+        ];
+        for body in bodies {
+            let message = pb_events::ServerMessage {
+                sequence: 1,
+                at: None,
+                request_id: String::new(),
+                body: Some(body),
+            };
+            assert!(
+                message_channel(&message).is_some(),
+                "every body must map to a channel"
+            );
+        }
+    }
+}

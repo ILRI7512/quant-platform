@@ -1,0 +1,153 @@
+# Quant Platform
+
+本地优先、模块化、可插拔的通用量化平台。
+
+**当前状态：M0（工程基础设施）已完成，等待验收。** 未接入存储，未实现交易执行。
+
+---
+
+## 技术栈
+
+| 层 | 技术 |
+| --- | --- |
+| 核心引擎 | Rust（Tonic gRPC + WebSocket） |
+| 量化运行时 | Python（gRPC 客户端 + MT5 Connector，后续阶段） |
+| 管理界面 | TypeScript、React、Vite（gRPC-Web + WebSocket） |
+| 跨语言协议 | Protobuf（唯一真源） |
+| 存储（M4 起） | SQLite（元数据）、Parquet（行情） |
+
+---
+
+## 目录结构
+
+```
+quant-platform/
+├── proto/quant/v1/          Protobuf 定义 —— 三端唯一协议真源
+│   ├── common.proto         共享类型（版本、错误、请求上下文）
+│   ├── system.proto         系统服务（版本、协商、健康、回显）
+│   └── events.proto         推送通道（行情、订单、日志、事件）
+├── crates/
+│   ├── engine/              领域逻辑
+│   ├── engine-api/          trait 边界（无传输依赖）
+│   ├── engine-server/       Tonic + WebSocket 传输适配
+│   └── proto-gen/           protobuf 代码生成
+├── python/quant_runtime/    量化运行时（M0 为骨架）
+├── web/                     React 管理界面
+├── docs/                    设计文档与验收报告
+├── config/dev.toml          开发配置
+└── scripts/                 一键集成测试
+```
+
+`engine-api` 定义 trait，`engine` 实现业务逻辑，`engine-server` 只做传输适配。
+替换 Tonic 时只需重写 `engine-server/src/grpc/`，领域层不受影响。
+
+---
+
+## 快速开始
+
+### 前置条件
+
+- Rust（stable）
+- Python 3.11+
+- Node.js 22+
+- `protoc`（或由构建脚本自动获取）
+
+### 安装
+
+```bash
+# Rust
+cargo build --workspace
+
+# Python
+cd python/quant_runtime && pip install -e ".[dev]" && cd ../..
+
+# Web
+cd web && npm install && cd ..
+```
+
+### 运行
+
+```bash
+# 启动引擎（gRPC :50051，WebSocket :50052）
+cargo run -p quant-engine -- --config config/dev.toml
+
+# 启动 Web 界面
+cd web && npm run dev
+```
+
+---
+
+## 测试
+
+```bash
+# 全部单元测试
+cargo test --workspace
+cd python/quant_runtime && pytest tests -q
+cd web && npx vitest run
+```
+
+### 一键集成测试
+
+启动真实引擎进程，跑通三端后再硬杀并重启验证恢复：
+
+```bash
+bash scripts/integration.sh        # POSIX
+pwsh -File scripts/integration.ps1 # Windows
+
+bash scripts/integration.sh --rust-only  # 仅离线 Rust 套件
+```
+
+当前：**222 项测试全部通过**（Rust 140 / Python 32 / Web 单元 32 / Web 端到端 18）。
+
+---
+
+## 传输设计
+
+两类通道职责不重叠：
+
+| 通道 | 用途 | 理由 |
+| --- | --- | --- |
+| gRPC-Web | 请求/响应调用、有界服务端流 | 强类型、可复用 proto、浏览器原生支持 |
+| WebSocket | 行情、订单状态、日志、事件推送 | 订阅语义、服务端主动推送、跨断线续传 |
+
+WebSocket 使用 `Hello`/`Welcome` 握手 + 序列号 + 环形缓冲，重连时按 `resume_after`
+补发缺失事件；序号过旧或领先均要求全量重同步，不静默停留于 stale 状态。
+
+详见 `docs/adr/0001-transport-split.md`。
+
+---
+
+## 文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | 分层、进程模型、传输选型 |
+| [API_SPEC.md](docs/API_SPEC.md) | RPC 契约、错误码、请求 ID |
+| [PLUGIN_SPEC.md](docs/PLUGIN_SPEC.md) | Manifest 与插件生命周期 |
+| [DATA_SCHEMA.md](docs/DATA_SCHEMA.md) | 存储模型（设计契约，M4 落地） |
+| [SECURITY.md](docs/SECURITY.md) | 凭据处理、实盘开关、审计 |
+| [M0_ACCEPTANCE.md](docs/M0_ACCEPTANCE.md) | M0 验收报告 |
+| [adr/](docs/adr/) | 架构决策记录 |
+
+---
+
+## 安全
+
+- 凭据不落日志、不落数据库。
+- 实盘交易默认关闭，M0 不存在任何交易路径。
+- 所有 RPC 产生审计事件。
+
+---
+
+## 阶段规划
+
+| 阶段 | 内容 | 状态 |
+| --- | --- | --- |
+| M0 | 工程基础设施 | ✅ 待验收 |
+| M1 | Rust 核心引擎 | — |
+| M2 | Python Runtime 与 gRPC | — |
+| M3 | MT5 Connector | — |
+| M4 | 行情与数据中心 | — |
+| M5 | 插件管理器 | — |
+| M6 | 指标、策略、回测与模型接口 | — |
+| M7 | TypeScript 管理界面与系统集成 | — |

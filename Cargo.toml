@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/proto-gen",
+    "crates/engine",
+    "crates/engine-api",
+    "crates/engine-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Proprietary"
+
+[workspace.dependencies]
+quant-proto = { path = "crates/proto-gen" }
+quant-engine = { path = "crates/engine" }
+quant-engine-api = { path = "crates/engine-api" }
+
+# Protocol / transport
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+tonic-web = "0.14"
+tonic-health = "0.14"
+prost = "0.14"
+prost-types = "0.14"
+protoc-bin-vendored = "3"
+
+# Async runtime
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "time", "sync"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+futures-core = "0.3"
+futures-util = "0.3"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+# Configuration and serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+thiserror = "2"
+anyhow = "1"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+
+# Testing
+tokio-test = "0.4"
+tempfile = "3"
+http = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+# The session loop and the bus adapter are `loop { select! { ... } }` on
+# purpose: every arm returns, and the loop exists so the compiler proves the
+# arms cover each other. Rewriting them without the loop would only hide that.
+never_loop = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

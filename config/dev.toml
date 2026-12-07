@@ -1,0 +1,43 @@
+# Quant Platform — development configuration
+#
+# Loaded by `quant-engine` from --config <path>, $QUANT_CONFIG, or this file
+# when started from the repository root.
+#
+# This file is safe to commit: it contains no credentials. Secrets are read
+# from the environment (see SECURITY.md) and never from TOML.
+
+mode = "core"
+
+[server]
+host = "127.0.0.1"
+port = 50051
+# Empty list = no CORS origins are allowed. Add the Vite dev origin here when
+# a browser client must reach the engine directly instead of via the proxy.
+allowed_origins = []
+max_message_bytes = 4194304
+
+[websocket]
+# Independent push channel for market data, order state and log streaming.
+# gRPC-Web covers request/response and server streaming; this channel carries
+# what a request cannot: server-initiated frames on a long-lived socket.
+enabled = true
+host = "127.0.0.1"
+port = 50052
+path = "/ws"
+# Browser origins allowed to open the socket. The Vite dev server is added by
+# the Web dev proxy, which rewrites Origin; empty means "no browser origin is
+# allowed", which is the safe default for a headless deployment.
+allowed_origins = []
+max_frame_bytes = 4194304
+event_buffer = 256
+heartbeat_ms = 5000
+
+[logging]
+level = "info"
+json = false
+
+[safety]
+# Runtime guard, not the only guard: the risk layer (M1) re-checks every
+# order. Live trading stays off for the whole M0–M2 scope.
+live_trading_enabled = false
+read_only_account = true

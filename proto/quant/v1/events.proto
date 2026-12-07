@@ -1,0 +1,196 @@
+syntax = "proto3";
+
+// WebSocket event protocol.
+//
+// Transport: one protobuf message per WebSocket binary frame, no extra
+// length prefix (the WebSocket framing already delimits messages). Text frames
+// are rejected so that a client can never smuggle a second, unintended
+// encoding into the channel.
+//
+// Why this exists next to gRPC: request/response work (including server
+// streaming) goes over gRPC and gRPC-Web, while server-initiated push —
+// live quotes, order state, runtime logs, platform events — uses this
+// bidirectional channel. Both carry the same protobuf vocabulary, so there is
+// exactly one definition of every message.
+//
+// Reconnect semantics: the server assigns a monotonically increasing
+// `sequence` to every server message of a stream. A reconnecting client sends
+// Hello with the last `sequence` it processed; the server replays what it
+// still holds (bounded buffer) and otherwise tells the client to resync with
+// `resync_required = true`.
+package quant.v1.events;
+
+import "google/protobuf/timestamp.proto";
+import "quant/v1/common.proto";
+
+option java_multiple_files = true;
+option java_package = "io.quant.v1.events";
+
+// Logical channels a client can subscribe to.
+enum Channel {
+  CHANNEL_UNSPECIFIED = 0;
+  // Platform health frames.
+  CHANNEL_HEALTH = 1;
+  // Runtime log records.
+  CHANNEL_LOG = 2;
+  // Market data. M0 defines the shape but emits nothing on it.
+  CHANNEL_MARKET = 3;
+  // Order lifecycle. M0 defines the shape but emits nothing on it.
+  CHANNEL_ORDERS = 4;
+  // Platform lifecycle events (start, shutdown, plugin state).
+  CHANNEL_SYSTEM = 5;
+}
+
+// Reasons the server ends a connection.
+enum CloseReason {
+  CLOSE_REASON_UNSPECIFIED = 0;
+  CLOSE_REASON_SHUTDOWN = 1;
+  CLOSE_REASON_PROTOCOL_ERROR = 2;
+  CLOSE_REASON_SUBSCRIBER_OVERFLOW = 3;
+  CLOSE_REASON_UNAUTHORIZED = 4;
+}
+
+// One log record.
+//
+// `fields` carries structured context; credential-shaped keys are stripped by
+// the server before transmission (see docs/SECURITY.md).
+message LogRecord {
+  google.protobuf.Timestamp at = 1;
+  // "trace" | "debug" | "info" | "warn" | "error".
+  string level = 2;
+  // Emitting subsystem, e.g. "engine".
+  string target = 3;
+  string message = 4;
+  string request_id = 5;
+  map<string, string> fields = 6;
+}
+
+// A market data tick.
+//
+// M0 defines the shape only. The engine emits nothing on CHANNEL_MARKET, and
+// `synthetic` exists so that any future test data is labelled as such rather
+// than passed off as a real MT5 quote.
+message MarketTick {
+  string symbol = 1;
+  double bid = 2;
+  double ask = 3;
+  google.protobuf.Timestamp at = 4;
+  // Data source id, e.g. "mt5:demo-account".
+  string source = 5;
+  // True when this tick was generated locally for testing.
+  bool synthetic = 6;
+}
+
+// Order lifecycle state.
+//
+// M0 defines the shape only: order submission does not exist yet, so no such
+// message is ever emitted.
+enum OrderState {
+  ORDER_STATE_UNSPECIFIED = 0;
+  ORDER_STATE_SUBMITTED = 1;
+  ORDER_STATE_ACCEPTED = 2;
+  ORDER_STATE_REJECTED = 3;
+  ORDER_STATE_FILLED = 4;
+  ORDER_STATE_CANCELLED = 5;
+}
+
+message OrderStatus {
+  string order_id = 1;
+  string symbol = 2;
+  OrderState state = 3;
+  double filled_quantity = 4;
+  double average_price = 5;
+  google.protobuf.Timestamp at = 6;
+  // Populated when state is REJECTED.
+  quant.v1.common.ErrorDetail reason = 7;
+}
+
+// Client to server.
+message ClientMessage {
+  // Correlation id echoed back in the matching acknowledgement.
+  string request_id = 1;
+
+  oneof body {
+    // Must be the first message on a connection.
+    Hello hello = 2;
+    Subscribe subscribe = 3;
+    Unsubscribe unsubscribe = 4;
+    // Application-level keepalive; the server answers with Pong.
+    Ping ping = 5;
+  }
+}
+
+// Server to client.
+message ServerMessage {
+  // Stream position, 1-based and strictly increasing per connection stream.
+  // Reconnecting clients send the last value they processed in Hello.resume_after.
+  uint64 sequence = 1;
+  google.protobuf.Timestamp at = 2;
+  // Echo of the client request id this message answers, when applicable.
+  string request_id = 3;
+
+  oneof body {
+    Welcome welcome = 4;
+    quant.v1.common.ErrorDetail error = 5;
+    LogRecord log = 6;
+    MarketTick market_tick = 7;
+    OrderStatus order_status = 8;
+    quant.v1.common.ComponentHealth health = 9;
+    Pong pong = 10;
+    quant.v1.common.Ack ack = 11;
+    // Sent instead of any of the above when the server is about to stop.
+    GoingAway going_away = 12;
+  }
+}
+
+// First message from the client.
+message Hello {
+  quant.v1.common.ProtocolVersion protocol = 1;
+  // Client identity, e.g. "web-ui/0.1.0". Must not be blank.
+  string client = 2;
+  // Channels the client wants. Empty means CHANNEL_SYSTEM and CHANNEL_HEALTH.
+  repeated Channel subscribe = 3;
+  // Last sequence number the client fully processed, for replay after a
+  // reconnect. 0 means "a fresh session".
+  uint64 resume_after = 4;
+}
+
+// Server's answer to Hello.
+message Welcome {
+  string client = 1;
+  // Chosen protocol revision.
+  quant.v1.common.ProtocolVersion protocol = 2;
+  // Channels actually granted (may be a subset of what was requested).
+  repeated Channel channels = 3;
+  // Server-generated connection id, useful when correlating logs.
+  string connection_id = 4;
+  // True when resume_after could not be honoured and the client must treat
+  // its cached state as stale.
+  bool resync_required = 5;
+  // Sequence number of the first replayed message, 0 when nothing was replayed.
+  uint64 replayed_from = 6;
+}
+
+message Subscribe {
+  repeated Channel channels = 1;
+}
+
+message Unsubscribe {
+  repeated Channel channels = 1;
+}
+
+message Ping {}
+
+message Pong {
+  // Server time when Pong was produced.
+  google.protobuf.Timestamp server_time = 1;
+}
+
+// Announced shortly before the server stops.
+message GoingAway {
+  CloseReason reason = 1;
+  // Human readable detail, safe to log.
+  string message = 2;
+  // Suggested delay before reconnecting, in milliseconds.
+  uint32 retry_after_ms = 3;
+}

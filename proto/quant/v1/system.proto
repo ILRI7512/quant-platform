@@ -1,0 +1,110 @@
+syntax = "proto3";
+
+// Control-plane services: identity, negotiation, health and diagnostics.
+//
+// Every other service (`quant.v1.market`, `quant.v1.trading`, ...) arrives in a
+// later milestone; M0 ships only what the platform needs to prove that all
+// three languages can talk to the same contract.
+package quant.v1.system;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+import "quant/v1/common.proto";
+
+option java_multiple_files = true;
+option java_package = "io.quant.v1.system";
+
+// Identity of a running server.
+message ServerInfo {
+  quant.v1.common.Version version = 1;
+  quant.v1.common.ProtocolVersion protocol = 2;
+  google.protobuf.Timestamp started_at = 3;
+  string platform = 4;
+  // Build profile: "development", "debug" or "release".
+  string edition = 5;
+}
+
+message GetVersionRequest {}
+
+message GetVersionResponse {
+  ServerInfo server = 1;
+}
+
+// Protocol handshake.
+message NegotiateRequest {
+  quant.v1.common.ProtocolVersion protocol = 1;
+  // Client identity, e.g. "web-ui/0.1.0". Must not be blank.
+  string client = 2;
+  // Correlation id and deadline, the same envelope every other call carries.
+  quant.v1.common.RequestContext context = 3;
+}
+
+message NegotiateResponse {
+  // False when the revision is unsupported; the call itself still succeeds so
+  // the client can read `error` and explain the failure to a human.
+  bool compatible = 1;
+  // Revision the server will speak.
+  quant.v1.common.ProtocolVersion protocol = 2;
+  quant.v1.common.ErrorDetail error = 3;
+  google.protobuf.Timestamp server_time = 4;
+}
+
+message GetHealthRequest {}
+
+message GetHealthResponse {
+  quant.v1.common.HealthStatus status = 1;
+  // Only components actually wired in this process. A component that was never
+  // contacted is never reported as serving.
+  repeated quant.v1.common.ComponentHealth components = 2;
+  google.protobuf.Timestamp checked_at = 3;
+}
+
+// Round-trip probe.
+message EchoRequest {
+  quant.v1.common.RequestContext context = 1;
+  string payload = 2;
+}
+
+message EchoResponse {
+  // Echoed payload.
+  string payload = 1;
+  // Request id actually used (echoed or server-generated).
+  string request_id = 2;
+  // Server processing time in microseconds, for latency assertions.
+  uint64 processing_micros = 3;
+  string server_version = 4;
+}
+
+// One frame of a health stream.
+message HealthEvent {
+  quant.v1.common.HealthStatus status = 1;
+  repeated quant.v1.common.ComponentHealth components = 2;
+  google.protobuf.Timestamp observed_at = 3;
+  // Monotonic counter starting at 1 for this stream.
+  uint64 sequence = 4;
+}
+
+message StreamHealthRequest {
+  quant.v1.common.RequestContext context = 1;
+  // Emit at most this many frames then end the stream. 0 means "until the
+  // client cancels"; values are clamped to 1..=1000.
+  uint32 max_events = 2;
+  // Delay between frames in milliseconds, clamped to 10..=60000.
+  uint32 interval_ms = 3;
+}
+
+// SystemService is the only service M0 exposes.
+service SystemService {
+  // Static identity of the server.
+  rpc GetVersion(GetVersionRequest) returns (GetVersionResponse);
+  // Protocol handshake.
+  rpc Negotiate(NegotiateRequest) returns (NegotiateResponse);
+  // One-shot health snapshot.
+  rpc GetHealth(GetHealthRequest) returns (GetHealthResponse);
+  // Liveness probe.
+  rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+  // Round-trip probe used by the cross-language test suite.
+  rpc Echo(EchoRequest) returns (EchoResponse);
+  // Server-streaming health, exercised over both gRPC and gRPC-Web.
+  rpc StreamHealth(StreamHealthRequest) returns (stream HealthEvent);
+}
