@@ -27,8 +27,8 @@ quant-platform/
 │   ├── system.proto         系统服务（版本、协商、健康、回显）
 │   └── events.proto         推送通道（行情、订单、日志、事件）
 ├── crates/
-│   ├── engine/              领域逻辑
-│   ├── engine-api/          trait 边界（无传输依赖）
+│   ├── engine/              纯领域逻辑（无传输依赖）
+│   ├── engine-api/          应用层：用例、上下文、事件总线
 │   ├── engine-server/       Tonic + WebSocket 传输适配
 │   └── proto-gen/           protobuf 代码生成
 ├── python/quant_runtime/    量化运行时（M0 为骨架）
@@ -38,8 +38,9 @@ quant-platform/
 └── scripts/                 一键集成测试
 ```
 
-`engine-api` 定义 trait，`engine` 实现业务逻辑，`engine-server` 只做传输适配。
-替换 Tonic 时只需重写 `engine-server/src/grpc/`，领域层不受影响。
+依赖方向自上而下、不可反向：`engine-server` → `engine-api` → `engine`。
+`engine` 是纯领域（无传输依赖），`engine-api` 承载用例与事件总线，
+`engine-server` 只做传输适配。替换 Tonic 时只需重写 `engine-server/src/grpc/`，领域层不受影响。
 
 ---
 

@@ -25,7 +25,34 @@ pub struct RequestContext {
     deadline_at: Option<Duration>,
 }
 
+/// Identity used when a caller cannot present one.
+///
+/// Read-only calls may arrive without a client name at all, and an audit
+/// record still has to be written, so the platform records them under this
+/// fixed identity instead of dropping the record.
+pub const ANONYMOUS_CLIENT: &str = "anonymous/0.1.0";
+
 impl RequestContext {
+    /// Builds the context for a caller that presented no identity.
+    ///
+    /// Unlike [`Self::new`] this cannot fail: the identity is the platform
+    /// constant above, so there is no blank-client case to report. Using it
+    /// keeps callers from writing an `expect()` around a condition that is
+    /// true by construction.
+    #[must_use]
+    pub fn anonymous(request_id: Option<String>) -> Self {
+        let request_id = match request_id {
+            Some(id) if !id.trim().is_empty() => id,
+            _ => generate_request_id(),
+        };
+
+        Self {
+            request_id,
+            client: ANONYMOUS_CLIENT.to_owned(),
+            deadline_at: None,
+        }
+    }
+
     /// Builds a context, generating a request id when the caller omitted one.
     ///
     /// A blank client identity is rejected: an anonymous caller would defeat

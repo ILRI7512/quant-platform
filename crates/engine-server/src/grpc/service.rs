@@ -34,7 +34,7 @@ const DEFAULT_INTERVAL_MS: u32 = 1_000;
 const STREAM_CHANNEL_CAPACITY: usize = 8;
 
 /// Identity recorded for a read-only call that did not declare one.
-const ANONYMOUS_CLIENT: &str = "anonymous/0.1.0";
+use quant_engine_api::context::ANONYMOUS_CLIENT;
 
 /// `SystemService` implementation backed by [`EngineApp`].
 pub struct SystemGrpcService {
@@ -89,9 +89,7 @@ impl SystemGrpcService {
 /// has to be produced, so the anonymous identity is the fallback rather than a
 /// reason to skip logging.
 fn audit_context(request_id: Option<String>) -> RequestContext {
-    RequestContext::new(request_id.clone(), ANONYMOUS_CLIENT)
-        .or_else(|_| RequestContext::new(None, ANONYMOUS_CLIENT))
-        .unwrap_or_else(|_| RequestContext::new(None, "audit").expect("the anonymous identity is valid"))
+    RequestContext::anonymous(request_id)
 }
 
 /// How one RPC ended, for the audit record.

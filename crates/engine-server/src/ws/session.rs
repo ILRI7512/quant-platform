@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use crate::conversion;
 use crate::ws::channels;
 use crate::ws::codec::{self, CodecError};
-use crate::ws::hub::{Replay, SharedJournal};
+use crate::ws::hub::{FrameBus, Replay, SharedJournal};
 
 /// Connection-scoped outcome reported to the caller for logging and tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,11 +88,14 @@ pub async fn run(
     app: EngineApp,
     config: Arc<SessionConfig>,
     journal: SharedJournal,
+    frames: Arc<FrameBus>,
     shutdown: broadcast::Receiver<()>,
 ) -> SessionEnd {
     let connection_id = next_connection_id();
     let mut shutdown = shutdown;
-    let mut bus = app.events().subscribe();
+    // The session does not journal anything: it subscribes to frames that the
+    // single writer has already numbered and recorded.
+    let mut bus = frames.subscribe();
 
     // The handshake must arrive before anything else, so the first message is
     // read with its own deadline instead of the steady-state loop.
@@ -188,22 +191,18 @@ pub async fn run(
                 }
             }
 
-            // Bus events pushed to this subscriber.
+            // Frames the single writer already numbered and journaled.
             event = bus.recv() => {
                 match event {
-                    Ok(event) => {
-                        if !channels::accepts(&subscribed, &event) {
+                    Ok(message) => {
+                        if !message_in(&subscribed, &message) {
                             continue;
                         }
-                        let Some(body) = event_body(&event) else {
-                            continue;
-                        };
-                        let message = journal.push(Some(conversion::now_timestamp()), body);
                         if send(&mut socket, &message, &config).await.is_err() {
                             return SessionEnd::TransportError("failed to write event frame".into());
                         }
                     }
-                    Err(quant_engine_api::events::BusError::Lagged { skipped }) => {
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         // The client cannot be silently caught up, so it is
                         // told to resynchronise instead of receiving a gap.
                         warn!(
@@ -223,7 +222,7 @@ pub async fn run(
                         }
                         return SessionEnd::ProtocolViolation("subscriber overflow".into());
                     }
-                    Err(quant_engine_api::events::BusError::Closed) => {
+                    Err(broadcast::error::RecvError::Closed) => {
                         return SessionEnd::ServerShutdown;
                     }
                 }
@@ -346,10 +345,12 @@ async fn handshake(
         replayed_from,
     };
 
-    let message = journal.push(
-        Some(conversion::now_timestamp()),
-        pb_events::server_message::Body::Welcome(welcome),
-    );
+    let message = pb_events::ServerMessage {
+        sequence: journal.reserve(),
+        at: Some(conversion::now_timestamp()),
+        request_id: String::new(),
+        body: Some(pb_events::server_message::Body::Welcome(welcome)),
+    };
     send(socket, &message, config)
         .await
         .map_err(|_| SessionEnd::TransportError("failed to write Welcome".into()))?;
@@ -369,10 +370,12 @@ async fn handshake(
             request_id: String::new(),
             metadata: Default::default(),
         };
-        let error = journal.push(
-            Some(conversion::now_timestamp()),
-            pb_events::server_message::Body::Error(detail),
-        );
+        let error = pb_events::ServerMessage {
+            sequence: journal.reserve(),
+            at: Some(conversion::now_timestamp()),
+            request_id: String::new(),
+            body: Some(pb_events::server_message::Body::Error(detail)),
+        };
         let _ = send(socket, &error, config).await;
         return Err(SessionEnd::ProtocolViolation("incompatible protocol".into()));
     }
@@ -403,12 +406,17 @@ async fn handle_client_message(
             "Hello was already received on this connection".into(),
         )),
         Some(pb_events::client_message::Body::Ping(_)) => {
-            let pong = journal.push(
-                Some(conversion::now_timestamp()),
-                pb_events::server_message::Body::Pong(pb_events::Pong {
+            // Per-connection control frames take a stream position but must
+            // not enter the replay ring: replaying one client's Pong to another
+            // would be wrong, and a replayed Welcome would be nonsense.
+            let pong = pb_events::ServerMessage {
+                sequence: journal.reserve(),
+                at: Some(conversion::now_timestamp()),
+                request_id: String::new(),
+                body: Some(pb_events::server_message::Body::Pong(pb_events::Pong {
                     server_time: Some(conversion::now_timestamp()),
-                }),
-            );
+                })),
+            };
             let mut pong = pong;
             pong.request_id = request_id;
             send_quiet(socket, &pong).await;
@@ -419,28 +427,34 @@ async fn handle_client_message(
             for channel in &granted {
                 subscribed.insert(*channel);
             }
-            let ack = journal.push(
-                Some(conversion::now_timestamp()),
-                pb_events::server_message::Body::Ack(pb_common::Ack {
+            let ack = pb_events::ServerMessage {
+                sequence: journal.reserve(),
+                at: Some(conversion::now_timestamp()),
+                request_id: String::new(),
+                body: Some(pb_events::server_message::Body::Ack(pb_common::Ack {
                     request_id: request_id.clone(),
                     accepted: true,
-                }),
-            );
+                })),
+            };
             let mut ack = ack;
             ack.request_id = request_id.clone();
             send_quiet(socket, &ack).await;
             // A health frame immediately after subscribing makes the channel
             // observably live without waiting for the next bus tick.
             let snapshot = app.system().health();
-            let health = journal.push(
-                Some(conversion::now_timestamp()),
-                pb_events::server_message::Body::Health(pb_common::ComponentHealth {
-                    component: "core-engine".to_owned(),
-                    status: conversion::health_status_to_proto(snapshot.overall()),
-                    detail: String::new(),
-                    changed_at: Some(conversion::now_timestamp()),
-                }),
-            );
+            let health = pb_events::ServerMessage {
+                sequence: journal.reserve(),
+                at: Some(conversion::now_timestamp()),
+                request_id: String::new(),
+                body: Some(pb_events::server_message::Body::Health(
+                    pb_common::ComponentHealth {
+                        component: "core-engine".to_owned(),
+                        status: conversion::health_status_to_proto(snapshot.overall()),
+                        detail: String::new(),
+                        changed_at: Some(conversion::now_timestamp()),
+                    },
+                )),
+            };
             let mut health = health;
             health.request_id = request_id;
             send_quiet(socket, &health).await;
@@ -451,13 +465,15 @@ async fn handle_client_message(
             for channel in unsubscribe.channels {
                 subscribed.remove(&channel);
             }
-            let ack = journal.push(
-                Some(conversion::now_timestamp()),
-                pb_events::server_message::Body::Ack(pb_common::Ack {
+            let ack = pb_events::ServerMessage {
+                sequence: journal.reserve(),
+                at: Some(conversion::now_timestamp()),
+                request_id: String::new(),
+                body: Some(pb_events::server_message::Body::Ack(pb_common::Ack {
                     request_id: request_id.clone(),
                     accepted: true,
-                }),
-            );
+                })),
+            };
             let mut ack = ack;
             ack.request_id = request_id;
             send_quiet(socket, &ack).await;
@@ -470,7 +486,11 @@ async fn handle_client_message(
 }
 
 /// Converts a bus event into a protobuf body. `None` means "not pushable yet".
-fn event_body(event: &EngineEvent) -> Option<pb_events::server_message::Body> {
+///
+/// Public because the single writer in [`crate::ws::pump`] is the one that
+/// turns events into frames; the session only delivers them.
+#[must_use]
+pub fn event_body(event: &EngineEvent) -> Option<pb_events::server_message::Body> {
     match event {
         EngineEvent::Log(log) => Some(pb_events::server_message::Body::Log(
             pb_events::LogRecord {
@@ -523,6 +543,15 @@ fn message_channel(message: &pb_events::ServerMessage) -> Option<i32> {
     }
 }
 
+/// Whether an already-encoded frame belongs to a subscribed channel.
+///
+/// Delivery filtering has to work on the encoded message too: frames from the
+/// writer arrive numbered, and the session decides what to forward.
+#[must_use]
+fn message_in(subscribed: &BTreeSet<i32>, message: &pb_events::ServerMessage) -> bool {
+    message_channel(message).is_some_and(|channel| subscribed.contains(&channel))
+}
+
 /// Writes one frame, mapping codec failures onto a transport outcome.
 async fn send(
     socket: &mut WebSocket,
@@ -554,14 +583,16 @@ async fn send_going_away(
     detail: &str,
 ) -> Result<(), CodecError> {
     let _ = (app, connection_id);
-    let message = journal.push(
-        Some(conversion::now_timestamp()),
-        pb_events::server_message::Body::GoingAway(pb_events::GoingAway {
+    let message = pb_events::ServerMessage {
+        sequence: journal.reserve(),
+        at: Some(conversion::now_timestamp()),
+        request_id: String::new(),
+        body: Some(pb_events::server_message::Body::GoingAway(pb_events::GoingAway {
             reason: reason as i32,
             message: detail.to_owned(),
             retry_after_ms: 1_000,
-        }),
-    );
+        })),
+    };
     let bytes = codec::encode(&message, 1024 * 1024)?;
     let _ = socket.send(Message::Binary(axum::body::Bytes::from(bytes))).await;
     // Completing the closing handshake keeps the goodbye frame from being lost

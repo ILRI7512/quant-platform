@@ -69,6 +69,23 @@ pub async fn serve_on(
     listener: TcpListener,
     serving: Serving,
 ) -> Result<(), tonic::transport::Error> {
+    serve_on_until(listener, serving, std::future::pending()).await
+}
+
+/// Serves the control plane until `shutdown` resolves.
+///
+/// Split from [`serve_on`] so the process can react to a termination signal:
+/// without it the server only stops by being killed, and "graceful shutdown
+/// then restart" — which every client reconnection test depends on — is not
+/// exercisable. Passing `pending()` keeps the original unbounded behaviour.
+pub async fn serve_on_until<F>(
+    listener: TcpListener,
+    serving: Serving,
+    shutdown: F,
+) -> Result<(), tonic::transport::Error>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let service = SystemGrpcService::new(serving.app);
 
     Server::builder()
@@ -77,7 +94,7 @@ pub async fn serve_on(
         .layer(TraceLayer::new_for_grpc())
         .layer(tonic_web::GrpcWebLayer::new())
         .add_service(SystemServiceServer::new(service))
-        .serve_with_incoming(TcpListenerStream::new(listener))
+        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
         .await
 }
 
@@ -126,12 +143,25 @@ pub async fn serve_push_on(listener: TcpListener, serving: Serving) -> std::io::
     let path = serving.push_path;
 
     let router = crate::ws::router(state.clone(), &path, &origins);
+
+    // One writer owns the replay journal. Started before the listener so no
+    // event published after the port opens can miss the ring.
+    let pump_shutdown = state.shutdown_subscribe();
+    let pump = tokio::spawn(crate::ws::pump::run(
+        state.app_clone(),
+        state.journal().clone(),
+        state.frames(),
+        pump_shutdown,
+    ));
+
     let join = tokio::spawn(async move {
         // `axum::serve` reports bind/accept failures; a failure here ends the
         // push channel only, never the control plane.
         if let Err(error) = axum::serve(listener, router).await {
             tracing::error!(%error, "websocket listener stopped");
         }
+        // The listener is gone, so the pump has no audience left.
+        pump.abort();
     });
 
     info!(%addr, path = %path, "websocket push channel listening");

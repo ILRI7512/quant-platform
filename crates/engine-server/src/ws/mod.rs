@@ -20,10 +20,11 @@
 pub mod channels;
 pub mod codec;
 pub mod hub;
+pub mod pump;
 pub mod session;
 
 pub use codec::CodecError;
-pub use hub::{EventJournal, Replay, SharedJournal};
+pub use hub::{EventJournal, FrameBus, Replay, SharedJournal};
 pub use session::{SessionConfig, SessionEnd};
 
 use std::sync::Arc;
@@ -43,6 +44,8 @@ pub struct WsState {
     config: Arc<SessionConfig>,
     /// Process-wide replay ring shared by every session.
     journal: SharedJournal,
+    /// Numbered frames fanned out to live sessions.
+    frames: Arc<FrameBus>,
     shutdown: broadcast::Sender<()>,
 }
 
@@ -55,6 +58,7 @@ impl WsState {
             app,
             config: Arc::new(config),
             journal: SharedJournal::new(),
+            frames: Arc::new(FrameBus::default()),
             shutdown,
         }
     }
@@ -69,6 +73,24 @@ impl WsState {
     #[must_use]
     pub fn journal(&self) -> &SharedJournal {
         &self.journal
+    }
+
+    /// The fan-out of already-numbered frames.
+    #[must_use]
+    pub fn frames(&self) -> Arc<FrameBus> {
+        Arc::clone(&self.frames)
+    }
+
+    /// A clone of the application handle.
+    #[must_use]
+    pub fn app_clone(&self) -> EngineApp {
+        self.app.clone()
+    }
+
+    /// A new receiver for the shutdown signal.
+    #[must_use]
+    pub fn shutdown_subscribe(&self) -> broadcast::Receiver<()> {
+        self.shutdown.subscribe()
     }
 
     /// Signal every live session to send `GoingAway` and stop.
@@ -109,12 +131,13 @@ async fn upgrade(
     let shutdown = state.shutdown.subscribe();
     let app = state.app.clone();
     let journal = state.journal.clone();
+    let frames = Arc::clone(&state.frames);
 
     upgrade
         .max_message_size(config.max_frame_bytes)
         .max_frame_size(config.max_frame_bytes)
         .on_upgrade(move |socket| async move {
-            let end = session::run(socket, app, config, journal, shutdown).await;
+            let end = session::run(socket, app, config, journal, frames, shutdown).await;
             tracing::debug!(outcome = end.label(), "websocket session ended");
         })
 }

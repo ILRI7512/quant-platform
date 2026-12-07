@@ -12,7 +12,7 @@ use anyhow::Context;
 use quant_engine::config::Config;
 use quant_engine_api::EngineApp;
 use quant_engine_server::server::{
-    Serving, bind, bind_address, push_bind_address, serve_on, serve_push_on,
+    Serving, bind, bind_address, push_bind_address, serve_on_until, serve_push_on,
 };
 use tracing::info;
 
@@ -66,9 +66,18 @@ async fn main() -> anyhow::Result<()> {
 
     info!(%addr, "control plane listening (gRPC + gRPC-Web)");
     events.lifecycle("running", "control plane is accepting requests");
-    serve_on(listener, serving)
-        .await
-        .context("server terminated")?;
+
+    // Stop on Ctrl+C (and SIGTERM on Unix) so a restart does not require a
+    // kill. Without this every shutdown is a crash, which makes the difference
+    // between a graceful restart and a hard kill impossible to test.
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    spawn_signal_watcher(stop_tx);
+
+    serve_on_until(listener, serving, async move {
+        let _ = stop_rx.await;
+    })
+    .await
+    .context("server terminated")?;
 
     events.lifecycle("stopping", "control plane is shutting down");
     if let Some(handle) = push {
@@ -77,6 +86,39 @@ async fn main() -> anyhow::Result<()> {
     }
     events.lifecycle("stopped", "control plane has stopped");
     Ok(())
+}
+
+/// Resolves when the process is asked to stop.
+///
+/// A failing `ctrl_c` (no console, restricted signals) is not fatal: the
+/// process then behaves as before and a kill remains the way out.
+fn spawn_signal_watcher(stop: tokio::sync::oneshot::Sender<()>) {
+    tokio::spawn(async move {
+        let interrupt = tokio::signal::ctrl_c();
+        #[cfg(unix)]
+        {
+            let mut terminate =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        info!(%error, "SIGTERM handler unavailable; only Ctrl+C stops the engine");
+                        let _ = interrupt.await;
+                        let _ = stop.send(());
+                        return;
+                    }
+                };
+            tokio::select! {
+                _ = interrupt => info!("interrupt received; shutting down"),
+                _ = terminate.recv() => info!("SIGTERM received; shutting down"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = interrupt.await;
+            info!("interrupt received; shutting down");
+        }
+        let _ = stop.send(());
+    });
 }
 
 /// Resolves the configuration file path from `--config`, `$QUANT_CONFIG`, or

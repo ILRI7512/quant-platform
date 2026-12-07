@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use quant_proto::v1::events as pb_events;
+use tokio::sync::broadcast;
 
 /// Default number of messages retained for replay.
 pub const DEFAULT_JOURNAL_CAPACITY: usize = 512;
@@ -37,6 +38,15 @@ pub struct EventJournal {
     entries: VecDeque<pb_events::ServerMessage>,
     capacity: usize,
     last_sequence: u64,
+    /// Highest sequence that has ever been evicted from the ring.
+    ///
+    /// The retained set is a suffix of the *recorded* frames, but the sequence
+    /// space itself has holes: per-connection control frames (Welcome, Ack,
+    /// Pong) take a number without being recorded, because replaying them to a
+    /// different client would be wrong. Resumability therefore cannot be
+    /// decided from `oldest_sequence` alone — this watermark records what was
+    /// actually lost.
+    evicted_before: u64,
 }
 
 impl EventJournal {
@@ -53,6 +63,7 @@ impl EventJournal {
             entries: VecDeque::with_capacity(capacity.max(1)),
             capacity: capacity.max(1),
             last_sequence: 0,
+            evicted_before: 0,
         }
     }
 
@@ -71,9 +82,27 @@ impl EventJournal {
         };
         self.entries.push_back(message.clone());
         while self.entries.len() > self.capacity {
-            self.entries.pop_front();
+            if let Some(dropped) = self.entries.pop_front() {
+                self.evicted_before = self.evicted_before.max(dropped.sequence);
+            }
         }
         message
+    }
+
+    /// Allocates a sequence number for a frame that must not be retained.
+    ///
+    /// Per-connection control frames use this: they need a strictly increasing
+    /// position on the client's stream, but recording them would make one
+    /// client's `Welcome` replayable to another.
+    pub fn reserve(&mut self) -> u64 {
+        self.last_sequence = self.last_sequence.saturating_add(1);
+        self.last_sequence
+    }
+
+    /// Highest sequence that has been evicted, 0 when nothing was lost.
+    #[must_use]
+    pub fn evicted_before(&self) -> u64 {
+        self.evicted_before
     }
 
     /// Records a message that already carries its sequence.
@@ -81,7 +110,9 @@ impl EventJournal {
         self.last_sequence = self.last_sequence.max(message.sequence);
         self.entries.push_back(message);
         while self.entries.len() > self.capacity {
-            self.entries.pop_front();
+            if let Some(dropped) = self.entries.pop_front() {
+                self.evicted_before = self.evicted_before.max(dropped.sequence);
+            }
         }
     }
 
@@ -131,11 +162,13 @@ impl EventJournal {
             return Replay::UpToDate;
         }
 
-        // Retention is a contiguous suffix of the sequence space, so a single
-        // boundary check decides whether the gap is bridgeable.
-        let oldest = self.oldest_sequence();
-        if resume_after.saturating_add(1) < oldest {
-            return Replay::Unavailable { oldest };
+        // Whether the gap is bridgeable is decided by what was actually lost,
+        // not by the oldest retained number: control frames leave holes in the
+        // sequence space that were never recorded and never will be.
+        if resume_after < self.evicted_before {
+            return Replay::Unavailable {
+                oldest: self.oldest_sequence(),
+            };
         }
 
         let messages = self
@@ -154,6 +187,53 @@ impl Default for EventJournal {
         Self::new()
     }
 }
+
+/// Fan-out of already-sequenced frames to live sessions.
+///
+/// The bus delivers *domain* events; this type delivers *evidence*: each frame
+/// has exactly one sequence number and one journal entry, produced once by the
+/// single writer in [`crate::ws::pump`]. Sessions therefore have nothing to
+/// assign and cannot disagree about numbering.
+#[derive(Debug, Clone)]
+pub struct FrameBus {
+    sender: broadcast::Sender<pb_events::ServerMessage>,
+}
+
+impl FrameBus {
+    /// Creates a fan-out with the given per-subscriber capacity.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let (sender, _rx) = broadcast::channel(capacity.max(1));
+        Self { sender }
+    }
+
+    /// Publishes one frame. Returns `false` when nobody is subscribed.
+    #[must_use]
+    pub fn publish(&self, frame: pb_events::ServerMessage) -> bool {
+        self.sender.send(frame).is_ok()
+    }
+
+    /// Subscribes a session to the frame stream.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<pb_events::ServerMessage> {
+        self.sender.subscribe()
+    }
+
+    /// Number of live subscribers.
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        self.sender.receiver_count()
+    }
+}
+
+impl Default for FrameBus {
+    fn default() -> Self {
+        Self::with_capacity(FRAME_BUS_CAPACITY)
+    }
+}
+
+/// Capacity of the frame fan-out per session.
+pub const FRAME_BUS_CAPACITY: usize = 1024;
 
 /// The journal shared by every session of one process.
 ///
@@ -200,6 +280,33 @@ impl SharedJournal {
             Err(poisoned) => poisoned.into_inner(),
         };
         journal.push(at, body)
+    }
+
+    /// Allocates a sequence for a frame that must not enter the replay ring.
+    pub fn reserve(&self) -> u64 {
+        let mut journal = match self.inner.lock() {
+            Ok(journal) => journal,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        journal.reserve()
+    }
+
+    /// Records a frame that already carries its sequence.
+    pub fn record(&self, message: pb_events::ServerMessage) {
+        let mut journal = match self.inner.lock() {
+            Ok(journal) => journal,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        journal.record(message);
+    }
+
+    /// Highest sequence evicted from the ring.
+    #[must_use]
+    pub fn evicted_before(&self) -> u64 {
+        match self.inner.lock() {
+            Ok(journal) => journal.evicted_before(),
+            Err(poisoned) => poisoned.into_inner().evicted_before(),
+        }
     }
 
     /// Answers a client that last processed `resume_after`.

@@ -26,4 +26,4 @@ pub mod redact;
 pub mod usecases;
 
 pub use app::EngineApp;
-pub use context::RequestContext;
+pub use context::{RequestContext, ANONYMOUS_CLIENT};
