@@ -83,6 +83,9 @@ mod tests {
         }
 
         let app = EngineApp::with_health_probe(BuildInfo::current(), Arc::new(Degraded));
-        assert_eq!(app.system().health().overall(), quant_engine::health::Health::Degraded);
+        assert_eq!(
+            app.system().health().overall(),
+            quant_engine::health::Health::Degraded
+        );
     }
 }

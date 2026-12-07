@@ -114,10 +114,11 @@ fn parse_component(part: Option<&str>, raw: &str) -> Result<u32, EngineError> {
             reason: "expected three numeric components",
         });
     };
-    part.parse::<u32>().map_err(|_| EngineError::InvalidVersion {
-        value: raw.to_owned(),
-        reason: "components must be base-10 integers",
-    })
+    part.parse::<u32>()
+        .map_err(|_| EngineError::InvalidVersion {
+            value: raw.to_owned(),
+            reason: "components must be base-10 integers",
+        })
 }
 
 impl TryFrom<String> for SemVer {

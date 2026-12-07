@@ -309,7 +309,7 @@ class PushProbe {
   private readonly inbox: Uint8Array[] = [];
   private waiters: ((frame: Uint8Array) => void)[] = [];
 
-  async connect(resumeAfter = 0n): Promise<void> {
+  async connect(resumeAfter = 0n, epoch = ""): Promise<void> {
     const socket = new WebSocket(PUSH_URL);
     socket.binaryType = "arraybuffer";
     this.socket = socket;
@@ -347,6 +347,7 @@ class PushProbe {
             client: "web-e2e/0.1.0",
             subscribe: [Channel.HEALTH, Channel.LOG, Channel.SYSTEM],
             resumeAfter,
+            epoch,
           } as never,
         },
       }),
@@ -436,25 +437,58 @@ describeLive("WebSocket reconnect", () => {
   it("resumes from the last processed sequence without resync", async () => {
     const first = new PushProbe();
     let lastSequence = 0n;
+    let epoch = "";
     try {
       await first.connect();
       const welcome = decodeServer(await first.next());
       lastSequence = welcome.sequence;
       expect(welcome.body.case).toBe("welcome");
+      if (welcome.body.case === "welcome") {
+        epoch = welcome.body.value.epoch;
+      }
     } finally {
       first.close();
     }
 
     // Reconnect and ask for everything after the last frame we saw. An
     // immediate reconnect is within the journal window, so the server should
-    // not demand a resync.
+    // not demand a resync. The epoch must travel with the position: a bare
+    // sequence number is not comparable across a restart, so the server
+    // deliberately refuses to trust one.
+    const second = new PushProbe();
+    try {
+      await second.connect(lastSequence, epoch);
+      const welcome = decodeServer(await second.next());
+      expect(welcome.body.case).toBe("welcome");
+      if (welcome.body.case === "welcome") {
+        expect(welcome.body.value.resyncRequired).toBe(false);
+        expect(welcome.body.value.epoch).toBe(epoch);
+      }
+    } finally {
+      second.close();
+    }
+  });
+
+  it("demands a resync when a position arrives without its epoch", async () => {
+    const first = new PushProbe();
+    let lastSequence = 0n;
+    try {
+      await first.connect();
+      const welcome = decodeServer(await first.next());
+      lastSequence = welcome.sequence;
+    } finally {
+      first.close();
+    }
+
+    // A position with no epoch cannot be attributed to any process, so it must
+    // not be silently treated as "up to date".
     const second = new PushProbe();
     try {
       await second.connect(lastSequence);
       const welcome = decodeServer(await second.next());
       expect(welcome.body.case).toBe("welcome");
       if (welcome.body.case === "welcome") {
-        expect(welcome.body.value.resyncRequired).toBe(false);
+        expect(welcome.body.value.resyncRequired).toBe(true);
       }
     } finally {
       second.close();

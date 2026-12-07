@@ -175,12 +175,10 @@ pub async fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
 
 /// Parses the configured bind address into a socket address.
 pub fn bind_address(config: &Config) -> Result<SocketAddr, String> {
-    config.bind_address().parse().map_err(|err| {
-        format!(
-            "invalid bind address {:?}: {err}",
-            config.bind_address()
-        )
-    })
+    config
+        .bind_address()
+        .parse()
+        .map_err(|err| format!("invalid bind address {:?}: {err}", config.bind_address()))
 }
 
 /// Parses the push-channel bind address.

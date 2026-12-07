@@ -57,10 +57,7 @@ impl RequestContext {
     ///
     /// A blank client identity is rejected: an anonymous caller would defeat
     /// the audit trail that every mutating operation must write.
-    pub fn new(
-        request_id: Option<String>,
-        client: impl Into<String>,
-    ) -> Result<Self, EngineError> {
+    pub fn new(request_id: Option<String>, client: impl Into<String>) -> Result<Self, EngineError> {
         let client = client.into();
         if client.trim().is_empty() {
             return Err(EngineError::Config(
@@ -136,9 +133,7 @@ fn remaining_at(now: Duration, deadline_at: Option<Duration>) -> Option<Duration
 /// clock adjustment cannot resurrect an expired request.
 fn now_monotonic() -> Duration {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
+    START.get_or_init(std::time::Instant::now).elapsed()
 }
 
 /// Generates a correlation id without pulling a UUID dependency.

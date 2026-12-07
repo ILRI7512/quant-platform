@@ -72,10 +72,7 @@ mod tests {
     #[test]
     fn every_variant_maps_to_a_distinct_status() {
         let samples = [
-            (
-                EngineError::Config("x".into()),
-                Code::InvalidArgument,
-            ),
+            (EngineError::Config("x".into()), Code::InvalidArgument),
             (
                 EngineError::NotFound {
                     entity: "session",

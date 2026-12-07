@@ -101,8 +101,11 @@ impl EventJournal {
     ///
     /// The caller sets `sequence` on the message from the returned value, so
     /// there is a single source of truth for ordering.
-    pub fn push(&mut self, at: Option<prost_types::Timestamp>, body: pb_events::server_message::Body)
-    -> pb_events::ServerMessage {
+    pub fn push(
+        &mut self,
+        at: Option<prost_types::Timestamp>,
+        body: pb_events::server_message::Body,
+    ) -> pb_events::ServerMessage {
         self.last_sequence = self.last_sequence.saturating_add(1);
         let message = pb_events::ServerMessage {
             sequence: self.last_sequence,

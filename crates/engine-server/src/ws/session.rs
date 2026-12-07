@@ -120,8 +120,7 @@ pub async fn run(
         }
     };
 
-    let channels =
-        match handshake(&mut socket, &journal, &connection_id, &hello, &config).await {
+    let channels = match handshake(&mut socket, &journal, &connection_id, &hello, &config).await {
         Ok(channels) => channels,
         Err(end) => return end,
     };
@@ -380,7 +379,9 @@ async fn handshake(
             body: Some(pb_events::server_message::Body::Error(detail)),
         };
         let _ = send(socket, &error, config).await;
-        return Err(SessionEnd::ProtocolViolation("incompatible protocol".into()));
+        return Err(SessionEnd::ProtocolViolation(
+            "incompatible protocol".into(),
+        ));
     }
 
     for missed_message in missed {
@@ -495,16 +496,14 @@ async fn handle_client_message(
 #[must_use]
 pub fn event_body(event: &EngineEvent) -> Option<pb_events::server_message::Body> {
     match event {
-        EngineEvent::Log(log) => Some(pb_events::server_message::Body::Log(
-            pb_events::LogRecord {
-                at: Some(conversion::now_timestamp()),
-                level: log.level.clone(),
-                target: log.target.clone(),
-                message: log.message.clone(),
-                request_id: log.request_id.clone(),
-                fields: Default::default(),
-            },
-        )),
+        EngineEvent::Log(log) => Some(pb_events::server_message::Body::Log(pb_events::LogRecord {
+            at: Some(conversion::now_timestamp()),
+            level: log.level.clone(),
+            target: log.target.clone(),
+            message: log.message.clone(),
+            request_id: log.request_id.clone(),
+            fields: Default::default(),
+        })),
         EngineEvent::Health(event) => {
             let snapshot = &event.snapshot;
             Some(pb_events::server_message::Body::Health(
@@ -572,7 +571,9 @@ async fn send(
 /// handled by the next loop iteration.
 async fn send_quiet(socket: &mut WebSocket, message: &pb_events::ServerMessage) {
     if let Ok(bytes) = codec::encode(message, 16 * 1024 * 1024) {
-        let _ = socket.send(Message::Binary(axum::body::Bytes::from(bytes))).await;
+        let _ = socket
+            .send(Message::Binary(axum::body::Bytes::from(bytes)))
+            .await;
     }
 }
 
@@ -590,14 +591,18 @@ async fn send_going_away(
         sequence: journal.reserve(),
         at: Some(conversion::now_timestamp()),
         request_id: String::new(),
-        body: Some(pb_events::server_message::Body::GoingAway(pb_events::GoingAway {
-            reason: reason as i32,
-            message: detail.to_owned(),
-            retry_after_ms: 1_000,
-        })),
+        body: Some(pb_events::server_message::Body::GoingAway(
+            pb_events::GoingAway {
+                reason: reason as i32,
+                message: detail.to_owned(),
+                retry_after_ms: 1_000,
+            },
+        )),
     };
     let bytes = codec::encode(&message, 1024 * 1024)?;
-    let _ = socket.send(Message::Binary(axum::body::Bytes::from(bytes))).await;
+    let _ = socket
+        .send(Message::Binary(axum::body::Bytes::from(bytes)))
+        .await;
     // Completing the closing handshake keeps the goodbye frame from being lost
     // in a half-open socket that the client would read as a network failure.
     let _ = socket.send(Message::Close(None)).await;

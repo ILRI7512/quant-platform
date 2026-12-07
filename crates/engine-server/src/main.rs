@@ -3,7 +3,6 @@
 //! M0 starts the control plane and the push channel. No market data, no
 //! trading, no plugin loading: those arrive in M1 and later.
 
-
 // Tests assert with `unwrap`/`expect`/`panic!` on purpose: a failing check
 // must abort the test, and the panic message is the report.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]

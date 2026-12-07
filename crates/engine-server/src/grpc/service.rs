@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_core::Stream;
-use quant_engine::error::BuildInfo;
+use quant_engine::error::{BuildInfo, EngineError};
 use quant_engine_api::EngineApp;
 use quant_engine_api::context::RequestContext;
 use quant_proto::v1::common as pb_common;
@@ -92,6 +92,37 @@ fn audit_context(request_id: Option<String>) -> RequestContext {
     RequestContext::anonymous(request_id)
 }
 
+/// Reads the `grpc-timeout` header, if the caller sent one.
+///
+/// A browser has no protobuf envelope in hand and expresses its budget only
+/// this way, so the header must count as a real deadline — not a decoration
+/// honoured by one RPC and ignored by the rest.
+fn header_deadline<T>(request: &Request<T>) -> Option<Duration> {
+    request
+        .metadata()
+        .get("grpc-timeout")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_grpc_timeout)
+        .flatten()
+}
+
+/// Attaches the effective deadline to a context and refuses an already-expired
+/// request.
+///
+/// The proto deadline wins when both sources are present: it is the one the
+/// caller computed against its own clock, so it survives a hop that rewrites
+/// transport headers. Every RPC goes through this function; a method that
+/// skipped it would silently serve calls its caller already abandoned.
+fn authorize_context(
+    context: RequestContext,
+    envelope: Option<&pb_common::RequestContext>,
+    header: Option<Duration>,
+) -> Result<RequestContext, EngineError> {
+    let context = context.with_deadline(remaining_deadline(envelope).or(header));
+    context.ensure_not_expired()?;
+    Ok(context)
+}
+
 /// How one RPC ended, for the audit record.
 #[derive(Debug, Clone, Copy)]
 enum AuditOutcome<'a> {
@@ -166,7 +197,25 @@ impl pb_system::system_service_server::SystemService for SystemGrpcService {
         let request_id = request_id_from_metadata(&request);
         self.record_request_id(request_id.as_deref());
 
-        let context = audit_context(request_id);
+        let context = match authorize_context(
+            audit_context(request_id.clone()),
+            None,
+            header_deadline(&request),
+        ) {
+            Ok(context) => context,
+            Err(error) => {
+                let reason = error.to_string();
+                self.audit(
+                    &audit_context(request_id),
+                    "GetVersion",
+                    AuditOutcome::Failed {
+                        code: error.error_code(),
+                        reason: &reason,
+                    },
+                );
+                return Err(to_status_with_id(&error, ""));
+            }
+        };
         self.audit(&context, "GetVersion", AuditOutcome::Ok);
 
         Ok(Response::new(pb_system::GetVersionResponse {
@@ -182,20 +231,17 @@ impl pb_system::system_service_server::SystemService for SystemGrpcService {
         let request_id = request_id_from_metadata(&request);
         self.record_request_id(request_id.as_deref());
 
-        let header_deadline = request
-            .metadata()
-            .get("grpc-timeout")
-            .and_then(|value| value.to_str().ok())
-            .and_then(parse_grpc_timeout)
-            .flatten();
+        let header_deadline = header_deadline(&request);
 
         let inner = request.into_inner();
         let context = RequestContext::new(request_id, inner.client.clone())
             .map_err(|error| to_status_with_id(&error, ""))?;
         // The proto deadline wins when both are present: it is the one the
         // caller computed against its own clock.
-        let deadline = remaining_deadline(&inner.context).or(header_deadline);
-        let context = context.with_deadline(deadline);
+        let context = match authorize_context(context, inner.context.as_ref(), header_deadline) {
+            Ok(context) => context,
+            Err(error) => return Err(to_status_with_id(&error, "")),
+        };
 
         // A request that omits the version field is malformed, not
         // incompatible: without this check `None` becomes `0.0` and the caller
@@ -232,8 +278,8 @@ impl pb_system::system_service_server::SystemService for SystemGrpcService {
             // A protocol mismatch is a normal answer the client must be able
             // to read, so it travels in the payload. Everything else is a
             // genuinely bad request and becomes a status.
-            Err(error) if error.error_code() == 3 => Ok(Response::new(
-                pb_system::NegotiateResponse {
+            Err(error) if error.error_code() == 3 => {
+                Ok(Response::new(pb_system::NegotiateResponse {
                     compatible: false,
                     protocol: Some(conversion::protocol_to_proto(
                         quant_engine::error::ProtocolRevision::CURRENT,
@@ -243,8 +289,8 @@ impl pb_system::system_service_server::SystemService for SystemGrpcService {
                         &context.request_id,
                     )),
                     server_time: Some(conversion::now_timestamp()),
-                },
-            )),
+                }))
+            }
             Err(error) => {
                 let reason = error.to_string();
                 self.audit(
@@ -268,7 +314,14 @@ impl pb_system::system_service_server::SystemService for SystemGrpcService {
         let request_id = request_id_from_metadata(&request);
         self.record_request_id(request_id.as_deref());
 
-        let context = audit_context(request_id);
+        let context = match authorize_context(
+            audit_context(request_id.clone()),
+            None,
+            header_deadline(&request),
+        ) {
+            Ok(context) => context,
+            Err(error) => return Err(to_status_with_id(&error, "")),
+        };
         self.audit(&context, "GetHealth", AuditOutcome::Ok);
 
         Ok(Response::new(conversion::health_to_proto(
@@ -289,6 +342,7 @@ impl pb_system::system_service_server::SystemService for SystemGrpcService {
         let request_id = request_id_from_metadata(&request);
         self.record_request_id(request_id.as_deref());
 
+        let header_deadline = header_deadline(&request);
         let inner = request.into_inner();
         let declared_id = Some(inner.context.clone().unwrap_or_default().request_id)
             .filter(|value| !value.trim().is_empty())
@@ -302,6 +356,10 @@ impl pb_system::system_service_server::SystemService for SystemGrpcService {
 
         let context = RequestContext::new(declared_id, client)
             .map_err(|error| to_status_with_id(&error, ""))?;
+        let context = match authorize_context(context, inner.context.as_ref(), header_deadline) {
+            Ok(context) => context,
+            Err(error) => return Err(to_status_with_id(&error, "")),
+        };
 
         let echoed = self
             .app
@@ -328,6 +386,7 @@ impl pb_system::system_service_server::SystemService for SystemGrpcService {
         let request_id = request_id_from_metadata(&request);
         self.record_request_id(request_id.as_deref());
 
+        let header_deadline = header_deadline(&request);
         let inner = request.into_inner();
         // A read-only stream has no audit obligation, so an omitted identity is
         // not an error here: it falls back to a well-known anonymous label
@@ -342,6 +401,12 @@ impl pb_system::system_service_server::SystemService for SystemGrpcService {
 
         let context = RequestContext::new(request_id, client)
             .map_err(|error| to_status_with_id(&error, ""))?;
+        // A stream honours the deadline too: a caller that gave up must not
+        // keep a producer task alive behind it.
+        let context = match authorize_context(context, inner.context.as_ref(), header_deadline) {
+            Ok(context) => context,
+            Err(error) => return Err(to_status_with_id(&error, "")),
+        };
 
         let total = clamp_events(inner.max_events);
         let interval = Duration::from_millis(u64::from(clamp_interval(inner.interval_ms)));
@@ -378,8 +443,8 @@ impl pb_system::system_service_server::SystemService for SystemGrpcService {
 }
 
 /// Deadline carried inside `RequestContext` proto, if any.
-fn remaining_deadline(context: &Option<pb_common::RequestContext>) -> Option<Duration> {
-    let deadline_ms = context.as_ref()?.deadline_unix_ms;
+fn remaining_deadline(context: Option<&pb_common::RequestContext>) -> Option<Duration> {
+    let deadline_ms = context?.deadline_unix_ms;
     if deadline_ms <= 0 {
         return None;
     }
@@ -392,7 +457,9 @@ fn remaining_deadline(context: &Option<pb_common::RequestContext>) -> Option<Dur
     .unwrap_or(0);
     let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
     let remaining_ms = deadline_ms.saturating_sub(now_ms);
-    Some(Duration::from_millis(u64::try_from(remaining_ms).unwrap_or(0)))
+    Some(Duration::from_millis(
+        u64::try_from(remaining_ms).unwrap_or(0),
+    ))
 }
 
 /// Convenience alias matching the generated trait name.
@@ -407,10 +474,19 @@ mod tests {
 
     #[test]
     fn grpc_timeout_units_are_parsed() {
-        assert_eq!(parse_grpc_timeout("100m"), Some(Some(Duration::from_millis(100))));
+        assert_eq!(
+            parse_grpc_timeout("100m"),
+            Some(Some(Duration::from_millis(100)))
+        );
         assert_eq!(parse_grpc_timeout("2S"), Some(Some(Duration::from_secs(2))));
-        assert_eq!(parse_grpc_timeout("5H"), Some(Some(Duration::from_secs(18_000))));
-        assert_eq!(parse_grpc_timeout("7n"), Some(Some(Duration::from_nanos(7))));
+        assert_eq!(
+            parse_grpc_timeout("5H"),
+            Some(Some(Duration::from_secs(18_000)))
+        );
+        assert_eq!(
+            parse_grpc_timeout("7n"),
+            Some(Some(Duration::from_nanos(7)))
+        );
     }
 
     #[test]

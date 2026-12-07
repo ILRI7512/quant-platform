@@ -4,8 +4,8 @@
 //! encoding in one place means the framing rule is stated once and the
 //! session loop never has to think about bytes.
 
-use quant_proto::v1::events as pb_events;
 use prost::Message;
+use quant_proto::v1::events as pb_events;
 
 /// Error produced while turning a frame into a message or back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,8 +65,7 @@ pub fn decode(bytes: &[u8], limit: usize) -> Result<pb_events::ClientMessage, Co
             limit,
         });
     }
-    pb_events::ClientMessage::decode(bytes)
-        .map_err(|err| CodecError::Decode(err.to_string()))
+    pb_events::ClientMessage::decode(bytes).map_err(|err| CodecError::Decode(err.to_string()))
 }
 
 #[cfg(test)]
@@ -104,9 +103,7 @@ mod tests {
     fn client_messages_round_trip_through_a_frame() {
         let message = pb_events::ClientMessage {
             request_id: "ping-1".into(),
-            body: Some(pb_events::client_message::Body::Ping(
-                pb_events::Ping {},
-            )),
+            body: Some(pb_events::client_message::Body::Ping(pb_events::Ping {})),
         };
         let bytes = message.encode_to_vec();
         let decoded = decode(&bytes, 1024).expect("must decode");

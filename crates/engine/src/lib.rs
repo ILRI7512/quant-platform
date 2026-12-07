@@ -21,11 +21,9 @@
 //! rules to run inside a test harness, a CLI or the gRPC server without
 //! change.
 
-
 // Tests assert with `unwrap`/`expect`/`panic!` on purpose: a failing check
 // must abort the test, and the panic message is the report.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-
 #![deny(missing_docs)]
 
 pub mod config;

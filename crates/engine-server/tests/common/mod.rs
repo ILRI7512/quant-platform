@@ -62,7 +62,9 @@ impl TestEngine {
         let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
             .expect("ephemeral bind must succeed");
-        let addr = listener.local_addr().expect("local_addr is always available");
+        let addr = listener
+            .local_addr()
+            .expect("local_addr is always available");
 
         let push_listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await

@@ -62,11 +62,7 @@ pub async fn run(
 }
 
 /// Turns one bus event into a journaled frame and publishes it.
-fn record_and_publish(
-    journal: &SharedJournal,
-    frames: &FrameBus,
-    event: &EngineEvent,
-) {
+fn record_and_publish(journal: &SharedJournal, frames: &FrameBus, event: &EngineEvent) {
     let Some(body) = crate::ws::session::event_body(event) else {
         return;
     };
@@ -155,10 +151,18 @@ mod tests {
 
         // Give the pump a chance to subscribe before publishing.
         tokio::task::yield_now().await;
-        app.events()
-            .log(&quant_engine_api::RequestContext::new(None, "test/1.0").expect("valid"), "info", "t", "orphan");
-        app.events()
-            .log(&quant_engine_api::RequestContext::new(None, "test/1.0").expect("valid"), "info", "t", "orphan2");
+        app.events().log(
+            &quant_engine_api::RequestContext::new(None, "test/1.0").expect("valid"),
+            "info",
+            "t",
+            "orphan",
+        );
+        app.events().log(
+            &quant_engine_api::RequestContext::new(None, "test/1.0").expect("valid"),
+            "info",
+            "t",
+            "orphan2",
+        );
 
         // Wait for both to land without depending on a fixed sleep duration.
         for _ in 0..100 {

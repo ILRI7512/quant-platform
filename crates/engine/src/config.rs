@@ -137,7 +137,6 @@ pub struct ServerConfig {
     pub max_message_bytes: usize,
 }
 
-
 /// Logging behaviour.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,9 +185,8 @@ impl Config {
     /// Loads and validates a TOML configuration file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, EngineError> {
         let path = path.as_ref();
-        let raw = std::fs::read_to_string(path).map_err(|err| {
-            EngineError::Config(format!("cannot read {}: {err}", path.display()))
-        })?;
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| EngineError::Config(format!("cannot read {}: {err}", path.display())))?;
         Self::from_toml_str(&raw)
     }
 

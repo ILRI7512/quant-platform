@@ -86,7 +86,8 @@ impl SystemUseCases {
         // caller's identity and maps the outcome into its own value type so
         // the transport never sees a domain struct it could mistake for its
         // own.
-        let agreed = protocol::negotiate(ProtocolRevision::CURRENT, client_revision, &context.client)?;
+        let agreed =
+            protocol::negotiate(ProtocolRevision::CURRENT, client_revision, &context.client)?;
         Ok(Negotiation {
             revision: agreed.revision,
         })
@@ -99,11 +100,7 @@ impl SystemUseCases {
     }
 
     /// Round-trip probe used by the cross-language test suites.
-    pub fn echo(
-        &self,
-        context: &RequestContext,
-        payload: String,
-    ) -> Result<Echo, EngineError> {
+    pub fn echo(&self, context: &RequestContext, payload: String) -> Result<Echo, EngineError> {
         context.ensure_not_expired()?;
 
         let started = std::time::Instant::now();
@@ -160,7 +157,10 @@ mod tests {
     #[test]
     fn describe_reports_the_crate_version() {
         let cases = cases();
-        assert_eq!(cases.describe().version.to_string(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            cases.describe().version.to_string(),
+            env!("CARGO_PKG_VERSION")
+        );
     }
 
     #[test]

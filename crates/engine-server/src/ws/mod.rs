@@ -171,7 +171,10 @@ mod tests {
     #[test]
     fn an_empty_allow_list_accepts_any_origin() {
         let mut headers = HeaderMap::new();
-        headers.insert(header::ORIGIN, "http://evil.example".parse().expect("valid"));
+        headers.insert(
+            header::ORIGIN,
+            "http://evil.example".parse().expect("valid"),
+        );
         assert!(check_origin(&headers, &[]).is_ok());
     }
 
@@ -194,7 +197,10 @@ mod tests {
 
     #[test]
     fn shutdown_is_a_no_op_without_sessions() {
-        let state = WsState::new(EngineApp::new(quant_engine::error::BuildInfo::current()), SessionConfig::default());
+        let state = WsState::new(
+            EngineApp::new(quant_engine::error::BuildInfo::current()),
+            SessionConfig::default(),
+        );
         assert_eq!(state.session_count(), 0);
         state.shutdown();
     }

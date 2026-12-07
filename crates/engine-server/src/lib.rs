@@ -13,11 +13,9 @@
 //! another gRPC stack replaces [`grpc`] only; the use cases and their tests
 //! stay untouched.
 
-
 // Tests assert with `unwrap`/`expect`/`panic!` on purpose: a failing check
 // must abort the test, and the panic message is the report.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-
 #![deny(missing_docs)]
 
 pub mod conversion;

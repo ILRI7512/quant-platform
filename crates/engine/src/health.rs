@@ -71,12 +71,7 @@ impl HealthSnapshot {
     }
 
     /// Convenience constructor for recording a component in one call.
-    pub fn set(
-        &mut self,
-        component: impl Into<String>,
-        health: Health,
-        detail: impl Into<String>,
-    ) {
+    pub fn set(&mut self, component: impl Into<String>, health: Health, detail: impl Into<String>) {
         self.record(ComponentReport {
             component: component.into(),
             health,

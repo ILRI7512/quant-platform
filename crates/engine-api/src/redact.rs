@@ -54,7 +54,11 @@ const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "digest", "token", "apikey"];
 /// Returns true when `key` names a sensitive field.
 #[must_use]
 pub fn is_sensitive_key(key: &str) -> bool {
-    let lowered = key.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+    let lowered = key
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase();
     SENSITIVE_KEYS
         .iter()
         .any(|sensitive| lowered.contains(sensitive))
@@ -159,7 +163,11 @@ fn match_sensitive_assignment(input: &str, index: usize) -> Option<(usize, usize
     }
 
     // An optional opening quote is part of the key, e.g. `"password": ...`.
-    let key_quote = input.get(index..)?.chars().next().filter(|c| *c == '"' || *c == '\'');
+    let key_quote = input
+        .get(index..)?
+        .chars()
+        .next()
+        .filter(|c| *c == '"' || *c == '\'');
     let key_start = index + key_quote.map_or(0, char::len_utf8);
     let rest = input.get(key_start..)?;
     let lowered = rest.to_ascii_lowercase();
@@ -199,10 +207,7 @@ fn match_sensitive_assignment(input: &str, index: usize) -> Option<(usize, usize
         let trimmed = remaining.trim_start();
         let mut value_start = key_start + consumed + (remaining.len() - trimmed.len());
 
-        let value_quote = trimmed
-            .chars()
-            .next()
-            .filter(|c| *c == '"' || *c == '\'');
+        let value_quote = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'');
         if let Some(quote) = value_quote {
             value_start += quote.len_utf8();
         }
@@ -294,7 +299,10 @@ mod tests {
     fn redacts_authorization_header_with_scheme() {
         let out = redact("Authorization: Bearer eyJhbGciOi.payload.sig");
         assert!(!out.contains("eyJhbGciOi"), "got: {out}");
-        assert!(!out.contains("Bearer"), "the scheme itself is scrubbed too: {out}");
+        assert!(
+            !out.contains("Bearer"),
+            "the scheme itself is scrubbed too: {out}"
+        );
     }
 
     #[test]
@@ -333,7 +341,13 @@ mod tests {
 
     #[test]
     fn is_sensitive_key_matches_known_names() {
-        for key in ["password", "MT5_PASSWORD", "api_key", "Authorization", "\"secret\""] {
+        for key in [
+            "password",
+            "MT5_PASSWORD",
+            "api_key",
+            "Authorization",
+            "\"secret\"",
+        ] {
             assert!(is_sensitive_key(key), "{key} must be sensitive");
         }
         for key in ["symbol", "volume", "price"] {

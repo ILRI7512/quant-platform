@@ -82,7 +82,11 @@ async fn handshake(socket: &mut Socket, subscribe: Vec<pb_events::Channel>) -> p
     )
     .await;
 
-    match next_binary(socket).await.expect("a Welcome is required").body {
+    match next_binary(socket)
+        .await
+        .expect("a Welcome is required")
+        .body
+    {
         Some(pb_events::server_message::Body::Welcome(welcome)) => welcome,
         other => panic!("expected Welcome, got {other:?}"),
     }
@@ -115,7 +119,11 @@ async fn handshake_resuming(
     )
     .await;
 
-    match next_binary(socket).await.expect("a Welcome is required").body {
+    match next_binary(socket)
+        .await
+        .expect("a Welcome is required")
+        .body
+    {
         Some(pb_events::server_message::Body::Welcome(welcome)) => welcome,
         other => panic!("expected Welcome, got {other:?}"),
     }
@@ -187,7 +195,10 @@ async fn hello_negotiates_a_session() {
     );
     assert!(!welcome.resync_required, "a fresh session needs no resync");
     assert_eq!(
-        welcome.protocol.expect("the revision is always echoed").major,
+        welcome
+            .protocol
+            .expect("the revision is always echoed")
+            .major,
         1
     );
 }
@@ -291,10 +302,7 @@ async fn an_unsubscribed_channel_is_filtered_out() {
 
     let outcome = tokio::time::timeout(Duration::from_millis(300), async {
         while let Some(message) = next_binary(&mut socket).await {
-            if matches!(
-                message.body,
-                Some(pb_events::server_message::Body::Log(_))
-            ) {
+            if matches!(message.body, Some(pb_events::server_message::Body::Log(_))) {
                 return;
             }
         }
@@ -350,10 +358,7 @@ async fn a_reconnecting_client_receives_the_same_frames_and_can_continue() {
     let mut before_drop = Vec::new();
     for _ in 0..10 {
         if let Some(message) = next_binary(&mut first).await {
-            let is_log = matches!(
-                message.body,
-                Some(pb_events::server_message::Body::Log(_))
-            );
+            let is_log = matches!(message.body, Some(pb_events::server_message::Body::Log(_)));
             before_drop.push(message);
             if is_log {
                 break;
@@ -401,10 +406,7 @@ async fn a_reconnecting_client_receives_the_same_frames_and_can_continue() {
             None => break,
         }
     }
-    assert!(
-        delivered,
-        "the reconnected session must receive new events"
-    );
+    assert!(delivered, "the reconnected session must receive new events");
 }
 
 #[tokio::test]
@@ -544,8 +546,13 @@ async fn a_resume_beyond_retention_asks_for_a_full_resync() {
     // "different process" branch, which the next test covers.
     let epoch = engine.journal_handle().epoch();
     let mut socket = connect(&engine).await;
-    let welcome =
-        handshake_resuming(&mut socket, vec![pb_events::Channel::Log], 1_000_000, &epoch).await;
+    let welcome = handshake_resuming(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        1_000_000,
+        &epoch,
+    )
+    .await;
     assert!(
         welcome.resync_required,
         "an unbridgeable gap must be reported so the client can refetch state"
@@ -581,10 +588,12 @@ async fn a_resume_from_a_previous_process_forces_a_resync() {
     // sequence only advances once that pump has drained the bus — polling is
     // the honest way to wait for it instead of assuming it already happened.
     for i in 0..8 {
-        engine
-            .app
-            .events()
-            .log(&context(), "info", "integration-test", &format!("event-{i}"));
+        engine.app.events().log(
+            &context(),
+            "info",
+            "integration-test",
+            &format!("event-{i}"),
+        );
     }
     let mut current = engine.journal_handle().last_sequence();
     for _ in 0..200 {
@@ -633,9 +642,10 @@ async fn an_rpc_call_is_announced_on_the_log_channel() {
     .expect("the control plane must accept a gRPC client");
 
     let mut request = tonic::Request::new(quant_proto::v1::system::GetHealthRequest::default());
-    request
-        .metadata_mut()
-        .insert("x-request-id", "audit-correlation-1".parse().expect("valid header"));
+    request.metadata_mut().insert(
+        "x-request-id",
+        "audit-correlation-1".parse().expect("valid header"),
+    );
     client
         .get_health(request)
         .await
@@ -665,7 +675,11 @@ async fn an_rpc_call_is_announced_on_the_log_channel() {
 }
 
 /// Collects the next log frames until `want` records with `message` arrive.
-async fn collect_matching(socket: &mut Socket, message: &str, want: usize) -> Vec<pb_events::ServerMessage> {
+async fn collect_matching(
+    socket: &mut Socket,
+    message: &str,
+    want: usize,
+) -> Vec<pb_events::ServerMessage> {
     let mut out = Vec::new();
     for _ in 0..40 {
         match next_binary(socket).await {

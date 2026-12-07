@@ -25,7 +25,9 @@ pub enum EngineError {
     Config(String),
 
     /// The client speaks a protocol revision this build cannot serve.
-    #[error("protocol mismatch: client {client_major}.{client_minor}, server {server_major}.{server_minor}")]
+    #[error(
+        "protocol mismatch: client {client_major}.{client_minor}, server {server_major}.{server_minor}"
+    )]
     ProtocolMismatch {
         /// Major revision requested by the client.
         client_major: u32,
@@ -171,37 +173,22 @@ mod tests {
 
     #[test]
     fn older_minor_is_served() {
-        let server = ProtocolRevision {
-            major: 1,
-            minor: 3,
-        };
-        let client = ProtocolRevision {
-            major: 1,
-            minor: 1,
-        };
+        let server = ProtocolRevision { major: 1, minor: 3 };
+        let client = ProtocolRevision { major: 1, minor: 1 };
         assert!(server.check(client).is_ok());
     }
 
     #[test]
     fn newer_minor_is_refused() {
-        let server = ProtocolRevision {
-            major: 1,
-            minor: 1,
-        };
-        let client = ProtocolRevision {
-            major: 1,
-            minor: 2,
-        };
+        let server = ProtocolRevision { major: 1, minor: 1 };
+        let client = ProtocolRevision { major: 1, minor: 2 };
         assert!(server.check(client).is_err());
     }
 
     #[test]
     fn different_major_is_refused() {
         let server = ProtocolRevision::CURRENT;
-        let client = ProtocolRevision {
-            major: 2,
-            minor: 0,
-        };
+        let client = ProtocolRevision { major: 2, minor: 0 };
         let err = server.check(client).expect_err("must be refused");
         assert_eq!(err.error_code(), 3);
     }
@@ -250,7 +237,10 @@ mod tests {
             EngineError::DeadlineExceeded,
         ];
         let codes: Vec<i32> = samples.iter().map(EngineError::error_code).collect();
-        assert!(codes.iter().all(|c| *c != 0), "no variant may map to UNSPECIFIED");
+        assert!(
+            codes.iter().all(|c| *c != 0),
+            "no variant may map to UNSPECIFIED"
+        );
         for (i, a) in codes.iter().enumerate() {
             for b in &codes[i + 1..] {
                 assert_ne!(a, b, "wire codes must be distinct: {codes:?}");

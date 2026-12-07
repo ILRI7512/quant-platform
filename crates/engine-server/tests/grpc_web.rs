@@ -18,8 +18,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use quant_proto::v1::system as pb_system;
 use prost::Message;
+use quant_proto::v1::system as pb_system;
 
 /// gRPC-Web frame flag for a data frame.
 const FLAG_DATA: u8 = 0x00;
@@ -31,7 +31,11 @@ fn frame(message: &impl Message) -> Vec<u8> {
     let payload = message.encode_to_vec();
     let mut out = Vec::with_capacity(payload.len() + 5);
     out.push(FLAG_DATA);
-    out.extend_from_slice(&u32::try_from(payload.len()).expect("payload fits u32").to_be_bytes());
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .expect("payload fits u32")
+            .to_be_bytes(),
+    );
     out.extend_from_slice(&payload);
     out
 }
@@ -67,8 +71,7 @@ async fn call(
     body: Vec<u8>,
     extra_headers: &[(&str, &str)],
 ) -> (StatusCode, Vec<u8>, http::HeaderMap) {
-    let client: Client<_, Full<Bytes>> =
-        Client::builder(TokioExecutor::new()).build_http();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
 
     let mut builder = Request::builder()
         .method("POST")
@@ -84,7 +87,10 @@ async fn call(
         .body(Full::new(Bytes::from(body)))
         .expect("request must build");
 
-    let response = client.request(request).await.expect("call must reach the server");
+    let response = client
+        .request(request)
+        .await
+        .expect("call must reach the server");
     let status = response.status();
     let headers = response.headers().clone();
     let collected = response
@@ -155,7 +161,11 @@ async fn unary_error_carries_grpc_status_in_the_trailer() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK, "gRPC-Web reports errors out of band");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "gRPC-Web reports errors out of band"
+    );
 
     // A failed unary call has no message to deliver, so the browser transport
     // reads the status from the response headers. A successful call puts the
@@ -244,13 +254,63 @@ async fn server_streaming_yields_multiple_data_frames_then_a_trailer() {
 }
 
 #[tokio::test]
+async fn an_expired_wire_deadline_is_refused_with_deadline_exceeded() {
+    // A browser sets `grpc-timeout`; it has no protobuf envelope in hand. The
+    // server must honour that header on the same path as an envelope deadline.
+    // This cannot go through a tonic client — tonic consumes the header
+    // locally and reports Cancelled without ever sending the request — so the
+    // check is made on the raw grpc-web wire.
+    let engine = TestEngine::start().await;
+
+    let (status, body, headers) = call(
+        &engine,
+        "/quant.v1.system.SystemService/GetVersion",
+        frame(&pb_system::GetVersionRequest {}),
+        &[("grpc-timeout", "1n")],
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "gRPC-Web reports errors out of band"
+    );
+
+    let reported = headers
+        .get("grpc-status")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| {
+            split_frames(&body)
+                .into_iter()
+                .find(|frame| frame.flag == FLAG_TRAILER)
+                .and_then(|frame| {
+                    let text = String::from_utf8_lossy(&frame.payload).into_owned();
+                    text.strip_prefix("grpc-status:")
+                        .map(|rest| rest.trim().to_owned())
+                })
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "a refused call must report a status; headers {:?} body {:?}",
+                headers,
+                String::from_utf8_lossy(&body)
+            )
+        });
+
+    assert_eq!(
+        reported, "4",
+        "an elapsed grpc-timeout must map to DEADLINE_EXCEEDED, not to a served call"
+    );
+}
+
+#[tokio::test]
 async fn a_binary_grpc_post_is_rejected_on_the_web_layer() {
     let engine = TestEngine::start().await;
 
     // Plain gRPC framing (`application/grpc`) over the web endpoint must not be
     // silently accepted: the web layer only speaks grpc-web.
-    let client: Client<_, Full<Bytes>> =
-        Client::builder(TokioExecutor::new()).build_http();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
     let request = Request::builder()
         .method("POST")
         .uri(format!(
@@ -258,7 +318,9 @@ async fn a_binary_grpc_post_is_rejected_on_the_web_layer() {
             engine.endpoint()
         ))
         .header("content-type", "application/grpc")
-        .body(Full::new(Bytes::from(frame(&pb_system::GetVersionRequest {}))))
+        .body(Full::new(Bytes::from(frame(
+            &pb_system::GetVersionRequest {},
+        ))))
         .expect("request must build");
 
     // HTTP/1.1 is accepted by the server (that is what the web layer needs),

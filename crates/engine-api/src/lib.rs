@@ -12,11 +12,9 @@
 //! * [`usecases`] — one module per business capability;
 //! * [`app`] — wiring that owns the shared state adapters hand to use cases.
 
-
 // Tests assert with `unwrap`/`expect`/`panic!` on purpose: a failing check
 // must abort the test, and the panic message is the report.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-
 #![deny(missing_docs)]
 
 pub mod app;
@@ -26,4 +24,4 @@ pub mod redact;
 pub mod usecases;
 
 pub use app::EngineApp;
-pub use context::{RequestContext, ANONYMOUS_CLIENT};
+pub use context::{ANONYMOUS_CLIENT, RequestContext};

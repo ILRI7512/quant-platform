@@ -19,7 +19,8 @@
 | | 插件规范 | `docs/PLUGIN_SPEC.md` |
 | | 数据模型 | `docs/DATA_SCHEMA.md` |
 | | 安全规范 | `docs/SECURITY.md` |
-| | 架构决策记录 | `docs/adr/0001`–`0005` |
+| | 架构决策记录 | `docs/adr/0001`–`0007` |
+| | M1 验收报告 | `docs/M1_ACCEPTANCE.md` |
 | 协议 | Protobuf 定义（唯一真源） | `proto/quant/v1/{common,system,events}.proto` |
 | Rust | `quant-engine`（领域层） | `crates/engine/` |
 | | `quant-engine-api`（应用层：用例/上下文/事件总线） | `crates/engine-api/` |
@@ -30,6 +31,7 @@
 | 配置 | 开发环境配置 | `config/dev.toml` |
 | 脚本 | 一键集成测试（POSIX） | `scripts/integration.sh` |
 | | 一键集成测试（Windows） | `scripts/integration.ps1` |
+| CI | 四作业门禁（rust / python / web / end-to-end） | `.github/workflows/ci.yml` |
 
 ---
 
@@ -72,11 +74,15 @@
 | Rust 静态检查（`clippy -D warnings`） | — | 零告警 |
 | Python（`pytest`） | **32** | 22 通过 / 10 跳过（需服务端） |
 | Web 单元（`vitest`，无需服务端） | **32** | 全部通过 |
-| Web 端到端（`vitest`，真实服务端） | **18** | 全部通过 |
-| **合计** | **226** | **全部通过** |
+| Web 端到端（`vitest`，真实服务端） | **19** | 全部通过 |
+| **合计** | **227** | **全部通过** |
 
-Rust 分布：`quant-engine` 38、`quant-engine-api` 38、`quant-engine-server` 44、
-`grpc_web` 4、`push_channel` 14、`system_service` 6。
+Rust 分布：`quant-engine` 38、`quant-engine-api` 38、`quant-engine-server` 48、
+`grpc_web` 5、`journal_contract` 7、`protocol_compat` 9、`push_channel` 16、
+`real_process` 7、`system_service` 6。
+
+> M1 在 M0 基础上净增 5 个用例（`grpc_web` +1、`real_process` +7、Web E2E +1，其中
+> `quant-engine-server` 内部按模块重组）。详见 `docs/M1_ACCEPTANCE.md`。
 
 ### 3.2 三端通信
 
@@ -158,7 +164,7 @@ Rust 分布：`quant-engine` 38、`quant-engine-api` 38、`quant-engine-server` 
 | 测试 | 断言 |
 | --- | --- |
 | 已过期 deadline | `grpc-status=4`（DEADLINE_EXCEEDED），不静默成功 |
-| 已过期 `grpc-timeout` 头 | 必返回明确 status，绝不悬挂 |
+| 已过期 `grpc-timeout` 头 | wire 级直发（`grpc_web.rs`）验证 → `4`；tonic 客户端会在本地消费该头，故不经客户端测 |
 | 不支持的协议版本 | RPC 成功 + `compatible=false` + 服务端声明可用版本 + 错误详情 |
 | 错误码与 proto 枚举一致 | `error_codes_match_proto_enum` |
 | 每个错误变体有唯一 wire code | `every_variant_has_a_distinct_wire_code` |
@@ -248,6 +254,9 @@ proto 中的持久化结构为设计契约，M4 才落地实现（ADR-0005）。
 | 7 | 控制帧占用重放环序号（M1 审计发现） | 会把 A 连接的 Welcome 重放给 B；序号空洞使 `replay_after` 误判需要全量重同步 | 控制帧改为 `reserve()` 只分配序号不入环，重放环只存可广播事件 |
 | 8 | 进程无优雅关闭（M1 审计发现） | 只能被 kill，无法验证「优雅停止后重启」 | `serve_on_until` + Ctrl+C/SIGTERM 信号处理 |
 
+M1 后续审计（Phase 1–3）另修复 7 项，其中「deadline 策略不统一」为高严重度缺陷，详见
+`docs/M1_ACCEPTANCE.md` §4。
+
 ---
 
 ## 7. 已知问题
@@ -257,18 +266,18 @@ proto 中的持久化结构为设计契约，M4 才落地实现（ADR-0005）。
 | 1 | 无 TLS | 传输明文，仅限本机开发 | M1 前加入 TLS 配置 |
 | 2 | 无鉴权 | 任何本机进程可连接 | M2 加入 token 鉴权 |
 | 3 | WS 保留窗口固定 | 环形缓冲满后强制全量重同步 | 按通道配置容量 |
-| 4 | 端到端测试需手动启动服务端 | 未集成进 CI | 由 `scripts/integration.*` 覆盖，后续接 CI |
+| 4 | 端到端测试未接入 CI | M1 前需手动运行 | **M1 已解决**：`.github/workflows/ci.yml` 的 `end-to-end` 作业 |
 | 5 | Python 运行时为骨架 | 尚无实际量化逻辑 | 属 M2 |
 
 ---
 
 ## 8. 验收结论
 
-M0 全部交付物已产出，226 项自动化测试全部通过（Rust 144 + Python 32 + Web 32 + Web E2E 18），
+M0 全部交付物已产出，227 项自动化测试全部通过（Rust 144 + Python 32 + Web 32 + Web E2E 19），
 `clippy -D warnings` 零告警，一键集成脚本在真实进程上验证了三端通信、两种 Web 传输、
 断线重连与服务端崩溃恢复。
 
 M1 审计阶段（Phase 1）在既有实现上发现并修复了 4 个真实缺陷（§6 #5–#8），均属数据完整性
 与进程生命周期，未改变技术架构。
 
-**待人工验收确认后方可进入 M1。**
+M0 已通过人工验收；M1 的架构验收与稳定化结论见 `docs/M1_ACCEPTANCE.md`。
