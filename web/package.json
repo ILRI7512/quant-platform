@@ -26,6 +26,7 @@
   },
   "devDependencies": {
     "@bufbuild/protoc-gen-es": "^2.9.0",
+    "@types/node": "^24.19.4",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^5.0.0",

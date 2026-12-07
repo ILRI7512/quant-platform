@@ -76,6 +76,7 @@ async fn handshake(socket: &mut Socket, subscribe: Vec<pb_events::Channel>) -> p
                 client: "integration-test/1.0".to_owned(),
                 subscribe: subscribe.iter().map(|c| *c as i32).collect(),
                 resume_after: 0,
+                epoch: String::new(),
             })),
         },
     )
@@ -87,11 +88,17 @@ async fn handshake(socket: &mut Socket, subscribe: Vec<pb_events::Channel>) -> p
     }
 }
 
-/// Sends `Hello` resuming after `resume_after` and returns the `Welcome` body.
+/// Sends `Hello` resuming after `resume_after` in `epoch` and returns the
+/// `Welcome` body.
+///
+/// `epoch` is what a real client copies out of the `Welcome` it received when
+/// it processed `resume_after`. An empty value means "a position with no known
+/// process", which the server must refuse to replay.
 async fn handshake_resuming(
     socket: &mut Socket,
     subscribe: Vec<pb_events::Channel>,
     resume_after: u64,
+    epoch: &str,
 ) -> pb_events::Welcome {
     send(
         socket,
@@ -102,6 +109,7 @@ async fn handshake_resuming(
                 client: "integration-test/1.0".to_owned(),
                 subscribe: subscribe.iter().map(|c| *c as i32).collect(),
                 resume_after,
+                epoch: epoch.to_owned(),
             })),
         },
     )
@@ -510,7 +518,8 @@ async fn a_reconnect_during_a_gap_replays_the_missed_events() {
 
     let last_seen = 0;
     let mut second = connect(&engine).await;
-    let welcome = handshake_resuming(&mut second, vec![pb_events::Channel::Log], last_seen).await;
+    let welcome =
+        handshake_resuming(&mut second, vec![pb_events::Channel::Log], last_seen, "").await;
     assert!(
         !welcome.resync_required,
         "a gap inside the retention window is replayable, not a resync"
@@ -530,13 +539,79 @@ async fn a_reconnect_during_a_gap_replays_the_missed_events() {
 async fn a_resume_beyond_retention_asks_for_a_full_resync() {
     let engine = TestEngine::start().await;
 
-    // Ask for a sequence far beyond anything this process will have, which is
-    // what a client whose journal was wiped by a server restart would send.
+    // Ask for a position this process never issued, while quoting its own
+    // epoch. That isolates the "corrupt or foreign position" branch from the
+    // "different process" branch, which the next test covers.
+    let epoch = engine.journal_handle().epoch();
     let mut socket = connect(&engine).await;
-    let welcome = handshake_resuming(&mut socket, vec![pb_events::Channel::Log], 1_000_000).await;
+    let welcome =
+        handshake_resuming(&mut socket, vec![pb_events::Channel::Log], 1_000_000, &epoch).await;
     assert!(
         welcome.resync_required,
         "an unbridgeable gap must be reported so the client can refetch state"
+    );
+}
+
+#[tokio::test]
+async fn a_welcome_carries_the_process_epoch() {
+    // A client cannot send an epoch it was never given, so the handshake is
+    // where resumption starts working at all.
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    let welcome = handshake(&mut socket, vec![pb_events::Channel::Log]).await;
+
+    assert!(
+        !welcome.epoch.is_empty(),
+        "every Welcome must identify the process whose sequence numbers it hands out"
+    );
+    assert_eq!(welcome.epoch, engine.journal_handle().epoch());
+}
+
+#[tokio::test]
+async fn a_resume_from_a_previous_process_forces_a_resync() {
+    // The bug this guards is silent, which is why it needs a test: a restarted
+    // server reuses sequence numbers from 1, so a client resuming after "7"
+    // can fall *inside* the new server's range and be handed frames 8, 9 as if
+    // they continued the old stream. Nothing about the number reveals the
+    // restart — only the epoch does.
+    let engine = TestEngine::start().await;
+
+    // Publish enough events that the new process has plausibly passed any
+    // position a client could quote. The journal is fed by a pump task, so the
+    // sequence only advances once that pump has drained the bus — polling is
+    // the honest way to wait for it instead of assuming it already happened.
+    for i in 0..8 {
+        engine
+            .app
+            .events()
+            .log(&context(), "info", "integration-test", &format!("event-{i}"));
+    }
+    let mut current = engine.journal_handle().last_sequence();
+    for _ in 0..200 {
+        if current >= 8 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        current = engine.journal_handle().last_sequence();
+    }
+    assert!(current > 0, "the engine must have published something");
+
+    let mut socket = connect(&engine).await;
+    let welcome = handshake_resuming(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        current,
+        "an-epoch-from-a-previous-process",
+    )
+    .await;
+
+    assert!(
+        welcome.resync_required,
+        "a position from another process must never be treated as resumable"
+    );
+    assert_eq!(
+        welcome.replayed_from, 0,
+        "nothing may be replayed when the client's cached state is stale"
     );
 }
 

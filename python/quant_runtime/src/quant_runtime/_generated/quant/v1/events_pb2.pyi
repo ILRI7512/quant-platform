@@ -154,32 +154,36 @@ class ServerMessage(_message.Message):
     def __init__(self, sequence: _Optional[int] = ..., at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., request_id: _Optional[str] = ..., welcome: _Optional[_Union[Welcome, _Mapping]] = ..., error: _Optional[_Union[_common_pb2.ErrorDetail, _Mapping]] = ..., log: _Optional[_Union[LogRecord, _Mapping]] = ..., market_tick: _Optional[_Union[MarketTick, _Mapping]] = ..., order_status: _Optional[_Union[OrderStatus, _Mapping]] = ..., health: _Optional[_Union[_common_pb2.ComponentHealth, _Mapping]] = ..., pong: _Optional[_Union[Pong, _Mapping]] = ..., ack: _Optional[_Union[_common_pb2.Ack, _Mapping]] = ..., going_away: _Optional[_Union[GoingAway, _Mapping]] = ...) -> None: ...
 
 class Hello(_message.Message):
-    __slots__ = ("protocol", "client", "subscribe", "resume_after")
+    __slots__ = ("protocol", "client", "subscribe", "resume_after", "epoch")
     PROTOCOL_FIELD_NUMBER: _ClassVar[int]
     CLIENT_FIELD_NUMBER: _ClassVar[int]
     SUBSCRIBE_FIELD_NUMBER: _ClassVar[int]
     RESUME_AFTER_FIELD_NUMBER: _ClassVar[int]
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
     protocol: _common_pb2.ProtocolVersion
     client: str
     subscribe: _containers.RepeatedScalarFieldContainer[Channel]
     resume_after: int
-    def __init__(self, protocol: _Optional[_Union[_common_pb2.ProtocolVersion, _Mapping]] = ..., client: _Optional[str] = ..., subscribe: _Optional[_Iterable[_Union[Channel, str]]] = ..., resume_after: _Optional[int] = ...) -> None: ...
+    epoch: str
+    def __init__(self, protocol: _Optional[_Union[_common_pb2.ProtocolVersion, _Mapping]] = ..., client: _Optional[str] = ..., subscribe: _Optional[_Iterable[_Union[Channel, str]]] = ..., resume_after: _Optional[int] = ..., epoch: _Optional[str] = ...) -> None: ...
 
 class Welcome(_message.Message):
-    __slots__ = ("client", "protocol", "channels", "connection_id", "resync_required", "replayed_from")
+    __slots__ = ("client", "protocol", "channels", "connection_id", "resync_required", "replayed_from", "epoch")
     CLIENT_FIELD_NUMBER: _ClassVar[int]
     PROTOCOL_FIELD_NUMBER: _ClassVar[int]
     CHANNELS_FIELD_NUMBER: _ClassVar[int]
     CONNECTION_ID_FIELD_NUMBER: _ClassVar[int]
     RESYNC_REQUIRED_FIELD_NUMBER: _ClassVar[int]
     REPLAYED_FROM_FIELD_NUMBER: _ClassVar[int]
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
     client: str
     protocol: _common_pb2.ProtocolVersion
     channels: _containers.RepeatedScalarFieldContainer[Channel]
     connection_id: str
     resync_required: bool
     replayed_from: int
-    def __init__(self, client: _Optional[str] = ..., protocol: _Optional[_Union[_common_pb2.ProtocolVersion, _Mapping]] = ..., channels: _Optional[_Iterable[_Union[Channel, str]]] = ..., connection_id: _Optional[str] = ..., resync_required: _Optional[bool] = ..., replayed_from: _Optional[int] = ...) -> None: ...
+    epoch: str
+    def __init__(self, client: _Optional[str] = ..., protocol: _Optional[_Union[_common_pb2.ProtocolVersion, _Mapping]] = ..., channels: _Optional[_Iterable[_Union[Channel, str]]] = ..., connection_id: _Optional[str] = ..., resync_required: _Optional[bool] = ..., replayed_from: _Optional[int] = ..., epoch: _Optional[str] = ...) -> None: ...
 
 class Subscribe(_message.Message):
     __slots__ = ("channels",)

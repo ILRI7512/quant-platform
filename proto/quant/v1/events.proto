@@ -153,6 +153,15 @@ message Hello {
   // Last sequence number the client fully processed, for replay after a
   // reconnect. 0 means "a fresh session".
   uint64 resume_after = 4;
+  // Epoch of the process that issued `resume_after`, copied from the
+  // Welcome that delivered it. Empty means "no position yet".
+  //
+  // Sequence numbers are only comparable within one process: a restarted
+  // server starts counting again from zero, so a client resuming from its
+  // pre-restart position can land inside the new server's range and be handed
+  // a replay of unrelated events. The epoch makes that mismatch detectable
+  // instead of silent.
+  string epoch = 5;
 }
 
 // Server's answer to Hello.
@@ -169,6 +178,10 @@ message Welcome {
   bool resync_required = 5;
   // Sequence number of the first replayed message, 0 when nothing was replayed.
   uint64 replayed_from = 6;
+  // Identity of this process's sequence space. Clients must echo it in
+  // Hello.epoch on reconnect; a different value means the server restarted and
+  // any cached position is meaningless.
+  string epoch = 7;
 }
 
 message Subscribe {

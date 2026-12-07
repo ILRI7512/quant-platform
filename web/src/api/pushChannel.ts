@@ -89,6 +89,12 @@ export interface PushChannelOptions {
   readonly onLog?: (entry: TransportLogEntry) => void;
   /** Called when the state changes. */
   readonly onStateChange?: (state: PushState) => void;
+  /**
+   * Called when the server turned out to be a different process than the one
+   * the cached sequence came from, so previously delivered state is stale.
+   * Receives the new epoch.
+   */
+  readonly onResync?: (epoch: string) => void;
   /** Randomness for jitter, for tests. */
   readonly random?: () => number;
 }
@@ -140,6 +146,14 @@ export class PushChannel {
   private socket: SocketLike | null = null;
   private state: PushState = "idle";
   private lastSequence = 0n;
+  /**
+   * Epoch of the process {@link lastSequence} belongs to.
+   *
+   * A restarted server reuses sequence numbers from 1, so a position is only
+   * meaningful together with the process that issued it. Empty means "no
+   * position yet", which is what a fresh session sends.
+   */
+  private epoch = "";
   private attempt = 0;
   private cancelRetry: Cancel | null = null;
   private cancelPing: Cancel | null = null;
@@ -252,6 +266,7 @@ export class PushChannel {
           client: this.clientId,
           channels: this.channelSet,
           resumeAfter: this.lastSequence,
+          epoch: this.epoch,
           requestId: nextRequestId("hello"),
         }),
       );
@@ -309,13 +324,28 @@ export class PushChannel {
       case "welcome": {
         this.attempt = 0;
         this.clearHandshakeTimer();
+        // A position is only comparable within the process that issued it. If
+        // the server's epoch changed, everything cached is stale: the number
+        // must be dropped before it can be compared with the new stream, and
+        // the consumer is told to resynchronise.
+        const restarted = this.epoch !== "" && decoded.epoch !== this.epoch;
+        if (restarted) {
+          this.lastSequence = 0n;
+          this.log(
+            "warn",
+            `server epoch changed (${this.epoch} -> ${decoded.epoch}); ` +
+              "cached sequence dropped and a resync is required",
+          );
+          this.options.onResync?.(decoded.epoch);
+        }
+        this.epoch = decoded.epoch;
         this.advanceTo(decoded.sequence);
         this.setState("open");
         this.log(
           "info",
           `connected as ${decoded.client} (${decoded.connectionId}); ` +
             `${decoded.channels} channel(s)` +
-            (decoded.resyncRequired ? ", resync required" : ""),
+            (decoded.resyncRequired || restarted ? ", resync required" : ""),
         );
         this.startPing();
         return;

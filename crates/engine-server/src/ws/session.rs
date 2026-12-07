@@ -316,7 +316,8 @@ async fn handshake(
     }
     let granted = channels::normalize(&requested);
 
-    let replay = journal.replay_after(hello.resume_after, |message| {
+    let epoch = journal.epoch();
+    let replay = journal.replay_after(hello.resume_after, &hello.epoch, |message| {
         message_channel(message).is_some_and(|channel| granted.contains(&channel))
     });
 
@@ -330,6 +331,7 @@ async fn handshake(
             warn!(
                 requested_after = hello.resume_after,
                 oldest,
+                epoch_matched = hello.epoch == epoch,
                 "replay window exceeded; client must resynchronise"
             );
             (true, 0, Vec::new())
@@ -343,6 +345,7 @@ async fn handshake(
         connection_id: connection_id.to_owned(),
         resync_required,
         replayed_from,
+        epoch,
     };
 
     let message = pb_events::ServerMessage {

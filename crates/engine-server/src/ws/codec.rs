@@ -86,6 +86,7 @@ mod tests {
                     connection_id: "c1".into(),
                     resync_required: false,
                     replayed_from: 0,
+                    epoch: "test-epoch".into(),
                 },
             )),
         }

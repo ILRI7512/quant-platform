@@ -77,6 +77,7 @@ async fn handshake(socket: &mut Socket, subscribe: Vec<pb_events::Channel>) -> p
                 client: "order-test/1.0".to_owned(),
                 subscribe: subscribe.iter().map(|c| *c as i32).collect(),
                 resume_after: 0,
+                epoch: String::new(),
             })),
         },
     )

@@ -14,7 +14,7 @@
  * dependency that the dev server does not already have.
  */
 
-import { describe, expect, it, beforeAll } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import {
   Channel,
@@ -57,8 +57,16 @@ const describeLive = enabled ? describe : describe.skip;
 const FLAG_TRAILER = 0x80;
 
 /** Encodes one gRPC-Web data frame. */
-function frameData(bytes: Uint8Array): Uint8Array {
-  const framed = new Uint8Array(5 + bytes.length);
+/**
+ * Prefixes a protobuf payload with the 5-byte gRPC-Web data frame header.
+ *
+ * The return type is `Uint8Array<ArrayBuffer>` rather than the default
+ * `Uint8Array<ArrayBufferLike>`: `fetch` only accepts a body backed by a real
+ * `ArrayBuffer`, and a `SharedArrayBuffer`-backed view is not assignable to
+ * `BodyInit`.
+ */
+function frameData(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  const framed = new Uint8Array(new ArrayBuffer(5 + bytes.length));
   framed[0] = 0;
   new DataView(framed.buffer).setUint32(1, bytes.length, false);
   framed.set(bytes, 5);
@@ -77,7 +85,10 @@ function splitFrames(raw: Uint8Array): Frame[] {
   let offset = 0;
   while (offset + 5 <= raw.length) {
     const view = new DataView(raw.buffer, raw.byteOffset + offset);
-    const flag = raw[offset];
+    // `noUncheckedIndexedAccess` makes every index possibly undefined; a
+    // bounds-checked read would only repeat the `while` condition, so the
+    // byte is taken through the compiler's own view of the buffer instead.
+    const flag = view.getUint8(0);
     const length = view.getUint32(1, false);
     const start = offset + 5;
     const end = start + length;

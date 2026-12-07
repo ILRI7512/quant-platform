@@ -10,13 +10,34 @@
 //! answer.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use quant_proto::v1::events as pb_events;
 use tokio::sync::broadcast;
 
 /// Default number of messages retained for replay.
 pub const DEFAULT_JOURNAL_CAPACITY: usize = 512;
+
+/// Counter that makes two epochs minted in the same nanosecond distinct.
+static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Mints an identifier for one process's sequence space.
+///
+/// The value never reaches persistent storage: it exists only to let a
+/// reconnecting client notice that the process which issued its `resume_after`
+/// is gone. Uniqueness therefore only has to hold across restarts on one
+/// machine, which a startup timestamp plus a counter provides without pulling
+/// in a UUID dependency.
+#[must_use]
+pub fn new_epoch() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let seq = EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}-{:x}-{:x}", std::process::id(), nanos, seq)
+}
 
 /// Outcome of a replay request.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +59,8 @@ pub struct EventJournal {
     entries: VecDeque<pb_events::ServerMessage>,
     capacity: usize,
     last_sequence: u64,
+    /// Identity of this process's sequence space.
+    epoch: String,
     /// Highest sequence that has ever been evicted from the ring.
     ///
     /// The retained set is a suffix of the *recorded* frames, but the sequence
@@ -63,8 +86,15 @@ impl EventJournal {
             entries: VecDeque::with_capacity(capacity.max(1)),
             capacity: capacity.max(1),
             last_sequence: 0,
+            epoch: new_epoch(),
             evicted_before: 0,
         }
+    }
+
+    /// Identifier of this process's sequence space, as sent in `Welcome`.
+    #[must_use]
+    pub fn epoch(&self) -> &str {
+        &self.epoch
     }
 
     /// Assigns the next sequence number and records the message.
@@ -142,22 +172,35 @@ impl EventJournal {
 
     /// Answers a client that last processed `resume_after`.
     ///
+    /// `epoch` is the sequence space the client's position belongs to. A
+    /// mismatch — including a client that sends a position but no epoch — is
+    /// answered with [`Replay::Unavailable`], because numbers from another
+    /// process are not comparable with this one's.
+    ///
     /// `keep` filters by the channels the client subscribed to, so a client
     /// that never asked for market data does not receive it on replay either.
     #[must_use]
     pub fn replay_after(
         &self,
         resume_after: u64,
+        epoch: &str,
         keep: impl Fn(&pb_events::ServerMessage) -> bool,
     ) -> Replay {
-        if resume_after > self.last_sequence {
-            // The client has processed frames this process never issued, so its
-            // state comes from a previous process (or a bug). Its number cannot
-            // be trusted and there is nothing to replay from: force a resync.
-            // Without this branch a restarted server would answer "up to date"
-            // to every reconnecting client and leave them permanently stale.
+        if resume_after > 0 && epoch != self.epoch {
+            // The position was issued by a process that no longer exists. Its
+            // number may well fall inside this process's range — a restarted
+            // server reaches any given count quickly — so comparing it against
+            // `last_sequence` would wrongly answer "up to date" or replay
+            // unrelated frames. Only a resync is correct.
             return Replay::Unavailable { oldest: 0 };
         }
+        if resume_after > self.last_sequence {
+            // Same epoch but a position we never issued: the client is corrupt
+            // or has processed frames from a source we do not know about, so
+            // its number cannot be trusted either.
+            return Replay::Unavailable { oldest: 0 };
+        }
+
         if resume_after == self.last_sequence {
             return Replay::UpToDate;
         }
@@ -314,13 +357,24 @@ impl SharedJournal {
     pub fn replay_after(
         &self,
         resume_after: u64,
+        epoch: &str,
         keep: impl Fn(&pb_events::ServerMessage) -> bool,
     ) -> Replay {
         let journal = match self.inner.lock() {
             Ok(journal) => journal,
             Err(poisoned) => poisoned.into_inner(),
         };
-        journal.replay_after(resume_after, keep)
+        journal.replay_after(resume_after, epoch, keep)
+    }
+
+    /// Identifier of this process's sequence space.
+    #[must_use]
+    pub fn epoch(&self) -> String {
+        let journal = match self.inner.lock() {
+            Ok(journal) => journal,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        journal.epoch().to_owned()
     }
 
     /// Sequence of the most recent message, 0 when none was recorded.
@@ -399,7 +453,8 @@ mod tests {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
 
-        match journal.replay_after(2, always) {
+        let epoch = journal.epoch().to_owned();
+        match journal.replay_after(2, &epoch, always) {
             Replay::Messages(messages) => {
                 let sequences: Vec<u64> = messages.iter().map(|m| m.sequence).collect();
                 assert_eq!(sequences, [3, 4]);
@@ -412,7 +467,8 @@ mod tests {
     fn a_current_client_is_up_to_date() {
         let mut journal = EventJournal::with_capacity(8);
         journal.push(None, lifecycle("a"));
-        assert_eq!(journal.replay_after(1, always), Replay::UpToDate);
+        let epoch = journal.epoch().to_owned();
+        assert_eq!(journal.replay_after(1, &epoch, always), Replay::UpToDate);
     }
 
     #[test]
@@ -420,7 +476,8 @@ mod tests {
         let mut journal = EventJournal::with_capacity(4);
         journal.push(None, lifecycle("a"));
         journal.push(None, lifecycle("b"));
-        match journal.replay_after(0, always) {
+        let epoch = journal.epoch().to_owned();
+        match journal.replay_after(0, &epoch, always) {
             Replay::Messages(messages) => assert_eq!(messages.len(), 2),
             other => panic!("unexpected replay result: {other:?}"),
         }
@@ -433,8 +490,9 @@ mod tests {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
         // Oldest retained is 4, so resuming from 1 cannot be satisfied.
+        let epoch = journal.epoch().to_owned();
         assert_eq!(
-            journal.replay_after(1, always),
+            journal.replay_after(1, &epoch, always),
             Replay::Unavailable { oldest: 4 }
         );
     }
@@ -445,7 +503,8 @@ mod tests {
         journal.push(None, lifecycle("a"));
         journal.push(None, lifecycle("b"));
 
-        match journal.replay_after(0, |_| false) {
+        let epoch = journal.epoch().to_owned();
+        match journal.replay_after(0, &epoch, |_| false) {
             Replay::Messages(messages) => assert!(messages.is_empty()),
             other => panic!("unexpected replay result: {other:?}"),
         }
@@ -453,16 +512,68 @@ mod tests {
 
     #[test]
     fn a_client_ahead_of_the_journal_must_resync() {
-        // A restarted server starts its sequence space at zero, so a client
-        // resuming from its pre-restart position claims frames this process
-        // never issued. Trusting that number would answer "up to date" and
-        // leave the client silently stale.
         let mut journal = EventJournal::with_capacity(8);
         journal.push(None, lifecycle("a"));
+        let epoch = journal.epoch().to_owned();
         assert_eq!(
-            journal.replay_after(1_000_000, always),
+            journal.replay_after(1_000_000, &epoch, always),
             Replay::Unavailable { oldest: 0 }
         );
+    }
+
+    #[test]
+    fn a_position_from_another_process_must_resync() {
+        // The critical restart case. A previous process issued sequence 7; the
+        // new process has already reached 9, so a naive "resume_after <=
+        // last_sequence" check would happily replay frames 8 and 9 as if they
+        // continued the old stream. The epoch is what makes that detectable.
+        let mut journal = EventJournal::with_capacity(8);
+        for i in 0..9 {
+            journal.push(None, lifecycle(&format!("e{i}")));
+        }
+
+        assert_eq!(
+            journal.replay_after(7, "a-previous-process", always),
+            Replay::Unavailable { oldest: 0 }
+        );
+    }
+
+    #[test]
+    fn a_position_without_an_epoch_must_resync() {
+        // Backwards compatibility must not turn into silent corruption: a
+        // client that sends a position but never learned the epoch cannot be
+        // resumed, because there is no way to tell which process issued it.
+        let mut journal = EventJournal::with_capacity(8);
+        journal.push(None, lifecycle("a"));
+
+        assert_eq!(
+            journal.replay_after(1, "", always),
+            Replay::Unavailable { oldest: 0 }
+        );
+    }
+
+    #[test]
+    fn a_fresh_session_needs_no_epoch() {
+        // resume_after = 0 means "no position yet", so there is nothing whose
+        // epoch could be checked. A client that never connected before must
+        // still receive the retained ring.
+        let mut journal = EventJournal::with_capacity(8);
+        journal.push(None, lifecycle("a"));
+
+        match journal.replay_after(0, "", always) {
+            Replay::Messages(messages) => assert_eq!(messages.len(), 1),
+            other => panic!("unexpected replay result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn two_journals_have_different_epochs() {
+        // Epochs must distinguish processes, including two created back to
+        // back inside one test run.
+        let first = EventJournal::with_capacity(4);
+        let second = EventJournal::with_capacity(4);
+        assert_ne!(first.epoch(), second.epoch());
+        assert!(!first.epoch().is_empty());
     }
 
     #[test]
@@ -474,6 +585,7 @@ mod tests {
         // The clone is a handle, not a copy: retention spans connections.
         assert_eq!(other.last_sequence(), 1);
         assert_eq!(other.len(), 1);
+        assert_eq!(journal.epoch(), other.epoch());
     }
 
     #[test]
@@ -484,7 +596,8 @@ mod tests {
         clone.push(None, lifecycle("b"));
 
         assert_eq!(journal.last_sequence(), 2);
-        match journal.replay_after(1, always) {
+        let epoch = journal.epoch();
+        match journal.replay_after(1, &epoch, always) {
             Replay::Messages(messages) => assert_eq!(messages.len(), 1),
             other => panic!("unexpected replay result: {other:?}"),
         }

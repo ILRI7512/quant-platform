@@ -30,6 +30,7 @@ export function encodeHello(options: {
   readonly client: string;
   readonly channels: readonly Channel[];
   readonly resumeAfter: bigint;
+  readonly epoch: string;
   readonly requestId: string;
 }): ClientMessage {
   const hello: Hello = {
@@ -41,6 +42,7 @@ export function encodeHello(options: {
     client: options.client,
     subscribe: [...options.channels],
     resumeAfter: options.resumeAfter,
+    epoch: options.epoch,
   };
   return create(ClientMessageSchema, {
     requestId: options.requestId,
@@ -128,6 +130,7 @@ export type DecodedFrame =
       readonly connectionId: string;
       readonly channels: number;
       readonly resyncRequired: boolean;
+      readonly epoch: string;
     }
   | { readonly kind: "error"; readonly sequence: number; readonly code: number; readonly message: string }
   | {
@@ -153,6 +156,7 @@ export function classify(message: ServerMessage): DecodedFrame {
         connectionId: body.value.connectionId,
         channels: body.value.channels.length,
         resyncRequired: body.value.resyncRequired,
+        epoch: body.value.epoch,
       };
     case "error":
       return {
