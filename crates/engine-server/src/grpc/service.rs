@@ -197,7 +197,27 @@ impl pb_system::system_service_server::SystemService for SystemGrpcService {
         let deadline = remaining_deadline(&inner.context).or(header_deadline);
         let context = context.with_deadline(deadline);
 
-        let client_revision = conversion::protocol_from_proto(inner.protocol.as_ref());
+        // A request that omits the version field is malformed, not
+        // incompatible: without this check `None` becomes `0.0` and the caller
+        // is told "protocol mismatch: client 0.0", which points at the wrong
+        // problem and cannot be acted on. `proto3` has no presence for scalar
+        // fields, so the nested message is the only signal available.
+        let Some(client_protocol) = inner.protocol.as_ref() else {
+            let error = quant_engine::error::EngineError::Config(
+                "negotiation requires a protocol version".into(),
+            );
+            let reason = error.to_string();
+            self.audit(
+                &context,
+                "Negotiate",
+                AuditOutcome::Failed {
+                    code: error.error_code(),
+                    reason: &reason,
+                },
+            );
+            return Err(to_status_with_id(&error, &context.request_id));
+        };
+        let client_revision = conversion::protocol_from_proto(Some(client_protocol));
 
         match self.app.system().negotiate(&context, client_revision) {
             Ok(negotiation) => {
