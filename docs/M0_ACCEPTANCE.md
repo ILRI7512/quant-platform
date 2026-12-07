@@ -70,19 +70,19 @@
 
 | 套件 | 数量 | 结果 |
 | --- | --- | --- |
-| Rust（`cargo test --workspace`） | **144** | 全部通过 |
+| Rust（`cargo test --workspace`） | **174** | 全部通过 |
 | Rust 静态检查（`clippy -D warnings`） | — | 零告警 |
 | Python（`pytest`） | **32** | 22 通过 / 10 跳过（需服务端） |
 | Web 单元（`vitest`，无需服务端） | **32** | 全部通过 |
 | Web 端到端（`vitest`，真实服务端） | **19** | 全部通过 |
-| **合计** | **227** | **全部通过** |
+| **合计** | **257** | **全部通过** |
 
 Rust 分布：`quant-engine` 38、`quant-engine-api` 38、`quant-engine-server` 48、
 `grpc_web` 5、`journal_contract` 7、`protocol_compat` 9、`push_channel` 16、
 `real_process` 7、`system_service` 6。
 
-> M1 在 M0 基础上净增 5 个用例（`grpc_web` +1、`real_process` +7、Web E2E +1，其中
-> `quant-engine-server` 内部按模块重组）。详见 `docs/M1_ACCEPTANCE.md`。
+> M1 在 M0 基础上净增测试（`grpc_web` +1、`real_process` +7、Web E2E +1），
+> 详见 `docs/M1_ACCEPTANCE.md`。
 
 ### 3.2 三端通信
 
@@ -273,7 +273,7 @@ M1 后续审计（Phase 1–3）另修复 7 项，其中「deadline 策略不统
 
 ## 8. 验收结论
 
-M0 全部交付物已产出，227 项自动化测试全部通过（Rust 144 + Python 32 + Web 32 + Web E2E 19），
+M0 全部交付物已产出，257 项自动化测试全部通过（Rust 174 + Python 32 + Web 32 + Web E2E 19），
 `clippy -D warnings` 零告警，一键集成脚本在真实进程上验证了三端通信、两种 Web 传输、
 断线重连与服务端崩溃恢复。
 

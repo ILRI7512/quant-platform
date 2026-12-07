@@ -98,7 +98,7 @@ quant-engine ←  quant-engine-api  ←  quant-engine-server
 
 | 套件 | 数量 | 结果 |
 | --- | --- | --- |
-| Rust `cargo test --workspace` | **144** | 全部通过 |
+| Rust `cargo test --workspace` | **174** | 全部通过 |
 | Rust `clippy -D warnings` | — | 零告警 |
 | Rust `cargo fmt --check` | — | 无漂移 |
 | Python `pytest`（无服务端） | 22 | 通过 |
@@ -106,11 +106,14 @@ quant-engine ←  quant-engine-api  ←  quant-engine-server
 | Web 单元 `vitest`（无服务端） | 32 | 通过 |
 | Web 端到端 `vitest`（真实服务端） | 19 | 通过 |
 | Web `tsc --noEmit` / `eslint` / `vite build` | — | 全部通过 |
-| **合计** | **227** | **全部通过** |
+| **合计** | **257** | **全部通过** |
 
-Rust 分布：`quant-engine` 38、`quant-engine-api` 38、`quant-engine-server` 48、
+Rust 分布：`quant-engine` 38、`quant-engine-api` 38、`quant-engine-server`（单元）48、
 `grpc_web` 5、`journal_contract` 7、`protocol_compat` 9、`push_channel` 16、
-`real_process` 7、`system_service` 6。
+`real_process` 7、`system_service` 6，其余为空套件。
+
+> 计数以 `cargo test --workspace` 的实际输出为准（macOS/Linux 上 `real_process` 另有一个
+> `#[cfg(unix)]` 的 SIGTERM 用例，故在那两个平台为 175）。
 
 ### 3.2 Phase 2 — 接口与协议验收
 
