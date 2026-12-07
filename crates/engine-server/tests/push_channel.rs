@@ -588,3 +588,59 @@ async fn an_rpc_call_is_announced_on_the_log_channel() {
     );
     assert_eq!(audit.level, "info");
 }
+
+/// Collects the next log frames until `want` records with `message` arrive.
+async fn collect_matching(socket: &mut Socket, message: &str, want: usize) -> Vec<pb_events::ServerMessage> {
+    let mut out = Vec::new();
+    for _ in 0..40 {
+        match next_binary(socket).await {
+            Some(frame) => {
+                if let Some(pb_events::server_message::Body::Log(log)) = &frame.body {
+                    if log.message == message {
+                        out.push(frame);
+                        if out.len() == want {
+                            return out;
+                        }
+                    }
+                }
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn two_subscribers_do_not_duplicate_one_event_in_the_journal() {
+    // Each session writes every event it forwards into the shared journal. With
+    // two subscribers listening, a naive implementation records the same logical
+    // event twice, consuming two sequence numbers and handing reconnecting
+    // clients duplicates. The journal must hold one entry per published event.
+    let engine = TestEngine::start().await;
+
+    let mut first = connect(&engine).await;
+    handshake(&mut first, vec![pb_events::Channel::Log]).await;
+    let mut second = connect(&engine).await;
+    handshake(&mut second, vec![pb_events::Channel::Log]).await;
+
+    let journal = engine.journal_handle();
+    let before = journal.last_sequence();
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "one-event");
+
+    let a = collect_matching(&mut first, "one-event", 1).await;
+    let b = collect_matching(&mut second, "one-event", 1).await;
+    assert_eq!(a.len(), 1, "the first subscriber must see the event once");
+    assert_eq!(b.len(), 1, "the second subscriber must see the event once");
+
+    let after = journal.last_sequence();
+    assert_eq!(
+        after - before,
+        1,
+        "one published event must consume exactly one journal sequence, \
+         but the journal advanced by {}",
+        after - before
+    );
+}

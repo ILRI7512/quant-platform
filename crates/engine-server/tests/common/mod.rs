@@ -109,6 +109,15 @@ impl TestEngine {
     pub fn push_url(&self) -> String {
         format!("ws://{}/ws", self.push_addr)
     }
+
+    /// Handle to the process-wide replay journal.
+    ///
+    /// Tests need to observe sequence growth without going through a socket:
+    /// how many numbers one published event consumes is invisible from a single
+    /// connection.
+    pub fn journal_handle(&self) -> quant_engine_server::ws::SharedJournal {
+        self.push_state.journal().clone()
+    }
 }
 
 impl Drop for TestEngine {
