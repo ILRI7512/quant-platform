@@ -87,6 +87,8 @@ say "Building Rust workspace"
 cargo build --workspace
 
 say "Rust unit and integration tests (no network)"
+# The real-process suite is part of this run: it spawns its own engine children
+# on ephemeral ports, so it neither needs nor disturbs the fixed ports below.
 cargo test --workspace
 
 if (( RUST_ONLY )); then

@@ -54,7 +54,7 @@ function pluginPath() {
 }
 
 /** Picks the protoc to drive the plugin with. */
-function protocCommand(plugin) {
+function protocCommand() {
   // `grpc_tools` ships a protoc binary and is already required by the Python
   // stubs, so the repository needs no separate protoc install. Override with
   // QUANT_PROTOC when a system protoc is preferred.
@@ -74,7 +74,7 @@ function main() {
   mkdirSync(OUT_DIR, { recursive: true });
 
   const plugin = pluginPath();
-  const { command, prefix } = protocCommand(plugin);
+  const { command, prefix } = protocCommand();
   const args = [
     ...prefix,
     `--proto_path=${PROTO_ROOT}`,
