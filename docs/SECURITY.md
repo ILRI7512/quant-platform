@@ -59,6 +59,76 @@ to be third-party code.
    is the failure the rule exists to prevent. Pass credentials through
    `[workers.env]` instead.
 
+   This rule is checked **before** the `command` and `cwd` rules. Both of those
+   quote configuration text back to the operator, and the command rule also
+   resolves a path — so a secret-bearing command line is refused for being
+   secret-bearing, never reported as an unresolvable path with the secret
+   quoted inside the message. When the command rule does report a failure it
+   masks any credential-shaped token as `***`; a credential-free command is
+   still quoted verbatim, because an operator debugging a typo needs to see it.
+
+### Worker environment: what may go where
+
+`[workers.env]` is an **add-only** map of variables placed into a spawned
+worker's environment. Three distinct things travel this way, and they carry
+different risks:
+
+| Kind | Example | Risk |
+| --- | --- | --- |
+| Ordinary configuration | `QUANT_MODE = "worker"` | None. Plain settings; fine to commit |
+| Inherited secret | Not written in TOML at all — the engine's own environment already holds it and the child inherits it | Low. The value never enters a file, but it is visible to the same user through the process environment |
+| Secret written into TOML | `MT5_PASSWORD = "hunter2"` | **Highest.** The config file is committed, copied and backed up |
+
+The third row is the one to avoid. The rule is the same as `[auth].token_env`:
+**TOML names the variable, the environment holds the value.** A config file that
+contains only names can be committed safely; one that contains values cannot.
+
+```toml
+# Correct: the name, not the value.
+# The engine's own environment supplies MT5_PASSWORD before it starts.
+[workers.env]
+QUANT_MODE = "worker"
+# MT5_PASSWORD is inherited — do not repeat it here.
+
+# Wrong: the secret is now in version control.
+# [workers.env]
+# MT5_PASSWORD = "hunter2"
+```
+
+`[workers.env]` deliberately cannot *remove* a variable: there is no way to
+express "prune the environment", because a worker that needs a pruned
+environment is asking for something the engine cannot reason about. A worker
+that must not see a parent secret should be started with a launcher that owns
+that decision.
+
+There is no secret manager in this stage and none is planned here. The
+mechanism is: the operator's environment supplies the value, the config names
+it, `SECURITY.md` rule 1 keeps it out of the logs, and
+`crates/engine-api/src/redact.rs` scrubs the free-form shapes that slip through.
+Anything more — a vault, per-worker key derivation, rotation — is a separate
+change with its own ADR.
+
+### Working directory and relative commands
+
+A worker's `command` is resolved against its own `cwd`, not the engine's, and
+the supervisor spawns the process in that same directory. Resolution and spawn
+share one base on purpose: resolving against a different directory than the one
+the process runs in is a class of bug that only shows up in production, when the
+engine and the worker happen to be started from different places.
+
+A declared `cwd` must be an existing directory; a file is refused, because the
+spawn would otherwise fail with a far less actionable message. Both the `cwd`
+and `command` rules are skipped for `enabled = false`, so parking a worker whose
+directory is temporarily absent does not make the engine touch the filesystem.
+
+Resolution checks existence, not runnability. On Windows a file can carry an
+executable extension and still fail to start (truncated image, missing DLL, a
+`.bat` needing a shell that is absent); on Unix the execute bit is not a
+portable question. Claiming "this will run" from an `is_file()` would be a
+promise validation cannot keep, so a resolution failure is reported as itself
+and anything subtler is left to the spawn error, which is where the operating
+system's own explanation lives.
+
 ### Where they live
 
 | Secret | Source | Lifetime |
