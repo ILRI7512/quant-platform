@@ -104,6 +104,11 @@ try {
     try {
         $env:QUANT_ENGINE_URL = $engineUrl
         $env:QUANT_PUSH_URL = $pushUrl
+        # `npx vitest` bypasses the npm `pretest` hook, so on a fresh checkout
+        # the generated protocol bindings do not exist yet and every test file
+        # fails to resolve its imports. Generate them here, idempotently.
+        node scripts/gen-proto.mjs --if-needed
+        if ($LASTEXITCODE -ne 0) { throw 'Web protocol generation failed' }
         npx vitest run
         if ($LASTEXITCODE -ne 0) { throw 'Web suite failed' }
     }

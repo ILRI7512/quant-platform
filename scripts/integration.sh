@@ -109,6 +109,10 @@ say "Python runtime against a live engine"
 say "Web transports against a live engine"
 (
   cd web
+  # `npx vitest` bypasses the npm `pretest` hook, so on a fresh checkout the
+  # generated protocol bindings do not exist yet and every test file fails to
+  # resolve its imports. Generate them here, idempotently.
+  node scripts/gen-proto.mjs --if-needed || fail "Web protocol generation"
   QUANT_ENGINE_URL="$ENGINE_URL" QUANT_PUSH_URL="$PUSH_URL" npx vitest run
 ) || fail "Web suite"
 
