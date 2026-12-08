@@ -350,7 +350,7 @@ milestone must be written against a contract that already exists.
 | [0005](adr/0005-deferred-storage.md) | Defer SQLite/Parquet/DuckDB out of M0 |
 | [0006](adr/0006-unified-deadline-policy.md) | One deadline policy across transports |
 | [0007](adr/0007-epoch-required-for-resume.md) | Resume requires an epoch, not just a sequence |
-| [0008](adr/0008-cross-process-event-bus.md) | The event bus stays in-process behind a trait *(Proposed)* |
+| [0008](adr/0008-cross-process-event-bus.md) | The event bus stays in-process behind a trait, to be introduced only when a second process needs it |
 | [0009](adr/0009-backtest-engine-selection.md) | NautilusTrader for events, vectorbt for research |
 | [0010](adr/0010-backtest-worker-isolation.md) | Backtest worker is a separate process over stdio |
 | [0011](adr/0011-command-bar-ambiguity-policy.md) | Bar contention resolves conservatively and is counted |
@@ -361,9 +361,16 @@ milestone must be written against a contract that already exists.
 ADR-0006 and 0007 were accepted during M2 but never registered in this table;
 that omission is corrected above.
 
-Two entries carry *(Proposed)*: ADR-0008 and ADR-0012 are published decisions
-awaiting acceptance. They are listed here so the record is complete, not because
-they bind the implementation. Nothing in `crates/` depends on either yet.
+ADR-0008 was accepted on 2026-12-08 (option C, Hybrid Trait). Acceptance
+recorded the decision, not an implementation: the bus remains the concrete
+in-process `EventBus`, `EngineEvent` and `BUS_CAPACITY` are unchanged, and no
+trait exists in `crates/`. The trait is a named M4 obligation that must land
+before the market-data centre, with its own compatibility and performance
+evidence — see the ADR's §Ratification record and §Deferred implementation.
+
+One entry still carries *(Proposed)*: ADR-0012 (injectable clock) is a published
+decision awaiting acceptance. It is listed so the record is complete, not
+because it binds the implementation. Nothing in `crates/` depends on it yet.
 
 The backtest subsystem is planned in [`docs/backtest/`](backtest/), starting with
 [`BACKTEST_ARCHITECTURE.md`](backtest/BACKTEST_ARCHITECTURE.md). It is not

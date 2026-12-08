@@ -62,9 +62,42 @@ every log line for that call.
 | 6 | `ERROR_CODE_RISK_REJECTED` | `PERMISSION_DENIED` | Risk layer refused (M1+) |
 | 7 | `ERROR_CODE_INTERNAL` | `INTERNAL` | Server fault |
 | 8 | `ERROR_CODE_DEADLINE_EXCEEDED` | `DEADLINE_EXCEEDED` | Deadline passed |
+| 9 | `ERROR_CODE_UNAUTHENTICATED` | `UNAUTHENTICATED` | No credential, or one the server does not accept |
 
-Only the first eight are reachable in M0; `RISK_REJECTED` is defined now so the
-taxonomy does not change shape when M1 adds the risk layer.
+### The two code spaces, and why they are never mixed
+
+A response carries **two different numbers**, and conflating them is a real
+defect rather than a style preference:
+
+- **`ErrorCode`** is the platform's own taxonomy, defined in
+  `proto/quant/v1/common.proto`. It is stable across transports and is what a
+  Quant client switches on. Values are dense (`1..9`) and platform-owned.
+- **gRPC `status`** is the transport's taxonomy (`INVALID_ARGUMENT`,
+  `UNAVAILABLE`, ...). Its numeric values are a *different* sequence, owned by
+  gRPC, and several of them mean nothing to us.
+
+The mapping lives in exactly one place — `code_for` in
+`crates/engine-server/src/grpc/status.rs:47` — and the direction is one-way:
+a domain error produces both a status and a detail, never one derived from the
+other's number. `6` is the trap: it is `RISK_REJECTED` on the platform and
+`ALREADY_EXISTS` in gRPC. A client that reads `6` and concludes "risk rejected"
+would be wrong on any transport-mapped error, which is why the numeric
+`ErrorCode` travels inside `ErrorDetail` and never as the status code itself.
+
+`ERROR_CODE_RISK_REJECTED` (6) is defined and unreachable: the risk layer does
+not exist yet, and no Rust error variant maps to it. It is in the taxonomy now
+so that adding it later does not reshape the enum. `UNAUTHENTICATED` (9) is
+reachable since M2 and is distinct from `FORBIDDEN` (4): the first means "who
+are you?", the second means "I know you, and no".
+
+### WebSocket errors
+
+The push channel has no status codes at all. It carries the same `ErrorDetail`
+as a `ServerMessage` body (`events.proto:134`), so a WebSocket client and a
+gRPC client act on identical `ErrorCode` values. A handshake refusal happens
+before the socket opens and is therefore an HTTP `401` with
+`WWW-Authenticate: Token`, not an `ErrorCode` — a client must handle both
+surfaces, and `SECURITY.md:202` records that as a requirement.
 
 ### `ErrorDetail`
 

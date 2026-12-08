@@ -121,6 +121,64 @@ mod tests {
         }
     }
 
+    /// The platform `ErrorCode` and the gRPC status are two different numeric
+    /// spaces, and a client that conflates them reads the wrong error.
+    ///
+    /// `RISK_REJECTED` is `6` on the platform and `ALREADY_EXISTS` in gRPC —
+    /// the same integer meaning two unrelated things. This test pins the
+    /// property that makes the distinction usable: the numeric platform code
+    /// never travels as the status code, it travels inside `ErrorDetail`.
+    #[test]
+    fn the_platform_code_never_travels_as_the_status_number() {
+        let cases = [
+            EngineError::Config("bad input".into()),
+            EngineError::NotFound {
+                entity: "session",
+                id: "s1".into(),
+            },
+            EngineError::Forbidden {
+                operation: "withdraw",
+                reason: "read-only".into(),
+            },
+            EngineError::ComponentUnavailable {
+                component: "db".into(),
+                detail: "down".into(),
+            },
+            EngineError::Unauthenticated {
+                reason: "missing credential",
+            },
+            EngineError::DeadlineExceeded,
+            EngineError::Internal("boom".into()),
+        ];
+
+        for error in cases {
+            let status = to_status(&error);
+            let detail = <pb_common::ErrorDetail as prost::Message>::decode(status.details())
+                .expect("details must decode");
+
+            // The platform code survives on the wire...
+            assert_eq!(
+                detail.code,
+                error.error_code(),
+                "the detail must carry the platform code for {error:?}"
+            );
+
+            // ...but no client may read it off the status number. `6` is the
+            // one value where both spaces have a defined meaning and they
+            // disagree, so it must never be emitted as a status code here.
+            assert_ne!(
+                status.code() as i32,
+                6,
+                "ALREADY_EXISTS must not stand in for RISK_REJECTED: {error:?}"
+            );
+            assert_ne!(
+                status.code() as i32,
+                error.error_code(),
+                "the status number must not be the platform code: {error:?}"
+            );
+        }
+    }
+
     #[test]
     fn status_carries_decodable_detail_with_request_id() {
         let error = EngineError::Config("bad input".into());

@@ -1,7 +1,8 @@
 # ADR-0008 — The event bus stays in-process, behind a trait expressed in `EngineEvent`
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-08
+- Accepted: 2026-12-08 (option C, Hybrid Trait; architecture decision only — no implementation in M2)
 - Milestone: M2 (event bus boundary)
 
 ## Context
@@ -121,13 +122,44 @@ follow-up's acceptance bar, and the follow-up is where it must be demonstrated.
    remain governed by ADR-0007. A cross-process consumer that needs a position
    asks the journal, not the bus.
 
-### Ratification gate
+### Ratification record
 
-Status is **Proposed**, not Accepted. This ADR changes established architecture
-and the project brief forbids doing that without approval, so it requires
-captain/user ratification before any implementation. Until ratified it is a
-proposal: no code, test, proto or config may cite it as a binding rule, and the
-follow-up task below may not start.
+Status was **Proposed** throughout M2 and became **Accepted** on 2026-12-08,
+when the project owner approved **option C (Hybrid Trait)** and set the
+following boundary on what that approval means. The record is quoted here
+because later milestones must not widen it by re-reading the decision:
+
+- What is approved is the **architecture decision**, not a code change.
+  Acceptance does not assert that the trait, an adapter or a transport exists.
+- **M2 implements nothing from this ADR.** No cross-process bus, no NATS, no
+  Redis or other message middleware, no new crate, no new listener.
+- The bus keeps today's local broadcast behaviour: `EngineEvent` unchanged,
+  `BUS_CAPACITY` unchanged, `EventBus`'s concrete type unchanged at the
+  composition root.
+- Sequence-number and epoch authority stays where it is — the journal, under
+  ADR-0007. A cross-process implementation may never acquire its own numbering.
+- No speculative abstraction. A trait may only be introduced when a second
+  process actually needs it; a trait with one implementation and no consumer is
+  forbidden by the milestone brief, and this ADR may not be cited to justify one.
+
+### Deferred implementation (tracked, not scheduled in M2)
+
+The implementation is a **named future obligation**, owned by the milestone that
+first needs it rather than by M2:
+
+- **Trigger:** the M4 market-data centre is the first component that needs
+  events to cross a process boundary. The trait work must complete **before**
+  that centre ships, not after.
+- **Deliverables at that time:** a minimal `EventBus` trait (publish/subscribe
+  only, §Mitigation), one local adapter that reproduces today's behaviour
+  exactly, a compatibility test suite proving both adapters pass the same
+  contract, and a performance regression showing the local publish path within
+  noise of the M2 baseline (`docs/performance/M2_BASELINE.{md,json}`).
+- **Gates:** the follow-up task carries its own rollback (see §Rollback) and may
+  not be started as part of M3.
+
+TODO(M4): link the follow-up task id here once it exists in the tracker; until
+then this section is the tracker entry.
 
 ### What M2 does not build
 
@@ -138,6 +170,7 @@ follow-up task below may not start.
 - No change to `EngineEvent`, no new event kind, no change to `BUS_CAPACITY`.
 - No trait in code: M2 delivers this decision record only. The trait is a
   separate follow-up task with its own tests, and no existing code depends on it.
+  Accepting this ADR did not lift this line — see §Ratification record.
 
 This narrows D-04's fix line (`docs/M2_TECHNICAL_DEBT_AUDIT.md:158-161`), which
 expects the trait to be implemented in the same step. The narrowing is

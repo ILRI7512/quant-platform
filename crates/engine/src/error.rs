@@ -293,6 +293,9 @@ mod tests {
             },
             EngineError::Internal("boom".into()),
             EngineError::DeadlineExceeded,
+            EngineError::Unauthenticated {
+                reason: "missing credential",
+            },
         ];
         let codes: Vec<i32> = samples.iter().map(EngineError::error_code).collect();
         assert!(

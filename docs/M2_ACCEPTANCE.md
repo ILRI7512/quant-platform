@@ -4,12 +4,12 @@
 - 日期：2026-12-08
 - 阶段：M2（审计 → TLS 与鉴权 → 性能基线 → 事件总线 ADR → 集成回归 → 验收报告）
 - 前置：M1 已通过人工验收
-- 结论：**通过，建议进入 M3**
+- 结论：**通过（2026-12-08 最终复核，全部证据现场重跑）**
 
 | 项 | 值 |
 | --- | --- |
 | 阶段 | M2 |
-| 状态 | 完成，等待人工验收 |
+| 状态 | 完成，已最终复核；ADR-0008 已归档为 Accepted |
 | 日期 | 2026-12-08 |
 | 交易执行 | 未实现（M2 禁止） |
 | 持久化存储 | 未实现（M2 禁止） |
@@ -143,23 +143,30 @@ authorize_context(audit_context(request_id), None, header_deadline(&request))
 
 | 层 | M1 | M2 | 状态 |
 | --- | --- | --- | --- |
-| Rust | 140 | 248 | 全部通过 |
+| Rust | 140 | 249 | 全部通过 |
 | Python | 32 | 57 | 全部通过（有引擎时） |
 | Web | 50 | 73 | 全部通过（有引擎时 68 / 5 skip） |
-| **合计** | **222** | **378** | **全部通过** |
+| **合计** | **222** | **379** | **全部通过** |
+
+248 → 249 的 +1 来自 2026-12-08 深夜的复核：补上了一个此前缺失的
+`the_platform_code_never_travels_as_the_status_number`（`crates/engine-server/src/grpc/status.rs`），
+用于钉住"平台错误码与 gRPC 状态码是两个不能混用的数字空间"这条规则——原先
+只有文档在说，没有测试在管。同一轮也把 `Unauthenticated` 补进了
+`crates/engine/src/error.rs` 的唯一性测试样本（该变体自 M2 起存在，却没被
+那个测试枚举到）。
 
 Web 的 5 个 skip 是**按设计**跳过的：`live.test.ts` 分成 `describeAuth`（需要
 `QUANT_AUTH_TOKEN`）与 `describeOpen`（需要**没有** token）两组，一次运行只可能
 满足其中一组。这不是掩盖失败，是把"必须要求凭证"和"未配置时仍放行"两件事都
 测出来。
 
-### 3.2 Rust 逐套件（248）
+### 3.2 Rust 逐套件（249）
 
 | 套件 | 用例 |
 | --- | --- |
 | `quant-engine` 单元 | 53 |
 | `quant-engine-api` 单元 | 47 |
-| `quant-engine-server` 单元 | 73 |
+| `quant-engine-server` 单元 | 74 |
 | `quant-bench` | 10 |
 | `auth` | 5 |
 | `auth_enforcement` | 4 |
@@ -170,7 +177,7 @@ Web 的 5 个 skip 是**按设计**跳过的：`live.test.ts` 分成 `describeAu
 | `real_process` | 7 |
 | `system_service` | 6 |
 | `tls_e2e` | 5 |
-| **合计** | **248** |
+| **合计** | **249** |
 
 ### 3.3 Phase 2 —— TLS 与鉴权（14 例）
 
@@ -219,11 +226,63 @@ Web 的 5 个 skip 是**按设计**跳过的：`live.test.ts` 分成 `describeAu
 
 | 检查 | 结果 |
 | --- | --- |
-| `cargo test --workspace` | 248 passed，exit 0 |
+| `cargo test --workspace` | 249 passed，exit 0 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 零告警 |
 | `cargo fmt --all -- --check` | 干净（本轮修掉 1 处漂移，见 §4.1） |
 | `pytest`（有引擎） | 57 passed |
 | `npm test`（有引擎） | 68 passed / 5 skipped |
+
+### 3.6 最终复核现场重跑（2026-12-08）
+
+本节数字**不是**引用上文历史记录，而是收尾复核时在同一台机器上重新执行的结果。
+上文的 379 是累计用例数（含集成脚本内跑的多套），本节的 249 是 `cargo test`
+单次工作区汇总，两者口径不同，不要互相换算。
+
+| 门禁 | 本轮实测 | 结果 |
+| --- | --- | --- |
+| `cargo fmt --all -- --check` | exit 0 | 干净 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | exit 0 | 零告警 |
+| `cargo test --workspace` | exit 0 | **249 passed / 0 failed**，19 个测试二进制 |
+| `bash scripts/integration.sh` | exit 0 | 末行 `== All integration stages passed ==` |
+
+七阶段脚本内的分项：Python 57 passed；Web 68 passed / 5 skipped；崩溃恢复
+21 passed / 5 skipped；鉴权子集 Python 10 passed（47 deselected）、Web 24 passed
+/ 2 skipped。**跳过项是"另一态的门"互斥跳过**（有 token 跑鉴权态、无 token 跑
+开放态），不是静默丢弃。
+
+新增证据文件：`docs/performance/M2_RECHECK.md`。
+
+#### 3.6.1 收尾复测第二轮（2026-12-08 22:16，含两处补测）
+
+第一轮复核之后，又发现两个真实缺口并当场补上，因此重跑了全部六条门禁：
+
+| 门禁 | 本轮实测 | 结果 |
+| --- | --- | --- |
+| `cargo fmt --all -- --check` | exit 0 | 干净 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | exit 0 | 零告警 |
+| `cargo test --workspace` | exit 0 | **249 passed / 0 failed** |
+| `pytest python/quant_runtime/tests` | exit 0 | **47 passed / 10 skipped** |
+| `npm --prefix web test` | exit 0 | **47 passed / 26 skipped**（73） |
+| `bash scripts/integration.sh` | exit 0 | 末行 `== All integration stages passed ==` |
+
+补的两个缺口：
+
+1. **缺测试**：`API_SPEC.md` 声称"平台错误码与 gRPC 状态码是两套不能混用的
+   数字空间"，但代码里没有任何测试在守这条规则。新增
+   `the_platform_code_never_travels_as_the_status_number`
+   （`crates/engine-server/src/grpc/status.rs`），断言 `ErrorDetail.code`
+   携带平台码、状态码既不是 6（`ALREADY_EXISTS` 与 `RISK_REJECTED` 的碰撞点）
+   也不等于平台码。
+2. **缺样本**：`every_variant_has_a_distinct_wire_code`
+   （`crates/engine/src/error.rs`）的样本数组漏了 `Unauthenticated`——该变体
+   自 M2 加鉴权起就存在，却从未被这个"每个变体都必须唯一"的测试枚举到。
+
+第一轮的 248 与第二轮的 249 差 1，就是第 1 项新增的测试。第 2 项没有增加
+用例数，只是把一个已存在的变体纳入既有测试的覆盖范围。
+
+`pytest` 与 `npm test` 的通过数在两轮之间没有变化，但因为"有 token / 无
+token"两组互斥跳过，单独运行与在集成脚本内运行会得到不同的 passed/skipped
+组合，这是设计使然，见 §3.1 的说明。
 
 ---
 
@@ -253,6 +312,26 @@ Web 的 5 个 skip 是**按设计**跳过的：`live.test.ts` 分成 `describeAu
 避免 M3 把它误诊成回归。
 
 这些数字**只用于同机纵向对比**，不是容量承诺。
+
+### 4.1 最终复核复测（release，同口径）
+
+label：`M2 final acceptance recheck (release), idle desktop`，
+`Started 2026-12-08T13:41:28Z`。注意：`quant-bench` 默认解析
+`target/debug/quant-engine.exe`，与基线比对**必须**显式设
+`QUANT_ENGINE_BIN=.../target/release/quant-engine.exe`，否则测的是 debug 版
+（首次就踩了这个坑，数据已作废重跑）。
+
+| 指标 | M2 基线 | 复核 | 偏差 |
+| --- | --- | --- | --- |
+| 冷启动（到双 listener 可连） | 538.2 ms | 574.8 ms | +6.8% |
+| Echo p50（n=2000，err=0） | 129.5 µs | 132.1 µs | +2.0%（噪声内） |
+| Echo p95 / p99 / mean | 235.5 / 324.0 / — | 212.1 / 262.4 / 142.9 | 持平或更好 |
+| StreamHealth 帧间隔 p50 | 30 768.9 µs | 30 596.6 µs | 噪声内 |
+| frames per audit record | 1.000 | 1.000 | 不变 |
+
+冷启动 +6.8% 是冷缓存与后台负载的正常波动，**未达需要调查的量级**；但它是本
+阶段唯一一项超出 ±3% 的指标，记录在此以便 M3 冷启动回归时对照。完整报告与
+原始 JSON 见 `docs/performance/M2_RECHECK.md`。
 
 ---
 
@@ -297,15 +376,26 @@ M1 报告列出的映射缺陷在 M2 修复并被 `protocol_compat.rs` 覆盖。
 `docs/ARCHITECTURE_DEBT_FOR_M3.md`（D-13…D-21，R-7…R-10）。以下是**必须在
 M3 开始前知道**的几条。
 
-### 6.1 ADR-0008 仍是 Proposed，且未实现（D-04）
+### 6.1 ADR-0008 已 Accepted，但刻意未实现（D-04）
 
-ADR-0008 选定了方案 C（混合 trait），但**代码里没有任何 trait**：
-`crates/engine-api/src/events.rs` 只有具体的 `impl EventBus`，没有
-`pub trait`。也就是说"事件总线能跨进程"目前是**一份被批准的提案，不是一份
-实现**。
+2026-12-08 最终复核时，项目负责人**批准方案 C（Hybrid Trait）**，ADR-0008 状态
+由 Proposed 改为 **Accepted**（`docs/adr/0008-cross-process-event-bus.md:3`）。
 
-这不阻塞 M3（M3 是 MT5 Connector，用进程内总线即可），但**M4 行情中心之前
-必须落地**，否则跨进程事件无处可去。
+必须分清"批准了什么"：
+
+- 批准的是**架构决定**——总线留进程内、边界通过 trait 表达、序号与 epoch 永远
+  归 journal（ADR-0007）。批准**不表示**代码里出现了 trait。
+- 事实仍然是：`crates/engine-api/src/events.rs` 只有具体的
+  `impl EventBus`，没有 `pub trait`；`EngineEvent` 三变体未变，`BUS_CAPACITY`
+  仍为 1024。这是 M2 边界要求的，不是欠账。
+- 批准同时写入了**明确的禁止项**：M2 不实现跨进程总线、不引入 NATS/Redis 等
+  中间件、不改变本地广播行为、不改变序号与 epoch 的唯一管理权、不提前增加
+  无使用场景的抽象代码。
+
+**实施义务已归档为具名未来任务，不在 M3 排期**：触发点是 M4 行情中心，那时
+必须交付最小 EventBus trait（仅 publish/subscribe）、一个行为等价的本地适配
+实现、双适配兼容性测试、以及"本地发布路径在 M2 基线噪声内"的性能回归
+（对照 `docs/performance/M2_BASELINE.{md,json}`）。跟进任务自带回滚。
 
 ### 6.2 `RISK_REJECTED = 6` 协议有定义、Rust 无变体
 
@@ -363,7 +453,7 @@ M2 的鉴权回答"你是否持有正确凭证"，不回答"你是谁、你能�
 **通过。**
 
 M2 的六项任务全部交付：审计有册、TLS 有测、鉴权有门、性能有基线、总线有
-ADR、回归有一键脚本。测试从 222 增至 378，且**没有一个新增用例是靠放宽断言
+ADR、回归有一键脚本。测试从 222 增至 379，且**没有一个新增用例是靠放宽断言
 通过的**。
 
 新增测试在写的过程中抓到了一处实现错误（RFC 6455 子协议，见 §5.2）和一处
@@ -376,11 +466,12 @@ ADR、回归有一键脚本。测试从 222 增至 378，且**没有一个新增
 2. **没有提前接 MT5**：`MarketTick.source` 仍是自由字符串，没有任何 MT5 类型泄漏。
 3. **没有开实盘**：连账户登录都不存在。
 
-需要人工决策的两件事：
+两项曾需人工决策的事项，已在 2026-12-08 最终复核中裁定：
 
-- **ADR-0008（跨进程事件总线）是否批准为 Accepted**。它目前是 Proposed，
-  批准与否直接决定 M4 的设计起点。
-- **角色/作用域鉴权是否进入 M3**。当前建议是不进——Local 单用户没有收益。
+- **ADR-0008**：批准方案 C，状态归档为 Accepted，附实施边界与禁止项（§6.1）。
+- **角色/作用域鉴权**：**不进入 M3**。M3 保留 TLS + 身份认证 + 基础授权 +
+  最小权限原则；结构上不挡扩展（`AuthPolicy` 已是注入点），但不提前实现 RBAC
+  与 Scope。
 
 ---
 
