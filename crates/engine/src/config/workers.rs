@@ -1285,6 +1285,25 @@ cwd = '{}'
     }
 
     #[test]
+    fn a_relative_cwd_is_resolved_from_the_engine_directory_like_the_spawn_will_be() {
+        // A relative `cwd` is taken from the engine's own directory, which is
+        // also where a spawned child with this `cwd` would start. `.` is the
+        // only relative directory guaranteed to exist everywhere, so it is the
+        // one value that can assert the rule without depending on the current
+        // directory's contents.
+        let executable = real_executable();
+        let body = format!(
+            r#"
+name = "python-runtime"
+enabled = true
+command = '{executable}'
+cwd = "."
+"#
+        );
+        Config::from_toml_str(&with_worker(&body)).expect("`.` is the engine directory");
+    }
+
+    #[test]
     fn a_cwd_that_is_a_file_is_refused() {
         // "Exists" is not enough: a file is not a working directory, and the
         // spawn would fail with a much less actionable error.
