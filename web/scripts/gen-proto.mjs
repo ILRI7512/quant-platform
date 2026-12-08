@@ -17,7 +17,7 @@
 // declarations and let a stale `.js` sit next to a fresh `.d.ts`.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,11 +26,41 @@ const REPO_ROOT = resolve(WEB_ROOT, "..");
 const PROTO_ROOT = join(REPO_ROOT, "proto");
 const OUT_DIR = join(WEB_ROOT, "src", "gen");
 
+// `--if-needed` turns this into a cheap guard for the npm lifecycle hooks:
+// when the bindings are already newer than every `.proto` it exits without
+// touching Python at all, so an ordinary build on a machine that has never
+// installed `grpcio-tools` still works as long as someone generated once.
+const IF_NEEDED = process.argv.includes("--if-needed");
+
 const PROTO_FILES = [
   "quant/v1/common.proto",
   "quant/v1/system.proto",
   "quant/v1/events.proto",
 ];
+
+/** True when every expected output exists and is newer than every input. */
+function isUpToDate() {
+  let newestInput = 0;
+  for (const relative of PROTO_FILES) {
+    const path = join(PROTO_ROOT, relative);
+    if (!existsSync(path)) {
+      return false;
+    }
+    newestInput = Math.max(newestInput, statSync(path).mtimeMs);
+  }
+
+  for (const relative of PROTO_FILES) {
+    const stem = relative.replace(/\.proto$/, "_pb.ts");
+    const path = join(OUT_DIR, stem);
+    if (!existsSync(path)) {
+      return false;
+    }
+    if (statSync(path).mtimeMs < newestInput) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Finds the `protoc-gen-es` launcher that matches this platform. */
 function pluginPath() {
@@ -70,6 +100,10 @@ function protocCommand() {
 function main() {
   if (!existsSync(PROTO_ROOT)) {
     throw new Error(`proto directory not found: ${PROTO_ROOT}`);
+  }
+  if (IF_NEEDED && isUpToDate()) {
+    console.log("protobuf bindings are up to date; nothing to do");
+    return;
   }
   mkdirSync(OUT_DIR, { recursive: true });
 

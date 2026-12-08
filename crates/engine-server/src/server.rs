@@ -141,6 +141,15 @@ where
         .await
 }
 
+/// How long a stopped push channel may take to wind down before it is
+/// abandoned.
+///
+/// A graceful stop needs the accept loop to notice the signal and every live
+/// session to finish writing its goodbye frame. That is milliseconds; the
+/// bound exists so one stuck session cannot turn a clean process exit into a
+/// hang, which is a deployment failure rather than a slow shutdown.
+const PUSH_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Handle to a running push-channel listener.
 pub struct PushHandle {
     /// Address the listener is bound to.
@@ -148,20 +157,34 @@ pub struct PushHandle {
     /// State used to signal shutdown.
     pub state: WsState,
     join: tokio::task::JoinHandle<()>,
+    /// Resolves when the accept loop has been told to stop.
+    stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl PushHandle {
     /// Stops accepting new connections and tells live sessions to go away.
     pub fn shutdown(&self) {
+        // Both halves matter. The broadcast tells every live session to send
+        // `GoingAway`; the watch tells `axum::serve` to stop accepting. Without
+        // the second the accept loop keeps waiting for a connection that will
+        // never come, and `join` below never returns — which is exactly how a
+        // signalled engine used to hang on Unix.
         self.state.shutdown();
+        let _ = self.stop.send(true);
     }
 
     /// Waits for the listener task to finish.
     ///
     /// The task ends on its own once `shutdown` has been signalled; aborting
-    /// here instead would cut the goodbye frame off mid-write.
+    /// here instead would cut the goodbye frame off mid-write. The bound keeps
+    /// a misbehaving session from turning a clean stop into a hang.
     pub async fn join(self) {
-        let _ = self.join.await;
+        match tokio::time::timeout(PUSH_JOIN_TIMEOUT, self.join).await {
+            Ok(_) => {}
+            Err(_) => tracing::warn!(
+                "websocket listener did not stop within {PUSH_JOIN_TIMEOUT:?}; abandoning it"
+            ),
+        }
     }
 
     /// Hands the accept-loop task to the caller, for a harness that aborts it
@@ -169,9 +192,20 @@ impl PushHandle {
     ///
     /// The state is returned alongside it so the caller keeps the ability to
     /// signal a shutdown: taking the task must not mean losing the handle.
+    ///
+    /// The stop sender comes back too, and it must be kept alive: dropping it
+    /// closes the watch channel, and a closed channel is read as "stop" by the
+    /// accept loop. A harness that wants the listener to keep serving has to
+    /// hold on to it.
     #[must_use]
-    pub fn into_parts(self) -> (tokio::task::JoinHandle<()>, WsState) {
-        (self.join, self.state)
+    pub fn into_parts(
+        self,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        WsState,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        (self.join, self.state, self.stop)
     }
 }
 
@@ -203,6 +237,11 @@ pub async fn serve_push_on(listener: TcpListener, serving: Serving) -> std::io::
         pump_shutdown,
     ));
 
+    // `axum::serve` runs until told to stop; a dropped `Router` does not end
+    // it. This channel is how `PushHandle::shutdown` reaches the accept loop.
+    let (stop, stop_rx) = tokio::sync::watch::channel(false);
+    let mut stop_rx = stop_rx;
+
     let join = tokio::spawn(async move {
         // The two arms exist because `axum::serve` is generic over the listener
         // and a `match` cannot unify `TcpListener` with `TlsListener` into one
@@ -211,15 +250,31 @@ pub async fn serve_push_on(listener: TcpListener, serving: Serving) -> std::io::
         //
         // `axum::serve` reports bind/accept failures; a failure here ends the
         // push channel only, never the control plane.
+        //
+        // `with_graceful_shutdown` is what makes the stop observable: without
+        // it the loop keeps accepting after a shutdown request and the process
+        // never exits.
+        let shutdown = async move {
+            // A closed sender means the handle was dropped; that is a stop too.
+            let _ = stop_rx.wait_for(|stopping| *stopping).await;
+        };
         let result = match tls {
             Some(guard) => match crate::tls::TlsListener::new(listener, guard.acceptor()) {
-                Ok(tls_listener) => axum::serve(tls_listener, router).await,
+                Ok(tls_listener) => {
+                    axum::serve(tls_listener, router)
+                        .with_graceful_shutdown(shutdown)
+                        .await
+                }
                 Err(error) => {
                     tracing::error!(%error, "websocket TLS listener could not start");
                     Ok(())
                 }
             },
-            None => axum::serve(listener, router).await,
+            None => {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(shutdown)
+                    .await
+            }
         };
         if let Err(error) = result {
             tracing::error!(%error, "websocket listener stopped");
@@ -229,7 +284,12 @@ pub async fn serve_push_on(listener: TcpListener, serving: Serving) -> std::io::
     });
 
     info!(%addr, path = %path, "websocket push channel listening");
-    Ok(PushHandle { addr, state, join })
+    Ok(PushHandle {
+        addr,
+        state,
+        join,
+        stop,
+    })
 }
 
 /// Binds the configured address, mapping the failure onto a readable message.

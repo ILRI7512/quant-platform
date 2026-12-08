@@ -435,6 +435,33 @@ async fn a_server_shutdown_sends_going_away_before_closing() {
 }
 
 #[tokio::test]
+async fn a_shutdown_closes_the_listening_port() {
+    // Announcing `GoingAway` is only half a shutdown. A listener that says
+    // goodbye and then keeps accepting leaves the process alive forever, which
+    // is precisely how a signalled engine used to hang on Unix: the accept
+    // loop was never told to stop, so `handle.join()` never returned.
+    let engine = TestEngine::start().await;
+    let push_addr = engine.push_addr;
+
+    engine.shutdown_push_channel();
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tokio::net::TcpStream::connect(push_addr).await.is_err() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+
+    assert!(
+        matches!(closed, Ok(true)),
+        "a stopped push channel must stop accepting connections, not just announce the stop"
+    );
+}
+
+#[tokio::test]
 async fn an_idle_connection_is_reaped() {
     let engine = TestEngine::start().await;
     let mut socket = connect(&engine).await;

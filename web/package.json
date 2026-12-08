@@ -15,7 +15,11 @@
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "gen:proto": "node scripts/gen-proto.mjs"
+    "gen:proto": "node scripts/gen-proto.mjs",
+    "gen:proto:if-needed": "node scripts/gen-proto.mjs --if-needed",
+    "pretypecheck": "npm run gen:proto:if-needed",
+    "prebuild": "npm run gen:proto:if-needed",
+    "pretest": "npm run gen:proto:if-needed"
   },
   "dependencies": {
     "@bufbuild/protobuf": "^2.9.0",

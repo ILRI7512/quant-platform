@@ -37,6 +37,10 @@ pub struct TestEngine {
     push: JoinHandle<()>,
     /// Kept so a test can drive the shutdown sequence the same way `main` does.
     push_state: WsState,
+    /// Kept alive on purpose: dropping it closes the watch channel, which the
+    /// accept loop reads as "stop". A test that let it drop would lose the
+    /// push listener it is about to exercise.
+    push_stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl TestEngine {
@@ -108,7 +112,7 @@ impl TestEngine {
             let _ = serve_on(listener, grpc_serving).await;
         });
 
-        let (push, push_state) = push_handle.into_parts();
+        let (push, push_state, push_stop) = push_handle.into_parts();
         wait_until_accepting(addr, &push_addr).await;
         Self {
             addr,
@@ -117,12 +121,19 @@ impl TestEngine {
             grpc,
             push,
             push_state,
+            push_stop,
         }
     }
 
     /// Tells every live push connection to send `GoingAway` and stop.
+    ///
+    /// This drives the same two signals `PushHandle::shutdown` sends: the
+    /// broadcast that reaches live sessions and the watch that stops the
+    /// accept loop. Reaching only the first is what left a signalled engine
+    /// accepting connections forever.
     pub fn shutdown_push_channel(&self) {
         self.push_state.shutdown();
+        let _ = self.push_stop.send(true);
     }
 
     /// Endpoint URI for gRPC client construction.

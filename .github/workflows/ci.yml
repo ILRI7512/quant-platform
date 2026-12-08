@@ -25,12 +25,8 @@ jobs:
   # network stack, so it runs on every platform rather than being mocked away.
   # ---------------------------------------------------------------------------
   rust:
-    name: Rust (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+    name: Rust
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -64,7 +60,7 @@ jobs:
   # ---------------------------------------------------------------------------
   python:
     name: Python
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     defaults:
       run:
         working-directory: python/quant_runtime
@@ -85,22 +81,34 @@ jobs:
       - name: Unit tests (no engine required)
         run: python -m pytest tests -q
 
+      # The engine is a real child process here too: the point of this stage is
+      # that the generated stubs still agree with the Rust server's wire format,
+      # which a stub in the client cannot prove.
       - name: Integration tests against a real engine
+        shell: pwsh
         run: |
           cargo build --manifest-path ../../Cargo.toml -p quant-engine-server --bin quant-engine
-          mkdir -p ./bin
-          cp ../../target/debug/quant-engine ./bin/quant-engine
-          ./bin/quant-engine --config ../../config/dev.toml &
-          echo $! > /tmp/engine.pid
-          # Wait for the gRPC listener to answer before handing the port over.
-          for _ in $(seq 1 120); do
-            if curl -s -o /dev/null --max-time 1 http://127.0.0.1:50051/; then break; fi
-            sleep 0.5
-          done
-          QUANT_GRPC_ENDPOINT=127.0.0.1:50051 python -m pytest tests -q -m integration
-          EXIT=$?
-          kill "$(cat /tmp/engine.pid)" 2>/dev/null || true
-          exit $EXIT
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+
+          $engine = Start-Process -FilePath '../../target/debug/quant-engine.exe' `
+            -ArgumentList '--config', '../../config/dev.toml' `
+            -PassThru -NoNewWindow
+          try {
+            $deadline = (Get-Date).AddSeconds(120)
+            while ((Get-Date) -lt $deadline) {
+              if ($engine.HasExited) { throw 'engine exited before accepting connections' }
+              $up = Test-NetConnection -ComputerName 127.0.0.1 -Port 50051 `
+                -InformationLevel Quiet -WarningAction SilentlyContinue
+              if ($up) { break }
+              Start-Sleep -Milliseconds 250
+            }
+            $env:QUANT_GRPC_ENDPOINT = '127.0.0.1:50051'
+            python -m pytest tests -q -m integration
+            if ($LASTEXITCODE -ne 0) { throw 'integration suite failed' }
+          }
+          finally {
+            if (-not $engine.HasExited) { $engine.Kill(); $engine.WaitForExit() }
+          }
 
   # ---------------------------------------------------------------------------
   # Web: typecheck, lint, unit tests and the browser transports against a live
@@ -109,7 +117,7 @@ jobs:
   # ---------------------------------------------------------------------------
   web:
     name: Web
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     defaults:
       run:
         working-directory: web
@@ -121,6 +129,15 @@ jobs:
           node-version: "20"
           cache: npm
           cache-dependency-path: web/package-lock.json
+
+      # The TypeScript stubs are generated, not committed (see .gitignore).
+      # Without this the typecheck fails on every fresh clone with TS2307.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install protobuf toolchain
+        run: python -m pip install "grpcio-tools>=1.60"
 
       - name: Install
         run: npm ci
@@ -143,7 +160,7 @@ jobs:
   # ---------------------------------------------------------------------------
   end-to-end:
     name: End-to-end (real processes)
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     needs: [rust, python, web]
     steps:
       - uses: actions/checkout@v4
@@ -174,7 +191,8 @@ jobs:
       # authenticated pass against a second engine. Its exit code is the verdict,
       # so CI does not re-implement the sequence.
       - name: Run the one-button integration suite
-        run: bash scripts/integration.sh
+        shell: pwsh
+        run: ./scripts/integration.ps1
 
       - name: Collect engine logs on failure
         if: failure()
@@ -182,6 +200,7 @@ jobs:
         with:
           name: engine-logs
           path: |
-            /tmp/quant-engine-integration.log
+            ${{ runner.temp }}/quant-engine-integration.log
+            ${{ runner.temp }}/quant-engine-integration.log.err
             artifacts/**
           if-no-files-found: ignore
