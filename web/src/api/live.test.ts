@@ -10,7 +10,7 @@
  *
  *     ./scripts/integration.sh        # or scripts\integration.ps1 on Windows
  *
- * Node 24 provides `fetch` and `WebSocket` natively, so this suite needs no
+ * Node 22+ provides `fetch` and `WebSocket` natively, so this suite needs no
  * dependency that the dev server does not already have.
  */
 
@@ -53,6 +53,17 @@ const PUSH_URL = process.env.QUANT_PUSH_URL ?? "";
 const TOKEN = process.env.QUANT_AUTH_TOKEN ?? undefined;
 
 const enabled = ENGINE !== "" && PUSH_URL !== "";
+
+// A bare `WebSocket is not defined` deep inside a probe reads like a test bug.
+// It is an environment bug: the global is Node 22+, and `package.json` says so,
+// but a runner pinned to an older Node only fails here. Say what is wrong.
+if (enabled && typeof WebSocket === "undefined") {
+  throw new Error(
+    `this suite needs Node 22+ for a native WebSocket, but this runtime ` +
+      `(node ${process.version}) does not provide one. Raise the runtime ` +
+      `instead of skipping: a skipped live transport test proves nothing.`,
+  );
+}
 
 const describeLive = enabled ? describe : describe.skip;
 

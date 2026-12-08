@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Quant Platform management UI: gRPC-Web for requests, WebSocket for push.",
   "engines": {
-    "node": ">=20.11"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "dev": "vite",
