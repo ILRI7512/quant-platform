@@ -18,6 +18,11 @@ dependencies = [
 test = [
   "pytest>=8.0",
   "pytest-asyncio>=0.23",
+  # `web/scripts/gen-proto.mjs` shells out to `python -m grpc_tools.protoc` to
+  # produce the TypeScript bindings. Making it a test extra means one install
+  # covers both suites; a separate install step is what let the end-to-end job
+  # get by without it.
+  "grpcio-tools>=1.60",
 ]
 
 [project.scripts]

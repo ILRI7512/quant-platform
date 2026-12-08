@@ -178,6 +178,9 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      # `grpcio-tools` is a `test` extra of the Python package, so this single
+      # install also provides the protoc binary that `web/scripts/gen-proto.mjs`
+      # shells out to for the TypeScript bindings.
       - name: Install Python package
         working-directory: python/quant_runtime
         run: pip install -e ".[test]"
@@ -185,6 +188,12 @@ jobs:
       - name: Install web dependencies
         working-directory: web
         run: npm ci
+
+      # A short check that the binding generator actually works on this runner:
+      # a missing protoc otherwise surfaces three stages later as nineteen
+      # unresolvable imports inside the Vitest output.
+      - name: Verify the protobuf toolchain
+        run: python -m grpc_tools.protoc --version
 
       # scripts/integration.sh does the whole cycle itself: build, hermetic Rust,
       # live Python, live Web, kill -9, restart, post-restart checks, then the
