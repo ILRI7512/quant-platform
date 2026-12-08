@@ -2,7 +2,8 @@
 
 本地优先、模块化、可插拔的通用量化平台。
 
-**当前状态：M0（工程基础设施）已完成，等待验收。** 未接入存储，未实现交易执行。
+**当前状态：M0（工程基础设施）已通过验收；M1（架构验收与稳定化）已完成，等待验收。**
+未接入存储，未实现交易执行。
 
 ---
 
@@ -31,7 +32,7 @@ quant-platform/
 │   ├── engine-api/          应用层：用例、上下文、事件总线
 │   ├── engine-server/       Tonic + WebSocket 传输适配
 │   └── proto-gen/           protobuf 代码生成
-├── python/quant_runtime/    量化运行时（M0 为骨架）
+├── python/quant_runtime/    量化运行时（M0 为骨架，M2 落地）
 ├── web/                     React 管理界面
 ├── docs/                    设计文档与验收报告
 ├── config/dev.toml          开发配置
@@ -81,10 +82,17 @@ cd web && npm run dev
 ## 测试
 
 ```bash
-# 全部单元测试
+# 全部 Rust 单元与集成测试（含真实进程套件：kill -9、重启、epoch 校验）
 cargo test --workspace
+
+# Python（10 个集成用例需真实服务端，否则跳过）
 cd python/quant_runtime && pytest tests -q
+
+# Web 端到端（19 个用例需真实服务端）
 cd web && npx vitest run
+
+# 一键全流程：构建 → 三端测试 → 崩溃恢复 → 复验
+bash scripts/integration.sh
 ```
 
 ### 一键集成测试
@@ -128,7 +136,8 @@ WebSocket 使用 `Hello`/`Welcome` 握手 + 序列号 + 环形缓冲，重连时
 | [DATA_SCHEMA.md](docs/DATA_SCHEMA.md) | 存储模型（设计契约，M4 落地） |
 | [SECURITY.md](docs/SECURITY.md) | 凭据处理、实盘开关、审计 |
 | [M0_ACCEPTANCE.md](docs/M0_ACCEPTANCE.md) | M0 验收报告 |
-| [adr/](docs/adr/) | 架构决策记录 |
+| [M1_ACCEPTANCE.md](docs/M1_ACCEPTANCE.md) | M1 验收报告：审计结论、测试覆盖、技术债 |
+| [adr/](docs/adr/) | 架构决策记录（0001–0007） |
 
 ---
 
@@ -144,8 +153,8 @@ WebSocket 使用 `Hello`/`Welcome` 握手 + 序列号 + 环形缓冲，重连时
 
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
-| M0 | 工程基础设施 | ✅ 待验收 |
-| M1 | Rust 核心引擎 | — |
+| M0 | 工程基础设施 | ✅ 已验收 |
+| M1 | 架构验收与稳定化 | ✅ 待验收 |
 | M2 | Python Runtime 与 gRPC | — |
 | M3 | MT5 Connector | — |
 | M4 | 行情与数据中心 | — |
