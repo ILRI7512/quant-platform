@@ -98,6 +98,26 @@ handler, not three.
 
 The only service in M0. Every method is unary except `StreamHealth`.
 
+### 2.0 Where the status lives over gRPC-Web
+
+A gRPC-Web response is HTTP 200 even when the call fails, so the HTTP status
+carries no verdict and a client — or a shell probe — must not switch on it. The
+`grpc-status` appears in one of two places depending on the outcome:
+
+| Outcome | Envelope | Where `grpc-status` is |
+| --- | --- | --- |
+| Rejected before the handler runs (unauthorised, unknown method) | Trailers-only: no message frame | HTTP headers |
+| Handler ran, success or failure | Message frame(s), then a trailer frame | Inside the final trailer frame of the body |
+
+Both are legal gRPC-Web, and a client that reads only one of them will report a
+working call as status-less. `scripts/integration.sh` reads both and prefers the
+body, because that one is the real trailer.
+
+A request body must also be a valid frame: 1 flag byte plus a 4-byte
+big-endian length. An empty POST body is not an empty message — it reaches the
+decoder and fails there with `INTERNAL` (13), which is indistinguishable from a
+broken gate.
+
 ### 2.1 `GetVersion`
 
 ```protobuf
@@ -115,7 +135,7 @@ which protocol revision to send.
 | `protocol` | `ProtocolVersion` | Revision the server speaks |
 | `started_at` | `Timestamp` | Process start |
 | `platform` | `string` | `os/arch`, e.g. `windows/x86_64` |
-| `edition` | `string` | `development` \| `debug` \| `release` |
+| `edition` | `string` | Cargo profile, e.g. `debug` \| `release` |
 
 **Errors** — none in practice.
 
@@ -243,6 +263,27 @@ cancelled stream.
 - **Text frames are rejected** with `GoingAway(PROTOCOL_ERROR)`.
 - Frames larger than `max_frame_bytes` are rejected.
 
+### 3.1a Authentication at the handshake
+
+The push channel has no header channel from a browser, so the credential may
+ride in the subprotocol list (ADR-0013):
+
+```
+Sec-WebSocket-Protocol: quant.v1, quant.token.<lowercase hex of the UTF-8 token>
+```
+
+| Rule | Detail |
+| --- | --- |
+| Which entry carries the token | `quant.token.<hex>` only |
+| Which entry the server echoes | `quant.v1` — a compile-time constant, and **only** when the client offered it |
+| Why hex | RFC 7230 `tchar` excludes base64's `=`, `+`, `/`, `"`, so base64 would be an invalid subprotocol |
+| Native clients | May keep using `x-quant-token`; the header takes precedence when both are present |
+| Refusal | `401` before the upgrade, so an unauthenticated peer never occupies a session |
+
+A server that echoed the token entry would write the secret into the response
+headers and from there into proxy logs and `HAR` captures. The selection is
+therefore a constant, and two tests pin it.
+
 ### 3.2 Session lifecycle
 
 ```
@@ -328,7 +369,14 @@ an older server.
 
 ### 3.7 Replay and resync
 
-The server keeps a bounded journal of recent sequenced messages.
+The server keeps a bounded journal of recent sequenced messages. Its depth is
+`websocket.journal_capacity` (default `512`). It is not the same number as
+`websocket.event_buffer`, which bounds one **connected** client's backlog before
+it is declared lagged: the journal answers "can a client that went away be
+caught up", the buffer answers "how far behind may a client that stayed be".
+A journal smaller than the buffer is accepted but warned about, because it
+inverts the intent — a reconnecting client would be refused a replay that a
+merely-slow live client was allowed to survive.
 
 | Journal state | `resync_required` | `replayed_from` | Client action |
 | --- | --- | --- | --- |
@@ -383,7 +431,11 @@ A client is conformant with `quant.v1` when it:
 - [ ] honours `resync_required` by discarding cached state;
 - [ ] honours `GoingAway.retry_after_ms` over its own backoff;
 - [ ] switches on `ErrorCode`, not on message text;
+- [ ] reads `grpc-status` from the headers *and* the trailer frame, and does not
+      treat the HTTP status as the verdict;
 - [ ] rejects text frames on the push channel;
+- [ ] presents `x-quant-token` on RPCs and `quant.token.<hex>` on the WebSocket
+      when it is a browser;
 - [ ] never logs a credential.
 
 ---

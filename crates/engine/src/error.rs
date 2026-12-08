@@ -6,6 +6,9 @@
 
 use std::fmt;
 
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
 use crate::version::SemVer;
 
 /// Errors produced by domain rules, before any transport concerns.
@@ -70,6 +73,18 @@ pub enum EngineError {
     #[error("deadline exceeded")]
     DeadlineExceeded,
 
+    /// The caller did not present an acceptable credential.
+    ///
+    /// Kept distinct from [`EngineError::Forbidden`]: a forbidden caller is
+    /// identified but lacks a permission, while an unauthenticated one was
+    /// never identified at all. Retrying with the same credential cannot
+    /// help; the client must authenticate.
+    #[error("unauthenticated: {reason}")]
+    Unauthenticated {
+        /// Why the credential was refused. Never echoes the credential.
+        reason: &'static str,
+    },
+
     /// An invariant that should never break did break. Always a bug.
     #[error("internal error: {0}")]
     Internal(String),
@@ -88,8 +103,9 @@ impl EngineError {
             Self::ProtocolMismatch { .. } => 3,                 // PROTOCOL_MISMATCH
             Self::Forbidden { .. } => 4,                        // FORBIDDEN
             Self::ComponentUnavailable { .. } => 5,             // UNAVAILABLE
-            Self::DeadlineExceeded => 8,                        // DEADLINE_EXCEEDED
             Self::Internal(_) => 7,                             // INTERNAL
+            Self::DeadlineExceeded => 8,                        // DEADLINE_EXCEEDED
+            Self::Unauthenticated { .. } => 9,                  // UNAUTHENTICATED
         }
     }
 }
@@ -127,20 +143,34 @@ impl ProtocolRevision {
 }
 
 /// Identity of a build, rendered into `ServerInfo`.
+///
+/// Every field here answers "which binary is running", which is why the two
+/// optional fields are carried on the struct rather than patched into the wire
+/// message by whoever remembers to. A build stamp that only one conversion path
+/// fills in is a build stamp that disappears the moment a second caller appears.
 #[derive(Debug, Clone)]
 pub struct BuildInfo {
     /// Semantic version of this binary.
     pub version: SemVer,
     /// Git commit the binary was built from, when known.
     pub git_sha: Option<String>,
-    /// Operating system label, e.g. `windows`.
-    pub platform: &'static str,
-    /// Edition label, e.g. `local-first-dev`.
-    pub edition: &'static str,
+    /// When the binary was built, when known. Absent for a plain
+    /// `cargo build`, which stamps neither variable.
+    pub build_time: Option<OffsetDateTime>,
+    /// Platform label as `os/arch`, e.g. `windows/x86_64`.
+    pub platform: String,
+    /// Cargo profile this binary was built with, e.g. `debug` or `release`.
+    pub edition: String,
 }
 
 impl BuildInfo {
     /// Version compiled into the crate from `CARGO_PKG_VERSION`.
+    ///
+    /// The commit and build timestamp come from `QUANT_GIT_SHA` and
+    /// `QUANT_BUILD_TIME` read at compile time, so a binary carries the values
+    /// that were true when it was built, not those of the machine that runs it.
+    /// An unparsable timestamp is dropped rather than failing the process: a
+    /// missing build stamp must not stop the engine from starting.
     #[must_use]
     pub fn current() -> Self {
         let version = env!("CARGO_PKG_VERSION")
@@ -149,8 +179,10 @@ impl BuildInfo {
         Self {
             version,
             git_sha: option_env!("QUANT_GIT_SHA").map(ToOwned::to_owned),
-            platform: std::env::consts::OS,
-            edition: "local-first-dev",
+            build_time: option_env!("QUANT_BUILD_TIME")
+                .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok()),
+            platform: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+            edition: option_env!("QUANT_PROFILE").unwrap_or("unknown").to_owned(),
         }
     }
 }
@@ -164,6 +196,32 @@ impl fmt::Display for ProtocolRevision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_build_script_stamps_identity_into_the_binary() {
+        let build = BuildInfo::current();
+        let sha = build
+            .git_sha
+            .as_deref()
+            .expect("build.rs must inject QUANT_GIT_SHA");
+        assert!(!sha.is_empty(), "an injected commit must not be blank");
+        assert!(
+            sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "a git sha is hex, got {sha:?}"
+        );
+
+        let built_at = build
+            .build_time
+            .expect("build.rs must inject QUANT_BUILD_TIME");
+        assert!(
+            built_at.year() >= 2020,
+            "a build timestamp in the past means the stamp is not real: {built_at:?}"
+        );
+        assert!(
+            built_at.offset().is_utc(),
+            "build timestamps are published as UTC, got {built_at:?}"
+        );
+    }
 
     #[test]
     fn identical_revisions_are_compatible() {

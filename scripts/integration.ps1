@@ -128,6 +128,85 @@ try {
     }
     finally { Pop-Location }
 
+    # -----------------------------------------------------------------------
+    # Authentication
+    #
+    # A second engine, identical to the first except that the shared-secret gate
+    # is on. The suites below skip themselves unless QUANT_AUTH_TOKEN is set, so
+    # the open-policy stages above are unaffected; what this adds is the mirror
+    # assertion, that a caller with the credential is actually admitted.
+    # -----------------------------------------------------------------------
+    Write-Stage 'Authentication gate (enforcing engine)'
+    Stop-Engine
+
+    $authToken = 'integration-test-token-0123456789'
+    $env:QUANT_AUTH_TOKEN = $authToken
+
+    $config = 'config/auth.toml'
+    Start-Engine
+    Write-Host "authenticated engine pid $($script:engine.Id), log $logFile"
+
+    # gRPC-Web keeps the HTTP status at 200 and reports the outcome in the
+    # grpc-status header, so asserting on the HTTP status here would pass a
+    # server that refused nobody.
+    function Get-GrpcStatus([string]$method, [string]$token) {
+        $headers = @{
+            'content-type' = 'application/grpc-web+proto'
+            'x-grpc-web'   = '1'
+        }
+        if ($token) { $headers['x-quant-token'] = $token }
+        try {
+            $response = Invoke-WebRequest -Method Post -Uri "$engineUrl/quant.v1.system.SystemService/$method" `
+                -Headers $headers -Body ([byte[]]@()) -UseBasicParsing
+            return $response.Headers['grpc-status']
+        }
+        catch {
+            if ($_.Exception.Response) {
+                return $_.Exception.Response.Headers['grpc-status']
+            }
+            return $null
+        }
+    }
+
+    $denied = Get-GrpcStatus 'GetHealth' ''
+    if ($denied -ne '16') {
+        throw "an unauthenticated call should be refused with grpc-status 16, got '$denied'"
+    }
+
+    $allowed = Get-GrpcStatus 'GetHealth' $authToken
+    if ($allowed -ne '0') {
+        throw "a credentialed call should succeed with grpc-status 0, got '$allowed'"
+    }
+
+    # Ping stays open by design: a readiness probe cannot hold a secret.
+    $alive = Get-GrpcStatus 'Ping' ''
+    if ($alive -ne '0') {
+        throw "the exempt liveness probe should answer without a token, got '$alive'"
+    }
+
+    Push-Location 'python/quant_runtime'
+    try {
+        $env:QUANT_GRPC_ENDPOINT = "127.0.0.1:$grpcPort"
+        python -m pytest tests -q -m integration
+        if ($LASTEXITCODE -ne 0) { throw 'Python authenticated suite failed' }
+    }
+    finally { Pop-Location }
+
+    Push-Location 'web'
+    try {
+        $env:QUANT_ENGINE_URL = $engineUrl
+        $env:QUANT_PUSH_URL = $pushUrl
+        npx vitest run src/api/live.test.ts
+        if ($LASTEXITCODE -ne 0) { throw 'Web authenticated suite failed' }
+    }
+    finally { Pop-Location }
+
+    Remove-Item Env:QUANT_AUTH_TOKEN -ErrorAction SilentlyContinue
+    Stop-Engine
+    $config = 'config/dev.toml'
+    Start-Engine
+    Write-Host "restored the open-policy engine as pid $($script:engine.Id)"
+
     Write-Stage 'All integration stages passed'
 }
 finally {

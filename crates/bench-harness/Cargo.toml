@@ -1,0 +1,39 @@
+[package]
+name = "quant-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Repeatable performance baseline harness for the Quant Platform control plane"
+
+[[bin]]
+name = "quant-bench"
+path = "src/main.rs"
+
+# This crate exists so that measurement never touches the things it measures.
+# It is a separate crate, and a separate binary, for three reasons:
+#
+# 1. It spawns the *shipped* `quant-engine` binary and talks to it over real
+#    sockets. An in-process benchmark cannot show cold start, cannot show the
+#    cost of the process boundary, and cannot measure the artefact that ships.
+# 2. Its dependencies (`sysinfo` for process resource sampling) stay out of
+#    every production crate's dependency closure. Nothing under `crates/engine*`
+#    gains a dependency because of this harness.
+# 3. It is not a test. A test asserts; a baseline records. Adding it to the test
+#    suite would make CI fail whenever a number moved, which is not what a
+#    baseline is for.
+[dependencies]
+quant-proto.workspace = true
+prost.workspace = true
+tonic.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
+sysinfo = { workspace = true }
+tempfile.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

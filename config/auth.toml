@@ -1,0 +1,49 @@
+# Quant Platform — authenticated integration-test configuration
+#
+# Identical to dev.toml except that the shared-secret gate is on. The one-click
+# runner boots a second engine with this file to prove that the gate actually
+# refuses a caller without a credential *and* admits one with it — a server that
+# refused everyone would pass a refusal-only test.
+#
+# The token itself is still not here: it is read from the environment variable
+# named below, so this file remains safe to commit (SECURITY.md §4).
+#
+#     QUANT_AUTH_TOKEN=<at least 16 characters> \
+#       ./target/debug/quant-engine --config config/auth.toml
+
+mode = "core"
+
+[server]
+host = "127.0.0.1"
+port = 50051
+allowed_origins = []
+max_message_bytes = 4194304
+
+[websocket]
+enabled = true
+host = "127.0.0.1"
+port = 50052
+path = "/ws"
+allowed_origins = []
+max_frame_bytes = 4194304
+event_buffer = 256
+# Frames retained for replay after a reconnect. Larger than event_buffer on
+# purpose: a reconnecting client has been away, a slow live client is only
+# falling behind. A reconnect older than this many frames gets a full resync.
+journal_capacity = 512
+heartbeat_ms = 5000
+
+[logging]
+level = "warn"
+json = false
+
+[safety]
+live_trading_enabled = false
+read_only_account = true
+
+[auth]
+enabled = true
+token_env = "QUANT_AUTH_TOKEN"
+# Ping stays open: a readiness probe cannot hold a secret, and its answer
+# reveals nothing a caller must not learn.
+exempt_methods = ["/quant.v1.system.SystemService/Ping"]

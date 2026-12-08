@@ -1,0 +1,77 @@
+{
+  "identity": {
+    "started_at": "2026-12-08T11:27:28Z",
+    "os": "windows",
+    "arch": "x86_64",
+    "os_version": "Windows 11 (26100)",
+    "cpus": 18,
+    "memory_bytes": 33786552320,
+    "binary": "\\\\?\\D:\\A-lianghua\\quant-platform\\target\\release\\quant-engine.exe",
+    "binary_bytes": 6432256,
+    "label": "M2 baseline, idle desktop"
+  },
+  "startup": {
+    "ready_ms": 539.0281
+  },
+  "latencies": [
+    {
+      "name": "Echo unary (64 B payload)",
+      "count": 2000,
+      "errors": 0,
+      "min_us": 98.1,
+      "p50_us": 124.6,
+      "p95_us": 194.3,
+      "p99_us": 238.6,
+      "max_us": 436.8,
+      "mean_us": 133.26899999999998
+    },
+    {
+      "name": "StreamHealth inter-frame gap",
+      "count": 49,
+      "errors": 0,
+      "min_us": 22626.4,
+      "p50_us": 30688.8,
+      "p95_us": 38570.3,
+      "p99_us": 38894.9,
+      "max_us": 38894.9,
+      "mean_us": 30712.877
+    }
+  ],
+  "throughput": [
+    {
+      "name": "Echo unary, sequential",
+      "operations": 2000,
+      "seconds": 0.2680312,
+      "per_second": 7461.817877918689
+    },
+    {
+      "name": "StreamHealth frames",
+      "operations": 50,
+      "seconds": 1.5053911,
+      "per_second": 33.213960146303506
+    },
+    {
+      "name": "WebSocket push frames (CHANNEL_LOG)",
+      "operations": 2001,
+      "seconds": 5.0016165,
+      "per_second": 400.0706571565413
+    }
+  ],
+  "resource": {
+    "cpu_mean_percent": 5.35696750875104,
+    "cpu_max_percent": 118.03278350830078,
+    "memory_bytes": 10448896,
+    "samples": 32
+  },
+  "overhead": [
+    {
+      "name": "Echo",
+      "round_trip_us": 133.26899999999998,
+      "server_us": 0.092,
+      "transport_us": 133.17699999999996,
+      "transport_share_percent": 99.93096669142861
+    }
+  ],
+  "stream_interval_ms": 20,
+  "push_delivery_ratio": 1.0005
+}

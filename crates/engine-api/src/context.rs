@@ -87,6 +87,20 @@ impl RequestContext {
         self
     }
 
+    /// Replaces the client identity.
+    ///
+    /// Used by the authentication gate to record that a call arrived with a
+    /// verified credential rather than anonymously, so an audit reader can
+    /// tell the two apart without the token ever being logged.
+    #[must_use]
+    pub fn with_client(mut self, client: impl Into<String>) -> Self {
+        let client = client.into();
+        if !client.trim().is_empty() {
+            self.client = client;
+        }
+        self
+    }
+
     /// Returns the remaining budget, or `None` when no deadline is set.
     ///
     /// Never negative: an expired request reports `Some(Duration::ZERO)`.

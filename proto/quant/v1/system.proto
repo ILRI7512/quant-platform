@@ -19,8 +19,10 @@ message ServerInfo {
   quant.v1.common.Version version = 1;
   quant.v1.common.ProtocolVersion protocol = 2;
   google.protobuf.Timestamp started_at = 3;
+  // Target platform as "os/arch", e.g. "windows/x86_64".
   string platform = 4;
-  // Build profile: "development", "debug" or "release".
+  // Cargo profile this binary was built with: "debug" or "release". Free-form
+  // so that a future custom profile needs no protocol change.
   string edition = 5;
 }
 

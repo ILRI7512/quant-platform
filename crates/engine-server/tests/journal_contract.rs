@@ -22,6 +22,7 @@ use std::time::Duration;
 use common::TestEngine;
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
+use quant_engine::config::Config;
 use quant_engine_api::RequestContext;
 use quant_proto::v1::common as pb_common;
 use quant_proto::v1::events as pb_events;
@@ -128,6 +129,57 @@ async fn collect_matching(
 // ---------------------------------------------------------------------------
 // Density and monotonicity
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_configured_journal_capacity_reaches_the_ring() {
+    // D-05: the ring used to be a compile-time 512 while the operator
+    // configured `event_buffer`, so a larger configured buffer still hit a
+    // resync at 512 frames. This proves the configured number arrives, and
+    // that retention actually stops there rather than merely being reported.
+    let mut config =
+        Config::from_toml_str(include_str!("../../../config/test.toml")).expect("test config");
+    config.websocket.journal_capacity = 3;
+    let engine = TestEngine::start_with(config).await;
+
+    let journal = engine.journal_handle();
+    assert_eq!(
+        journal.capacity(),
+        3,
+        "the configured capacity must be the ring's capacity"
+    );
+
+    for i in 0..5 {
+        engine.app.events().log(
+            &context(&format!("capacity-probe-{i}")),
+            "info",
+            "engine",
+            &format!("capacity-probe-{i}"),
+        );
+        // Yield so the single writer actually records each event before the
+        // next is published; without this the assertion would race the pump.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The pump applies events asynchronously, so poll instead of guessing one
+    // sleep is long enough. The failure message names the observed length: a
+    // ring stuck at 512 would print 5 here, which is itself the diagnosis.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if journal.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        journal.len(),
+        3,
+        "the ring must retain exactly the configured number of messages"
+    );
+    assert!(
+        journal.evicted_before() > 0,
+        "evicting must be recorded, not silent"
+    );
+}
 
 #[tokio::test]
 async fn sequence_numbers_are_dense_and_strictly_increasing_across_a_burst() {

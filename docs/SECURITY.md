@@ -132,9 +132,44 @@ enforce it.
 | WebSocket | `127.0.0.1:50052` | Loopback only |
 | Plugin gRPC | `127.0.0.1:0` (OS-assigned) | Loopback only |
 
-Binding to a non-loopback address is possible by editing the config and is
-recorded as an audit event at startup. It is not the default and not supported
-without a reverse proxy that terminates TLS.
+Binding to a non-loopback address requires TLS. It is possible by editing the
+config, and `Config::validate` refuses to start when either listener binds a
+non-loopback address with `tls.enabled = false` — the coupling lives in code
+rather than in a warning, because a default that only holds until someone edits
+an unrelated line is not a guarantee. The change is recorded as an audit event
+at startup.
+
+### Transport security
+
+`[tls]` is optional and off by default, which is what keeps a fresh checkout
+runnable without certificate setup. A disabled block is inert (paths may be
+blank), so the section is a compatible addition to a configuration file that
+predates it.
+
+| Setting | Meaning |
+| --- | --- |
+| `tls.enabled` | Terminate TLS on **both** the gRPC and the push-channel listener |
+| `tls.cert_path` | PEM certificate chain, leaf first |
+| `tls.key_path` | PEM private key matching the leaf |
+| `tls.client_ca_path` | CA for client certificates; setting it turns on mutual TLS |
+
+Three properties are deliberate:
+
+- **Paths, never inline PEM.** A private key pasted into a configuration file
+  ends up in a repository. The key is read once at startup and its bytes never
+  reach a log line.
+- **Both listeners share one block and one certificate.** A half-encrypted
+  engine is worse than an obviously unencrypted one: the browser would push
+  `wss://` frames next to `http://` RPCs and the asymmetry would be invisible.
+- **Mutual TLS is optional.** A browser cannot present a client certificate, so
+  `client_ca_path` is a deployment choice; the shared token still authenticates
+  the caller. The engine installs rustls's `ring` provider explicitly at
+  startup rather than relying on feature unification, because a dependency
+  graph that later pulls in `aws-lc-rs` would otherwise panic at the first
+  handshake.
+
+See [ADR-0014](adr/0014-tls-optional-but-coupled-to-bind.md) for the reasoning
+and the alternatives that were rejected.
 
 ### CORS
 
@@ -145,6 +180,60 @@ default stays closed even in development.
 
 This is why the browser never dials the engine directly: the proxy owns routing,
 and the allow-list stays empty.
+
+### Authentication
+
+The control plane accepts a **shared secret**. It is off by default (an
+`[auth]` block that is absent means "open", which is what the local test
+configuration relies on) and is enabled by naming an environment variable:
+
+```toml
+[auth]
+enabled = true
+token_env = "QUANT_AUTH_TOKEN"   # never the token itself
+exempt_methods = ["/quant.v1.system.SystemService/Ping"]
+```
+
+| Property | Behaviour |
+| --- | --- |
+| Where the secret lives | An environment variable. TOML holds only the *name*, so a config file can be committed safely |
+| What it protects | Every gRPC / gRPC-Web method **and** the WebSocket handshake |
+| What is exempt | Only what `exempt_methods` names; by convention the liveness probe, because a load balancer cannot hold a token |
+| Refusal code | `UNAUTHENTICATED` (gRPC) / `401` (WebSocket handshake) — never a dropped connection, so a client can branch on it |
+| Minimum length | 16 characters; startup fails below that rather than serving a guessable secret |
+| Startup check | `enabled = true` with an unset or too-short variable is a **startup error**, not a first-call surprise |
+
+Three transports, three ways to present the same secret (ADR-0013):
+
+| Client | Header / channel |
+| --- | --- |
+| Rust, Python, any native client | `x-quant-token: <token>` (or `authorization`) |
+| Browser, gRPC-Web | The same header, attached by an interceptor |
+| Browser, WebSocket | `Sec-WebSocket-Protocol: quant.v1, quant.token.<hex>` — the only channel JavaScript has |
+
+The WebSocket path deserves the note: a browser cannot set a header on
+`new WebSocket(...)`, so the token rides in the subprotocol list. The server
+parses it and echoes **only** the constant `quant.v1`; the token entry is never
+selected, so it cannot reach the response headers or any log that records them.
+Two tests pin this — `a_browser_presents_its_token_as_a_subprotocol_and_gets_no_echo`
+and the RFC 6455 conformance case it caught on the first run.
+
+### Where the browser keeps it
+
+`sessionStorage`, under `quant.auth.token`, written when the operator pastes
+the token. Chosen over `localStorage` so the credential does not outlive the
+tab.
+
+**This is an XSS-readable location**, and that is an accepted local-first
+trade-off rather than an oversight. The alternative is preferred for
+development: let the Vite dev proxy inject the header, so the page never holds
+a secret at all. See §3.1 of `ARCHITECTURE.md`.
+
+The authenticated surface has one test that matters more than the rest:
+`every_declared_rpc_is_refused_without_a_credential` parses the RPC names out
+of `system.proto` and calls each one with no credential. A new `rpc` line is
+therefore covered automatically, and a new RPC that escapes the check fails the
+suite instead of shipping.
 
 ### Frame and message limits
 
@@ -210,11 +299,17 @@ Recorded so they are not mistaken for oversights.
 
 | Gap | Impact | Milestone |
 | --- | --- | --- |
-| No TLS | Traffic is loopback-only; a remote bind needs a proxy | — |
-| No authentication | Any local process can call the engine | M7 |
+| ~~No TLS~~ | **Closed in M2**: terminated on both listeners, required for a non-loopback bind, see §4 | done |
+| No certificate rotation | Certificates are read at startup; rotating one needs a restart | M3 |
+| ~~No authentication~~ | **Closed in M2**: shared-secret gate on both transports, see §4 | done |
 | No plugin sandbox | Permissions are declared and audited, not enforced by the OS | M5 |
 | No rate limiting | A local client can saturate the engine | M7 |
 | No secret rotation | Credentials live for the process lifetime | M3 |
+
+The shared secret does not replace TLS: it proves *who is calling*, not that the
+channel is private. On loopback the two properties coincide, which is why the
+authentication milestone pairs them and why a non-loopback bind requires TLS
+rather than a proxy.
 
 Each of these is acceptable **because** the boundary is loopback and the
 operator is trusted. None of them is acceptable once the engine binds off-host,

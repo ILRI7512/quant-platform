@@ -49,8 +49,31 @@ impl TestEngine {
 
     /// Boots the engine with an explicit configuration.
     pub async fn start_with(config: Config) -> Self {
+        Self::start_with_policy(config, None).await
+    }
+
+    /// Boots the engine with an explicit configuration and authentication.
+    ///
+    /// The policy is passed in rather than read from the environment: `std::env`
+    /// is process-wide, so two tests that each set a token variable would race
+    /// on parallel threads, and `set_var` is `unsafe` in edition 2024 for
+    /// exactly that reason. Injecting the policy keeps the test honest without
+    /// weakening the production path, which still reads only from the
+    /// environment.
+    pub async fn start_with_policy(
+        config: Config,
+        policy: Option<quant_engine_api::auth::AuthPolicy>,
+    ) -> Self {
         let app = EngineApp::new(BuildInfo::current());
-        let mut serving = Serving::from_config(&config, app);
+        // Test configurations never enable TLS, so loading material is a no-op
+        // here; the `expect` documents that a failure would be a test bug, not
+        // an environment problem.
+        let mut serving =
+            Serving::from_config(&config, app).expect("test configuration must load TLS state");
+
+        if let Some(policy) = policy {
+            serving.auth = policy;
+        }
 
         // Tests want to observe heartbeat and reaping quickly; production
         // values stay in the configuration file.

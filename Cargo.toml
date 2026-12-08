@@ -5,6 +5,7 @@ members = [
     "crates/engine",
     "crates/engine-api",
     "crates/engine-server",
+    "crates/bench-harness",
 ]
 
 [workspace.package]
@@ -50,6 +51,18 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 tokio-test = "0.4"
 tempfile = "3"
 http = "1"
+
+# Performance baseline harness (`crates/bench-harness`). Deliberately scoped to
+# `system` and `process`: the harness samples CPU and resident memory of the
+# engine child, and nothing else. Pulling the default feature set would drag in
+# disk, network and component probes the harness never calls.
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tokio-tungstenite = { version = "0.30" }
+
+# HTTP body plumbing. Declared explicitly because `auth_layer` writes a tower
+# `Service` that is generic over the response body.
+bytes = "1"
+http-body = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -14,14 +14,20 @@ path = "src/main.rs"
 quant-engine.workspace = true
 quant-engine-api.workspace = true
 quant-proto.workspace = true
-tonic.workspace = true
+tonic = { workspace = true, features = ["tls-ring"] }
 tonic-web.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 http.workspace = true
+bytes.workspace = true
+http-body.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tower-http.workspace = true
+# `tower::Layer` is what wraps the gRPC router for authentication. It is
+# already in the tree through tonic and tower-http; declaring it makes the
+# direct use explicit instead of relying on a transitive dependency.
+tower = "0.5"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
@@ -31,15 +37,24 @@ time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 # WebSocket push channel. `axum` is used only inside `src/ws`; nothing in the
 # gRPC path depends on it, so replacing one transport never touches the other.
 axum = { version = "0.8", features = ["ws", "tokio", "http1"] }
+rustls = { version = "0.23.48", features = ["ring", "std"] }
+tokio-rustls = { version = "0.26.6", features = ["ring"] }
+rustls-pemfile = "2.2.0"
+thiserror.workspace = true
 
 [dev-dependencies]
 tokio-test.workspace = true
 tempfile.workspace = true
-tokio-tungstenite = "0.30"
+# The TLS integration test connects over `wss://`, which needs a connector that
+# trusts the test CA. `rustls-tls-webpki-roots` enables tokio-tungstenite's
+# rustls plumbing; the test supplies its own roots, so the bundled webpki set
+# is never consulted.
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 futures-util.workspace = true
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
+rcgen = { version = "0.14.7", features = ["ring", "pem"] }
 
 [lints]
 workspace = true

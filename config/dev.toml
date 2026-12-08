@@ -30,6 +30,10 @@ path = "/ws"
 allowed_origins = []
 max_frame_bytes = 4194304
 event_buffer = 256
+# Frames retained for replay after a reconnect. Larger than event_buffer on
+# purpose: a reconnecting client has been away, a slow live client is only
+# falling behind. A reconnect older than this many frames gets a full resync.
+journal_capacity = 512
 heartbeat_ms = 5000
 
 [logging]
@@ -41,3 +45,35 @@ json = false
 # order. Live trading stays off for the whole M0–M2 scope.
 live_trading_enabled = false
 read_only_account = true
+
+[auth]
+# Shared-secret gate for both transports. Off by default so a fresh checkout
+# runs without setup; turn it on for anything shared.
+#
+# The token is never written here. This block names the *environment variable*
+# that holds it, so this file stays safe to commit (SECURITY.md §4).
+enabled = false
+token_env = "QUANT_AUTH_TOKEN"
+# The liveness probe must answer before a caller has a credential, or a load
+# balancer cannot check the process at all. Keep this list to that one method.
+exempt_methods = ["/quant.v1.system.SystemService/Ping"]
+
+[tls]
+# Off by default, so a fresh checkout needs no certificates. Not merely a
+# convenience: `Config::validate` refuses to start when either listener binds a
+# non-loopback address with this false, so opening the engine to the network is
+# a two-setting change and the compiler of the config rejects the half of it
+# that leaks (SECURITY.md §4, ADR-0014).
+enabled = false
+
+# PEM certificate chain, leaf first. Paths, never inline PEM: a private key
+# pasted into this file ends up committed.
+cert_path = ""
+# PEM private key matching the leaf. Read once at startup; the bytes are never
+# logged.
+key_path = ""
+
+# Uncomment to require client certificates. A browser cannot present one, so
+# leave it unset unless every caller is a process you control; the token in
+# [auth] already authenticates callers either way.
+# client_ca_path = "certs/client-ca.pem"

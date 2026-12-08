@@ -40,7 +40,10 @@ async fn main() -> anyhow::Result<()> {
     app.events()
         .lifecycle("starting", "control plane is binding its listeners");
 
-    let serving = Serving::from_config(&config, app);
+    // Loading TLS material happens before any port is bound: a broken
+    // certificate must fail startup, never produce a listener that quietly
+    // serves plaintext.
+    let serving = Serving::from_config(&config, app).context("invalid TLS configuration")?;
     let events = serving.app.events().clone();
 
     let addr = bind_address(&config).map_err(anyhow::Error::msg)?;

@@ -8,6 +8,7 @@
 //! Layout:
 //!
 //! * [`context`] — per-request correlation and deadline plumbing;
+//! * [`auth`] — the single gate every transport asks before serving a call;
 //! * [`events`] — the broadcast bus every push channel subscribes to;
 //! * [`usecases`] — one module per business capability;
 //! * [`app`] — wiring that owns the shared state adapters hand to use cases.
@@ -18,10 +19,12 @@
 #![deny(missing_docs)]
 
 pub mod app;
+pub mod auth;
 pub mod context;
 pub mod events;
 pub mod redact;
 pub mod usecases;
 
 pub use app::EngineApp;
+pub use auth::{AUTH_HEADER, AuthPolicy};
 pub use context::{ANONYMOUS_CLIENT, RequestContext};

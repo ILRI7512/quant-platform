@@ -95,6 +95,7 @@ path = \"/ws\"
 allowed_origins = []
 max_frame_bytes = 4194304
 event_buffer = 256
+journal_capacity = 512
 heartbeat_ms = 5000
 
 [logging]

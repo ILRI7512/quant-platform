@@ -25,7 +25,18 @@ use crate::context::RequestContext;
 pub const BUS_CAPACITY: usize = 1024;
 
 /// A platform event delivered to push clients.
+///
+/// `#[non_exhaustive]` on purpose. The event vocabulary is the one part of the
+/// bus that is expected to grow — market data, order status, strategy signals
+/// and backtest progress all become event kinds as their milestones land, and a
+/// participant in another process may be built against a newer vocabulary than
+/// the one it is talking to. Without this attribute a new variant is a breaking
+/// change for every downstream `match`, so an out-of-process bus implementation
+/// could never add one; with it, downstream code must name its fallback
+/// explicitly. Matches inside this crate stay exhaustive, so the definition
+/// itself still has to account for every variant.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum EngineEvent {
     /// One runtime log record.
     Log(LogEvent),
@@ -56,9 +67,14 @@ pub struct HealthEvent {
 }
 
 /// Lifecycle transition.
+///
+/// `phase` is an open string rather than an enum so a new lifecycle stage does
+/// not force a protocol revision. The vocabulary the server actually emits is
+/// `starting` | `running` | `stopping` | `stopped` (`crates/engine-server/src/main.rs`);
+/// a consumer must render an unknown phase rather than drop the event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LifecycleEvent {
-    /// `starting` | `ready` | `stopping`.
+    /// `starting` | `running` | `stopping` | `stopped`, or a future stage.
     pub phase: String,
     /// Human readable detail.
     pub detail: String,

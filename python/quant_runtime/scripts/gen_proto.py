@@ -23,12 +23,13 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 PROTO_ROOT = REPO_ROOT / "proto"
 OUT_DIR = REPO_ROOT / "python" / "quant_runtime" / "src" / "quant_runtime" / "_generated"
 
-# Files protoc needs to import but does not generate code for.
-PROTO_FILES = [
-    "quant/v1/common.proto",
-    "quant/v1/system.proto",
-    "quant/v1/events.proto",
-]
+# Files protoc needs to import but does not generate code for. Discovered from
+# the tree rather than listed by hand: a manual list silently omits the next
+# protocol file, and the omission only shows up as an ImportError at runtime.
+PROTO_FILES = sorted(
+    str(path.relative_to(PROTO_ROOT)).replace("\\", "/")
+    for path in PROTO_ROOT.rglob("*.proto")
+)
 
 
 def main(argv: list[str]) -> int:

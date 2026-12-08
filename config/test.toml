@@ -22,6 +22,10 @@ path = "/ws"
 allowed_origins = []
 max_frame_bytes = 4194304
 event_buffer = 256
+# Frames retained for replay after a reconnect. Larger than event_buffer on
+# purpose: a reconnecting client has been away, a slow live client is only
+# falling behind. A reconnect older than this many frames gets a full resync.
+journal_capacity = 512
 heartbeat_ms = 5000
 
 [logging]
@@ -31,3 +35,22 @@ json = false
 [safety]
 live_trading_enabled = false
 read_only_account = true
+
+[auth]
+# Deliberately off: this file is the fixture that proves an *open* policy still
+# admits every call, and it is what `TestEngine::start()` loads. The enforcing
+# tests inject an `AuthPolicy` through the harness instead of an environment
+# variable, because the environment is process-wide and parallel tests would
+# race on it.
+enabled = false
+token_env = "QUANT_AUTH_TOKEN"
+exempt_methods = ["/quant.v1.system.SystemService/Ping"]
+
+[tls]
+# Off, and it stays off: `TestEngine::start()` binds loopback, which is the one
+# configuration where plaintext is allowed. The TLS end-to-end tests build
+# their own configuration with certificates generated at run time
+# (`tests/tls_e2e.rs`), so nothing here needs a checked-in key.
+enabled = false
+cert_path = ""
+key_path = ""

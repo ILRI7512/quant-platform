@@ -305,7 +305,7 @@ item exists.
 | C-09 | No authentication or authorization on any entry point; `Origin` is the only gate on the push channel | **S2** | `crates/engine-server/src/ws/mod.rs:151` | debt D-02 (already filed) |
 | C-10 | WS handshake enforces the protocol **major** only, while the gRPC path enforces minor too — the two transports disagree | **S3** | `crates/engine-server/src/ws/session.rs:310` vs `crates/engine/src/error.rs:115-126` | M3 debt D-19 |
 | C-11 | `HealthProbe` exists as a trait but the only implementation is `CoreOnlyProbe`; an external component's health cannot be injected | **S3** | `crates/engine-api/src/usecases/mod.rs:55,131` | M3 debt D-20 |
-| C-12 | `websocket.event_buffer` is validated and never read — configuration surface that does nothing | **S4** | `crates/engine/src/config.rs:62,228-230` | M3 debt D-21 |
+| C-12 | ~~`websocket.event_buffer` is validated and never read~~ — **closed 2026-12-08**: now sets `SessionConfig::frame_buffer`, which sizes `FrameBus`, so it bounds a live client's backlog instead of decorating the config | ~~**S4**~~ resolved | `crates/engine-server/src/ws/mod.rs`, `crates/engine-server/src/server.rs` | — |
 
 No S1 was found. Nothing in the current tree blocks the next milestone from
 starting.

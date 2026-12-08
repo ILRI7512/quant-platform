@@ -6,8 +6,10 @@
 //! translates the answer back. Swapping tonic for another gRPC stack means
 //! rewriting this directory and nothing else.
 
+pub mod auth_layer;
 pub mod service;
 pub mod status;
 
+pub use auth_layer::{AuthLayer, AuthService};
 pub use service::{SystemGrpcService, SystemServiceAdapter};
 pub use status::to_status;

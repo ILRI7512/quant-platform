@@ -22,6 +22,10 @@ class ErrorCode(IntEnum):
     RISK_REJECTED = 6
     INTERNAL = 7
     DEADLINE_EXCEEDED = 8
+    # No credential, or one the engine does not accept. Distinct from
+    # FORBIDDEN: retrying with the same credential cannot succeed, so a caller
+    # must re-authenticate rather than treat it as a permission problem.
+    UNAUTHENTICATED = 9
 
     @classmethod
     def from_wire(cls, value: int) -> "ErrorCode":
@@ -95,7 +99,10 @@ def _from_grpc_status(code: object, grpc: object) -> ErrorCode:
         grpc.StatusCode.INVALID_ARGUMENT: ErrorCode.INVALID_ARGUMENT,
         grpc.StatusCode.NOT_FOUND: ErrorCode.NOT_FOUND,
         grpc.StatusCode.PERMISSION_DENIED: ErrorCode.FORBIDDEN,
-        grpc.StatusCode.UNAUTHENTICATED: ErrorCode.FORBIDDEN,
+        # A transport-level 401 has no structured detail to read, so the
+        # status itself is the only evidence. Folding it into FORBIDDEN would
+        # tell a caller "not allowed" when the truth is "not identified".
+        grpc.StatusCode.UNAUTHENTICATED: ErrorCode.UNAUTHENTICATED,
         grpc.StatusCode.UNAVAILABLE: ErrorCode.UNAVAILABLE,
         grpc.StatusCode.DEADLINE_EXCEEDED: ErrorCode.DEADLINE_EXCEEDED,
         grpc.StatusCode.INTERNAL: ErrorCode.INTERNAL,

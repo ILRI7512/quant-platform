@@ -155,6 +155,15 @@ impl EventJournal {
         self.last_sequence
     }
 
+    /// Number of messages this journal retains before evicting.
+    ///
+    /// Exposed so a configuration test can prove the configured value reached
+    /// the ring instead of asserting on a constant that merely looks right.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Oldest sequence still retained, 0 when the journal is empty.
     #[must_use]
     pub fn oldest_sequence(&self) -> u64 {
@@ -309,6 +318,17 @@ impl SharedJournal {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(EventJournal::with_capacity(capacity))),
+        }
+    }
+
+    /// Number of messages the ring retains before evicting.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        match self.inner.lock() {
+            Ok(journal) => journal.capacity(),
+            // A poisoned lock means a writer panicked mid-update; the capacity
+            // was fixed at construction and is still the honest answer.
+            Err(poisoned) => poisoned.into_inner().capacity(),
         }
     }
 

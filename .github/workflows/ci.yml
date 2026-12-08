@@ -170,8 +170,9 @@ jobs:
         run: npm ci
 
       # scripts/integration.sh does the whole cycle itself: build, hermetic Rust,
-      # live Python, live Web, kill -9, restart, post-restart checks. Its exit
-      # code is the verdict, so CI does not re-implement the sequence.
+      # live Python, live Web, kill -9, restart, post-restart checks, then the
+      # authenticated pass against a second engine. Its exit code is the verdict,
+      # so CI does not re-implement the sequence.
       - name: Run the one-button integration suite
         run: bash scripts/integration.sh
 

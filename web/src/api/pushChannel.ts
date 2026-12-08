@@ -33,6 +33,8 @@ import {
 } from "./retry";
 import { backoffDelay } from "./retry";
 
+import { TOKEN_PROTOCOL_PREFIX, hexEncode, loadToken } from "./auth";
+
 import type { PushEvent, PushState, TransportLogEntry } from "../models";
 
 /** Default endpoint; the dev proxy forwards `/ws` to the engine. */
@@ -99,9 +101,34 @@ export interface PushChannelOptions {
   readonly random?: () => number;
 }
 
+/**
+ * Subprotocol the server echoes.
+ *
+ * A constant is required: a browser sends every offered subprotocol, and the
+ * server answers with only this one. Offering the token alongside it is the
+ * only way a page can present a credential over a WebSocket (ADR-0013).
+ */
+export const WS_PROTOCOL = "quant.v1";
+
+/**
+ * The subprotocol list to offer.
+ *
+ * Always includes {@link WS_PROTOCOL}, because a client offering nothing gets
+ * no selection back. The token entry is appended only when one is stored; with
+ * no token the request is a plain `quant.v1` offer, which the engine refuses
+ * when auth is enforced and accepts when it is not.
+ */
+export function socketProtocols(token = loadToken()): string[] {
+  const protocols = [WS_PROTOCOL];
+  if (token) {
+    protocols.push(`${TOKEN_PROTOCOL_PREFIX}${hexEncode(token)}`);
+  }
+  return protocols;
+}
+
 /** Opens a real WebSocket; the default factory. */
 function defaultSocketFactory(url: string): SocketLike {
-  const socket = new WebSocket(url) as unknown as SocketLike;
+  const socket = new WebSocket(url, socketProtocols()) as unknown as SocketLike;
   socket.binaryType = "arraybuffer";
   return socket;
 }

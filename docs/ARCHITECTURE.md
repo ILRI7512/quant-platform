@@ -228,7 +228,10 @@ Decisions worth stating:
   date. A client that cannot be caught up must reload, not drift.
 - **Lagging subscribers are dropped, not blocked.** A stalled UI must never
   stall the engine. The client gets `GoingAway(SubscriberOverflow)` and
-  reconnects with a resync.
+  reconnects with a resync. The depth it may fall behind is
+  `websocket.event_buffer`; the separate replay depth is
+  `websocket.journal_capacity` (see `docs/API_SPEC.md` §3.7). Two numbers, two
+  questions: a live client falling behind, a disconnected one returning.
 
 ### Reconnect protocol
 
@@ -352,6 +355,8 @@ milestone must be written against a contract that already exists.
 | [0010](adr/0010-backtest-worker-isolation.md) | Backtest worker is a separate process over stdio |
 | [0011](adr/0011-command-bar-ambiguity-policy.md) | Bar contention resolves conservatively and is counted |
 | [0012](adr/0012-injectable-clock.md) | An injectable clock is required for reproducibility *(Proposed)* |
+| [0013](adr/0013-browser-credential-transport.md) | A browser presents the control-plane credential on both transports; the server never echoes it |
+| [0014](adr/0014-tls-optional-but-coupled-to-bind.md) | TLS is optional, but a non-loopback bind without it is a startup error |
 
 ADR-0006 and 0007 were accepted during M2 but never registered in this table;
 that omission is corrected above.

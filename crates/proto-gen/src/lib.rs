@@ -17,23 +17,7 @@ pub const PROTOCOL_MINOR: u32 = 0;
 
 /// Protocol package `quant.v1`.
 pub mod v1 {
-    /// Shared primitives (`quant.v1.common`).
-    pub mod common {
-        #![allow(missing_docs)]
-        tonic::include_proto!("quant.v1.common");
-    }
-
-    /// Control-plane services (`quant.v1.system`).
-    pub mod system {
-        #![allow(missing_docs)]
-        tonic::include_proto!("quant.v1.system");
-    }
-
-    /// WebSocket event protocol (`quant.v1.events`).
-    pub mod events {
-        #![allow(missing_docs)]
-        tonic::include_proto!("quant.v1.events");
-    }
+    include!(concat!(env!("OUT_DIR"), "/proto_modules.rs"));
 }
 
 /// Re-export so dependents can encode/decode without adding their own `prost`.

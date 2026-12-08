@@ -34,12 +34,23 @@ import {
   StreamHealthRequestSchema,
 } from "../gen/quant/v1/system_pb";
 import { ProtocolVersionSchema, RequestContextSchema } from "../gen/quant/v1/common_pb";
+import { WS_PROTOCOL, socketProtocols as productionProtocols } from "./pushChannel";
 
 /** Base URL of the engine, e.g. `http://127.0.0.1:50051`. */
 const ENGINE = process.env.QUANT_ENGINE_URL ?? "";
 
 /** WebSocket URL of the push channel, derived from the engine URL. */
 const PUSH_URL = process.env.QUANT_PUSH_URL ?? "";
+
+/**
+ * Credential for an engine started with `[auth] enabled = true`.
+ *
+ * The one-click runner exports it only for the authenticated stage, so every
+ * existing stage keeps exercising the open policy — the suite must prove both
+ * that a credential is required when configured *and* that its absence is
+ * tolerated when it is not.
+ */
+const TOKEN = process.env.QUANT_AUTH_TOKEN ?? undefined;
 
 const enabled = ENGINE !== "" && PUSH_URL !== "";
 
@@ -55,6 +66,23 @@ const describeLive = enabled ? describe : describe.skip;
 
 /** Frame flag: the payload is a trailer, not a message. */
 const FLAG_TRAILER = 0x80;
+
+/**
+ * Extra gRPC-Web headers for the current stage.
+ *
+ * Spread into every request so an authenticated stage needs no per-call
+ * branching, and an open stage sends exactly what it did before.
+ */
+function authHeaders(): Record<string, string> {
+  return TOKEN ? { "x-quant-token": TOKEN } : {};
+}
+
+/** The subprotocol list a browser offers, credential included. */
+function socketProtocols(token: string | undefined = TOKEN): string[] {
+  // Delegates to the shipped helper rather than re-deriving the format, so the
+  // server side is proven against what the application actually sends.
+  return productionProtocols(token);
+}
 
 /** Encodes one gRPC-Web data frame. */
 /**
@@ -151,6 +179,7 @@ async function unary<T>(
     headers: {
       "content-type": "application/grpc-web+proto",
       "x-grpc-web": "1",
+      ...authHeaders(),
       "x-user-agent": "quant-web-e2e/0.1.0",
     },
     body: frameData(message),
@@ -172,6 +201,7 @@ async function serverStreaming<T>(
     headers: {
       "content-type": "application/grpc-web+proto",
       "x-grpc-web": "1",
+      ...authHeaders(),
       "x-user-agent": "quant-web-e2e/0.1.0",
     },
     body: frameData(message),
@@ -310,7 +340,7 @@ class PushProbe {
   private waiters: ((frame: Uint8Array) => void)[] = [];
 
   async connect(resumeAfter = 0n, epoch = ""): Promise<void> {
-    const socket = new WebSocket(PUSH_URL);
+    const socket = new WebSocket(PUSH_URL, socketProtocols());
     socket.binaryType = "arraybuffer";
     this.socket = socket;
 
@@ -498,7 +528,7 @@ describeLive("WebSocket reconnect", () => {
 
 describeLive("WebSocket protocol enforcement", () => {
   it("closes a connection whose first frame is not a hello", async () => {
-    const socket = new WebSocket(PUSH_URL);
+    const socket = new WebSocket(PUSH_URL, socketProtocols());
     socket.binaryType = "arraybuffer";
 
     const outcome = await new Promise<string>((resolve, reject) => {
@@ -529,7 +559,7 @@ describeLive("WebSocket protocol enforcement", () => {
   });
 
   it("rejects a text frame", async () => {
-    const socket = new WebSocket(PUSH_URL);
+    const socket = new WebSocket(PUSH_URL, socketProtocols());
     socket.binaryType = "arraybuffer";
 
     const closed = await new Promise<boolean>((resolve, reject) => {
@@ -584,6 +614,7 @@ describeLive("deadlines and error codes", () => {
       headers: {
         "content-type": "application/grpc-web+proto",
         "x-grpc-web": "1",
+        ...authHeaders(),
         "grpc-timeout": "1n",
       },
       body: frameData(toBinary(GetHealthRequestSchema, request)),
@@ -655,6 +686,7 @@ describeLive("request id correlation", () => {
       headers: {
         "content-type": "application/grpc-web+proto",
         "x-grpc-web": "1",
+        ...authHeaders(),
         "x-request-id": "header-correlation-1",
       },
       body: frameData(toBinary(GetHealthRequestSchema, request)),
@@ -662,5 +694,144 @@ describeLive("request id correlation", () => {
 
     const frames = splitFrames(new Uint8Array(await response.arrayBuffer()));
     expect(mergeMetadata(response, frames).get("grpc-status")).toBe("0");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Authentication
+//
+// Only meaningful against an engine started with `[auth] enabled = true`, which
+// is one dedicated stage of the one-click runner. The gate must refuse a caller
+// without a credential *and* admit one with it: a server that refuses everyone
+// would pass a refusal-only test, so both directions are asserted together.
+// ---------------------------------------------------------------------------
+
+const describeAuth = enabled && TOKEN ? describe : describe.skip;
+
+describeAuth("authentication over both transports", () => {
+  it("refuses a gRPC-Web call that carries no credential", async () => {
+    const request = create(GetHealthRequestSchema, create(GetHealthRequestSchema, {}));
+    // A fresh transport without the token: the interceptor reads `authHeaders`
+    // state, so this call must reach the server empty-handed.
+    const response = await fetch(`${ENGINE}/quant.v1.system.SystemService/GetHealth`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/grpc-web+proto",
+        "x-grpc-web": "1",
+      },
+      body: frameData(toBinary(GetHealthRequestSchema, request)),
+    });
+
+    const frames = splitFrames(new Uint8Array(await response.arrayBuffer()));
+    // 16 = UNAUTHENTICATED. The status arrives in a trailer frame, so an HTTP
+    // 200 with no trailer must not be mistaken for success.
+    expect(mergeMetadata(response, frames).get("grpc-status")).toBe("16");
+  });
+
+  it("admits the same call when the credential is present", async () => {
+    const request = create(GetHealthRequestSchema, create(GetHealthRequestSchema, {}));
+    const response = await fetch(`${ENGINE}/quant.v1.system.SystemService/GetHealth`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/grpc-web+proto",
+        "x-grpc-web": "1",
+        ...authHeaders(),
+      },
+      body: frameData(toBinary(GetHealthRequestSchema, request)),
+    });
+
+    const frames = splitFrames(new Uint8Array(await response.arrayBuffer()));
+    expect(mergeMetadata(response, frames).get("grpc-status")).toBe("0");
+  });
+
+  it("still answers the liveness probe without a credential", async () => {
+    // Ping is exempt by design: a load balancer cannot hold a secret. If this
+    // ever needs a token, every unauthenticated readiness check breaks.
+    const ping = await unary("Ping", new Uint8Array(), (bytes) => bytes);
+    expect(ping.trailer.get("grpc-status")).toBe("0");
+  });
+
+  it("opens a push-channel socket with the credential as a subprotocol", async () => {
+    const probe = new PushProbe();
+    try {
+      await probe.connect();
+      // A Welcome proves the handshake got past the gate; the token entry must
+      // not come back in the negotiated protocol.
+      const welcome = decodeServer(await probe.next(5000));
+      expect(welcome.body.case).toBe("welcome");
+    } finally {
+      probe.close();
+    }
+  });
+
+  it("refuses a push-channel socket that offers only quant.v1", async () => {
+    const socket = new WebSocket(PUSH_URL, [WS_PROTOCOL]);
+    socket.binaryType = "arraybuffer";
+
+    const outcome = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("no outcome observed")), 5000);
+      socket.onopen = () => {
+        clearTimeout(timer);
+        resolve("opened");
+      };
+      socket.onclose = () => {
+        clearTimeout(timer);
+        resolve("closed");
+      };
+      socket.onerror = () => {
+        clearTimeout(timer);
+        resolve("errored");
+      };
+    });
+
+    // A 401 surfaces as a failed handshake, never as an open socket.
+    expect(["closed", "errored"]).toContain(outcome);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Open policy
+//
+// The mirror image: with authentication disabled, the very same calls must work
+// with no credential at all. Together with the block above this pins the flag,
+// rather than pinning one half of its behaviour.
+// ---------------------------------------------------------------------------
+
+const describeOpen = enabled && !TOKEN ? describe : describe.skip;
+
+describeOpen("an open policy needs no credential", () => {
+  it("answers a gRPC-Web call with no token configured", async () => {
+    const request = create(GetHealthRequestSchema, create(GetHealthRequestSchema, {}));
+    const response = await fetch(`${ENGINE}/quant.v1.system.SystemService/GetHealth`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/grpc-web+proto",
+        "x-grpc-web": "1",
+      },
+      body: frameData(toBinary(GetHealthRequestSchema, request)),
+    });
+
+    const frames = splitFrames(new Uint8Array(await response.arrayBuffer()));
+    expect(mergeMetadata(response, frames).get("grpc-status")).toBe("0");
+  });
+
+  it("opens a push-channel socket that offers only quant.v1", async () => {
+    const socket = new WebSocket(PUSH_URL, [WS_PROTOCOL]);
+    socket.binaryType = "arraybuffer";
+
+    const opened = await new Promise<boolean>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("socket open timed out")), 5000);
+      socket.onopen = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      socket.onerror = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+    });
+
+    socket.close();
+    expect(opened).toBe(true);
   });
 });

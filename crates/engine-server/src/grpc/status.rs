@@ -50,6 +50,9 @@ pub fn code_for(error: &EngineError) -> Code {
         EngineError::NotFound { .. } => Code::NotFound,
         EngineError::ProtocolMismatch { .. } => Code::FailedPrecondition,
         EngineError::Forbidden { .. } => Code::PermissionDenied,
+        // Missing or wrong credentials: `UNAUTHENTICATED` means "who are you?",
+        // while `Forbidden`/`PERMISSION_DENIED` means "I know you, and no".
+        EngineError::Unauthenticated { .. } => Code::Unauthenticated,
         EngineError::ComponentUnavailable { .. } => Code::Unavailable,
         EngineError::DeadlineExceeded => Code::DeadlineExceeded,
         EngineError::Internal(_) => Code::Internal,
@@ -104,6 +107,12 @@ mod tests {
                 Code::Unavailable,
             ),
             (EngineError::DeadlineExceeded, Code::DeadlineExceeded),
+            (
+                EngineError::Unauthenticated {
+                    reason: "missing credential",
+                },
+                Code::Unauthenticated,
+            ),
             (EngineError::Internal("boom".into()), Code::Internal),
         ];
 

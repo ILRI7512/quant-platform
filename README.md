@@ -2,8 +2,8 @@
 
 本地优先、模块化、可插拔的通用量化平台。
 
-**当前状态：M0（工程基础设施）已通过验收；M1（架构验收与稳定化）已完成，等待验收。**
-未接入存储，未实现交易执行。
+**当前状态：M0、M1 已通过验收；M2（传输安全、身份、性能基线）已完成，等待验收。**
+未接入存储，未实现交易执行，未接入 MT5。
 
 ---
 
@@ -88,7 +88,7 @@ cargo test --workspace
 # Python（10 个集成用例需真实服务端，否则跳过）
 cd python/quant_runtime && pytest tests -q
 
-# Web 端到端（19 个用例需真实服务端）
+# Web（26 个端到端用例需真实服务端，其中 5 个按鉴权配置互斥跳过）
 cd web && npx vitest run
 
 # 一键全流程：构建 → 三端测试 → 崩溃恢复 → 复验
@@ -106,7 +106,26 @@ pwsh -File scripts/integration.ps1 # Windows
 bash scripts/integration.sh --rust-only  # 仅离线 Rust 套件
 ```
 
-当前：**222 项测试全部通过**（Rust 140 / Python 32 / Web 单元 32 / Web 端到端 18）。
+当前：**378 项测试全部通过**（Rust 248 / Python 57 / Web 73）。
+
+---
+
+## 性能基线
+
+`crates/bench-harness` 启动**出货二进制**、经真实 socket 打三类负载
+（`Echo` 一元调用、`StreamHealth` 服务端流、`CHANNEL_LOG` WebSocket 推送），
+输出可机械比对的 JSON 与可读的 Markdown。
+
+```bash
+cargo build --release --bin quant-engine
+cargo build --release -p quant-bench
+QUANT_ENGINE_BIN=target/release/quant-engine.exe \
+  ./target/release/quant-bench.exe --iterations 2000 \
+  --format markdown --out docs/performance/M2_BASELINE.md
+```
+
+当前基线见 [docs/performance/M2_BASELINE.md](docs/performance/M2_BASELINE.md)。
+它是**同一台机器上的回归参照**，不是容量承诺，也不跨机器比较。
 
 ---
 
@@ -137,15 +156,20 @@ WebSocket 使用 `Hello`/`Welcome` 握手 + 序列号 + 环形缓冲，重连时
 | [SECURITY.md](docs/SECURITY.md) | 凭据处理、实盘开关、审计 |
 | [M0_ACCEPTANCE.md](docs/M0_ACCEPTANCE.md) | M0 验收报告 |
 | [M1_ACCEPTANCE.md](docs/M1_ACCEPTANCE.md) | M1 验收报告：审计结论、测试覆盖、技术债 |
-| [adr/](docs/adr/) | 架构决策记录（0001–0007） |
+| [M2_ACCEPTANCE.md](docs/M2_ACCEPTANCE.md) | M2 验收报告：TLS、鉴权、性能基线、技术债 |
+| [performance/M2_BASELINE.md](docs/performance/M2_BASELINE.md) | 性能基线（可复现、含测量口径） |
+| [architecture-audit/](docs/architecture-audit/) | 架构审计与技术债清单 |
+| [adr/](docs/adr/) | 架构决策记录 |
 
 ---
 
 ## 安全
 
 - 凭据不落日志、不落数据库。
-- 实盘交易默认关闭，M0 不存在任何交易路径。
+- 实盘交易默认关闭，当前不存在任何交易路径。
 - 所有 RPC 产生审计事件。
+- 可选 TLS（ADR-0014）：绑定非 loopback 地址却未开 TLS 时拒绝启动。
+- 可选共享密钥鉴权（ADR-0013）：两种传输共用同一策略，凭证不出现在响应里。
 
 ---
 
@@ -154,8 +178,8 @@ WebSocket 使用 `Hello`/`Welcome` 握手 + 序列号 + 环形缓冲，重连时
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
 | M0 | 工程基础设施 | ✅ 已验收 |
-| M1 | 架构验收与稳定化 | ✅ 待验收 |
-| M2 | Python Runtime 与 gRPC | — |
+| M1 | 架构验收与稳定化 | ✅ 已验收 |
+| M2 | 传输安全、身份、性能基线 | ✅ 待验收 |
 | M3 | MT5 Connector | — |
 | M4 | 行情与数据中心 | — |
 | M5 | 插件管理器 | — |

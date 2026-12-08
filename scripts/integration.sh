@@ -139,4 +139,114 @@ curl -s -o /dev/null --max-time 2 "$ENGINE_URL/" \
     npx vitest run src/api/live.test.ts
 ) || fail "post-restart Web suite"
 
+# ---------------------------------------------------------------------------
+# Authentication
+#
+# A second engine, identical to the first except that the shared-secret gate is
+# on. This is not a duplicate run: the question is whether a caller *without* a
+# credential is refused and a caller *with* one is admitted, and only a process
+# that has the gate enabled can answer it. The suites skip this block unless
+# QUANT_AUTH_TOKEN is exported, so the open-policy stages above stay untouched.
+# ---------------------------------------------------------------------------
+say "Authentication gate (enforcing engine)"
+stop_engine
+
+AUTH_TOKEN="integration-test-token-0123456789"
+export QUANT_AUTH_TOKEN="$AUTH_TOKEN"
+
+# Restart on the same ports with the enforcing configuration. start_engine
+# clears the log first, so a failure below shows this process's output only.
+# NOTE: an env assignment does NOT reach inside a function; `start_engine`
+# reads the global CONFIG, so the global has to change.
+CONFIG="config/auth.toml"
+start_engine
+echo "authenticated engine pid $ENGINE_PID, log $LOG_FILE"
+
+# A refusal must come from the gate, not from a listener that never came up.
+# gRPC-Web reports the outcome in the `grpc-status` trailer/header while the
+# HTTP status stays 200 (the envelope succeeded; the call did not), so asserting
+# on the HTTP status here would pass a server that refused nobody.
+# An empty body is *not* a valid gRPC-Web request: the protocol prefixes every
+# message with a 5-byte header (1 flag + 4 big-endian length). Posting zero
+# bytes gets as far as the server's decoder and dies there with INTERNAL (13),
+# which would pass for a broken gate as readily as for a working one. Both
+# probes therefore send a real, empty, uncompressed frame.
+FRAME_FILE="$ROOT/target/quant-empty-frame.bin"
+mkdir -p "$ROOT/target"
+printf '\x00\x00\x00\x00\x00' > "$FRAME_FILE"
+# curl here may be the native Windows build, which does not resolve MSYS paths
+# such as /d/...; hand it a Windows path when the tool to do so exists.
+if command -v cygpath >/dev/null 2>&1; then
+  FRAME_FILE="$(cygpath -w "$FRAME_FILE")"
+fi
+
+# Reads the gRPC status of a call. A gRPC-Web call answers HTTP 200 even when
+# it fails, so the status must be dug out of the envelope — and it lives in one
+# of two places depending on the outcome:
+#
+#   * refused before the handler runs (our auth gate): the server emits a
+#     trailers-only response, so `grpc-status` sits in the HTTP headers;
+#   * succeeded: the headers carry no status, and the trailer block arrives as a
+#     length-prefixed frame at the end of the body, after the message frame.
+#
+# Checking only the headers would read a working call as "no status", and
+# checking only the body would read a refusal as "no status". Both are read and
+# the body wins when present, because that one is the actual trailer.
+probe_grpc_status() {
+  local method="$1"
+  shift
+  local out status_file
+  out="$(mktemp)"
+  status_file="$(mktemp)"
+  curl -s -D "$status_file" -o "$out" --max-time 2 \
+    -X POST "$ENGINE_URL/quant.v1.system.SystemService/${method}" \
+    -H 'content-type: application/grpc-web+proto' \
+    -H 'x-grpc-web: 1' \
+    "$@" --data-binary "@$FRAME_FILE" >/dev/null 2>&1 || true
+
+  local from_body from_header
+  # The trailer frame embeds literal `grpc-status: N` text (protocol trailer
+  # encoding is unframed HTTP/1 header text inside one frame), so a byte scan is
+  # exact and avoids writing a protobuf decoder into a shell script.
+  from_body="$(tr -d '\r' < "$out" | grep -ao 'grpc-status: *[0-9]\+' | head -1 | grep -o '[0-9]\+$')"
+  from_header="$(tr -d '\r' < "$status_file" | awk -F': ' 'tolower($1)=="grpc-status"{print $2}' | head -1)"
+  rm -f "$out" "$status_file"
+
+  if [[ -n "$from_body" ]]; then
+    printf '%s\n' "$from_body"
+  else
+    printf '%s\n' "$from_header"
+  fi
+}
+
+denied="$(probe_grpc_status GetHealth)"
+[[ "$denied" == "16" ]] \
+  || fail "an unauthenticated call should be refused with grpc-status 16, got ${denied:-none}"
+
+allowed="$(probe_grpc_status GetHealth -H "x-quant-token: $AUTH_TOKEN")"
+[[ "$allowed" == "0" ]] \
+  || fail "a credentialed call should succeed with grpc-status 0, got ${allowed:-none}"
+
+# The liveness probe stays open by design: a readiness check cannot hold a
+# secret, so a policy that closed Ping would break every orchestrator.
+alive="$(probe_grpc_status Ping)"
+[[ "$alive" == "0" ]] \
+  || fail "the exempt liveness probe should answer without a token, got ${alive:-none}"
+
+(
+  cd python/quant_runtime
+  QUANT_GRPC_ENDPOINT="127.0.0.1:${GRPC_PORT}" python -m pytest tests -q -m integration
+) || fail "Python authenticated suite"
+
+(
+  cd web
+  QUANT_ENGINE_URL="$ENGINE_URL" QUANT_PUSH_URL="$PUSH_URL" \
+    npx vitest run src/api/live.test.ts
+) || fail "Web authenticated suite"
+
+unset QUANT_AUTH_TOKEN
+stop_engine
+CONFIG="config/dev.toml" start_engine
+echo "restored the open-policy engine as pid $ENGINE_PID"
+
 say "All integration stages passed"

@@ -53,12 +53,19 @@ pub fn normalize(requested: &[i32]) -> BTreeSet<i32> {
 }
 
 /// Channel an engine event is delivered on.
+///
+/// An unrecognised variant is delivered on the system channel rather than
+/// dropped: [`EngineEvent`] is `#[non_exhaustive]`, so a newer producer may emit
+/// a kind this build was not compiled against, and silently discarding it would
+/// turn a version skew into missing telemetry with no trace. A client that does
+/// not understand the payload ignores it; one that does gets the event.
 #[must_use]
 pub fn channel_of(event: &EngineEvent) -> i32 {
     match event {
         EngineEvent::Log(_) => pb_events::Channel::Log as i32,
         EngineEvent::Health(_) => pb_events::Channel::Health as i32,
         EngineEvent::Lifecycle(_) => pb_events::Channel::System as i32,
+        _ => pb_events::Channel::System as i32,
     }
 }
 

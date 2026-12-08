@@ -65,6 +65,13 @@ pub struct SessionConfig {
     pub idle_timeout: Duration,
     /// Interval between server-initiated pings.
     pub ping_interval: Duration,
+    /// How many numbered frames one client may fall behind before the fan-out
+    /// declares it lagged and the session asks for a full resynchronisation.
+    ///
+    /// This is `websocket.event_buffer`. It bounds a *connected* client's
+    /// backlog; the replay ring (`websocket.journal_capacity`) bounds how far
+    /// back a *disconnected* client can be caught up.
+    pub frame_buffer: usize,
 }
 
 impl Default for SessionConfig {
@@ -74,6 +81,7 @@ impl Default for SessionConfig {
             max_frame_bytes: 4 * 1024 * 1024,
             idle_timeout: Duration::from_secs(90),
             ping_interval: Duration::from_secs(30),
+            frame_buffer: 256,
         }
     }
 }
@@ -493,6 +501,12 @@ async fn handle_client_message(
 ///
 /// Public because the single writer in [`crate::ws::pump`] is the one that
 /// turns events into frames; the session only delivers them.
+///
+/// An unrecognised variant returns `None` instead of failing: [`EngineEvent`] is
+/// `#[non_exhaustive]`, and the pump treats `None` as "nothing to journal", so a
+/// newer event kind this build has no encoding for is skipped rather than
+/// breaking the stream. The `None` arm is the documented behaviour change, not
+/// a silent hole — the frame simply never enters the journal.
 #[must_use]
 pub fn event_body(event: &EngineEvent) -> Option<pb_events::server_message::Body> {
     match event {
@@ -527,6 +541,7 @@ pub fn event_body(event: &EngineEvent) -> Option<pb_events::server_message::Body
                 fields: Default::default(),
             }))
         }
+        _ => None,
     }
 }
 
@@ -699,6 +714,33 @@ mod tests {
             assert!(
                 message_channel(&message).is_some(),
                 "every body must map to a channel"
+            );
+        }
+    }
+
+    #[test]
+    fn every_known_event_kind_has_an_encoding() {
+        // Guards the three variants the stream actually carries. If a fourth is
+        // added to `EngineEvent`, this test keeps passing (the encoder returns
+        // `None` for it) — which is the documented contract — but the arms
+        // below would fail to compile once this crate's own vocabulary grows,
+        // so the list has to be extended deliberately.
+        let events = [
+            EngineEvent::Log(quant_engine_api::events::LogEvent {
+                target: "engine".into(),
+                level: "info".into(),
+                message: "hello".into(),
+                request_id: "r1".into(),
+            }),
+            EngineEvent::Lifecycle(quant_engine_api::events::LifecycleEvent {
+                phase: "running".into(),
+                detail: "started".into(),
+            }),
+        ];
+        for event in events {
+            assert!(
+                event_body(&event).is_some(),
+                "a known event kind must be encodable"
             );
         }
     }

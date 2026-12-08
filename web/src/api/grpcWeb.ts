@@ -10,7 +10,12 @@
  * `.proto` files. The browser adds no second protocol definition.
  */
 
-import { createClient, type Client, type Transport } from "@connectrpc/connect";
+import {
+  createClient,
+  type Client,
+  type Interceptor,
+  type Transport,
+} from "@connectrpc/connect";
 import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { timestampDate } from "@bufbuild/protobuf/wkt";
 
@@ -32,6 +37,8 @@ import type {
   TransportLogEntry,
 } from "../models";
 import { ProtocolError } from "../models";
+
+import { loadToken } from "./auth";
 
 /** Protocol revision this client speaks; mirrors `proto/` and the Rust crate. */
 export const PROTOCOL_MAJOR = 1;
@@ -88,15 +95,47 @@ export interface TransportOptions {
    * (and later a reverse proxy) own routing without any CORS allow-list.
    */
   readonly baseUrl?: string;
+  /**
+   * Credential to present on every call. Omitted means "read the stored token",
+   * which is what the app does; passing `null` explicitly forces an
+   * unauthenticated transport, which the tests use to prove the refusal path
+   * without touching browser storage.
+   */
+  readonly token?: string | null;
+}
+
+/** Header carrying the credential; mirrors the Rust `AUTH_HEADER` constant. */
+export const AUTH_HEADER = "x-quant-token";
+
+/**
+ * Attaches the control-plane credential to every request.
+ *
+ * A connect interceptor rather than a header fixed on the transport: the token
+ * can be replaced at runtime (the operator pastes a new one), so it is read per
+ * call and a replacement takes effect without rebuilding the transport.
+ */
+function authInterceptor(read: () => string | undefined): Interceptor {
+  return (next) => async (request) => {
+    const token = read();
+    if (token) {
+      request.header.set(AUTH_HEADER, token);
+    }
+    return next(request);
+  };
 }
 
 /** Builds a gRPC-Web transport. */
 export function createTransport(options: TransportOptions = {}): Transport {
+  // An explicit `undefined` cannot be distinguished from an absent property, so
+  // the "force open" case is spelled `null` — deliberate and greppable.
+  const explicit = options.token !== undefined;
+  const readToken = () => (explicit ? (options.token ?? undefined) : loadToken());
   return createGrpcWebTransport({
     baseUrl: options.baseUrl ?? "",
     // Binary framing: the browser decodes protobuf natively and the messages
     // are small, so base64 would only add bytes.
     useBinaryFormat: true,
+    interceptors: [authInterceptor(readToken)],
   });
 }
 

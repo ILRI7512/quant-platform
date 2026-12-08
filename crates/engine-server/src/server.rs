@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use quant_engine::config::Config;
 use quant_engine_api::EngineApp;
+use quant_engine_api::auth::AuthPolicy;
 use quant_proto::v1::system::system_service_server::SystemServiceServer;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
@@ -28,6 +29,7 @@ use tower_http::trace::TraceLayer;
 use tracing::info;
 
 use crate::grpc::SystemGrpcService;
+use crate::tls::TlsGuard;
 use crate::ws::{SessionConfig, WsState};
 
 /// Everything a listener needs to start.
@@ -46,21 +48,47 @@ pub struct Serving {
     pub allowed_origins: Vec<String>,
     /// Path the upgrade handler answers on.
     pub push_path: String,
+    /// How many numbered frames the replay journal retains.
+    ///
+    /// Process-wide, unlike [`SessionConfig`]: one ring serves every session,
+    /// because sequence numbers only mean something across connections.
+    pub journal_capacity: usize,
+    /// The one gate both transports consult.
+    pub auth: AuthPolicy,
+    /// Parsed TLS material, or `None` for a plaintext listener.
+    ///
+    /// Shared by both transports rather than parsed twice: one validation point
+    /// means a misconfiguration cannot be reported by one listener and ignored
+    /// by the other.
+    pub tls: Option<TlsGuard>,
 }
 
 impl Serving {
     /// Derives serving parameters from a configuration.
-    #[must_use]
-    pub fn from_config(config: &Config, app: EngineApp) -> Self {
-        Self {
+    ///
+    /// Loading TLS material can fail, so this returns a `Result`: a certificate
+    /// that cannot be read must stop startup, not leave a listener that silently
+    /// falls back to plaintext.
+    pub fn from_config(config: &Config, app: EngineApp) -> Result<Self, crate::tls::TlsError> {
+        let auth = if let Some(token) = config.auth.token() {
+            AuthPolicy::shared(token, config.auth.exempt_methods.clone())
+        } else {
+            AuthPolicy::open()
+        };
+        let tls = TlsGuard::load(&config.tls)?;
+        Ok(Self {
             app,
             session: SessionConfig {
                 max_frame_bytes: config.websocket.max_frame_bytes,
+                frame_buffer: config.websocket.event_buffer,
                 ..SessionConfig::default()
             },
             allowed_origins: config.websocket.allowed_origins.clone(),
             push_path: config.websocket.path.clone(),
-        }
+            journal_capacity: config.websocket.journal_capacity,
+            auth,
+            tls,
+        })
     }
 }
 
@@ -87,10 +115,25 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let service = SystemGrpcService::new(serving.app);
+    let auth = crate::grpc::AuthLayer::new(serving.auth);
 
-    Server::builder()
+    let mut builder = Server::builder();
+    if let Some(tls) = &serving.tls {
+        // `tls_config` parses the identity and can still fail: an unusable key
+        // must abort startup rather than quietly serve plaintext. The error is
+        // surfaced through tonic's own type, which the caller already handles.
+        builder = builder.tls_config(tls.tonic_config())?;
+    }
+
+    builder
         // gRPC-Web needs HTTP/1.1 for browsers; native clients keep using h2.
         .accept_http1(true)
+        // Order matters and is the reverse of reading order: `tonic` treats the
+        // last `.layer()` as the outermost. Authentication must be outermost so
+        // it sees the original `/package.Service/Method` path — `GrpcWebLayer`
+        // preserves the URI but rewrites the body framing, and a layer inside
+        // it would be checking a request that has already been transformed.
+        .layer(auth)
         .layer(TraceLayer::new_for_grpc())
         .layer(tonic_web::GrpcWebLayer::new())
         .add_service(SystemServiceServer::new(service))
@@ -138,9 +181,15 @@ impl PushHandle {
 /// lets tests shut the push channel down independently of the gRPC one.
 pub async fn serve_push_on(listener: TcpListener, serving: Serving) -> std::io::Result<PushHandle> {
     let addr = listener.local_addr()?;
-    let state = WsState::new(serving.app, serving.session);
+    let state = WsState::new(
+        serving.app,
+        serving.session,
+        serving.auth,
+        serving.journal_capacity,
+    );
     let origins = serving.allowed_origins;
     let path = serving.push_path;
+    let tls = serving.tls;
 
     let router = crate::ws::router(state.clone(), &path, &origins);
 
@@ -155,9 +204,24 @@ pub async fn serve_push_on(listener: TcpListener, serving: Serving) -> std::io::
     ));
 
     let join = tokio::spawn(async move {
+        // The two arms exist because `axum::serve` is generic over the listener
+        // and a `match` cannot unify `TcpListener` with `TlsListener` into one
+        // `impl Listener`. Duplicating four lines is cheaper than boxing a
+        // future for a choice made once at startup.
+        //
         // `axum::serve` reports bind/accept failures; a failure here ends the
         // push channel only, never the control plane.
-        if let Err(error) = axum::serve(listener, router).await {
+        let result = match tls {
+            Some(guard) => match crate::tls::TlsListener::new(listener, guard.acceptor()) {
+                Ok(tls_listener) => axum::serve(tls_listener, router).await,
+                Err(error) => {
+                    tracing::error!(%error, "websocket TLS listener could not start");
+                    Ok(())
+                }
+            },
+            None => axum::serve(listener, router).await,
+        };
+        if let Err(error) = result {
             tracing::error!(%error, "websocket listener stopped");
         }
         // The listener is gone, so the pump has no audience left.

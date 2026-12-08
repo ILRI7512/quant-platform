@@ -102,6 +102,7 @@ class SystemClient:
             response = self._stub.GetVersion(
                 system_pb2.GetVersionRequest(),
                 timeout=self._channel.call_timeout(timeout),
+                metadata=self._channel.metadata(),
             )
         except grpc.RpcError as error:
             raise wrap_rpc_error(error) from error
@@ -135,7 +136,9 @@ class SystemClient:
         )
         try:
             response = self._stub.Negotiate(
-                request, timeout=self._channel.call_timeout(timeout)
+                request,
+                timeout=self._channel.call_timeout(timeout),
+                metadata=self._channel.metadata(),
             )
         except grpc.RpcError as error:
             raise wrap_rpc_error(error) from error
@@ -165,6 +168,7 @@ class SystemClient:
             response = self._stub.GetHealth(
                 system_pb2.GetHealthRequest(),
                 timeout=self._channel.call_timeout(timeout),
+                metadata=self._channel.metadata(),
             )
         except grpc.RpcError as error:
             raise wrap_rpc_error(error) from error
@@ -184,7 +188,9 @@ class SystemClient:
         started = time.perf_counter()
         try:
             self._stub.Ping(
-                empty_pb2.Empty(), timeout=self._channel.call_timeout(timeout)
+                empty_pb2.Empty(),
+                timeout=self._channel.call_timeout(timeout),
+                metadata=self._channel.metadata(),
             )
         except grpc.RpcError as error:
             raise wrap_rpc_error(error) from error
@@ -205,7 +211,9 @@ class SystemClient:
         )
         try:
             response = self._stub.Echo(
-                request, timeout=self._channel.call_timeout(timeout)
+                request,
+                timeout=self._channel.call_timeout(timeout),
+                metadata=self._channel.metadata(),
             )
         except grpc.RpcError as error:
             raise wrap_rpc_error(error) from error
@@ -237,7 +245,9 @@ class SystemClient:
             interval_ms=interval_ms,
         )
         call = self._stub.StreamHealth(
-            request, timeout=self._channel.call_timeout(timeout)
+            request,
+            timeout=self._channel.call_timeout(timeout),
+            metadata=self._channel.metadata(),
         )
         try:
             for frame in call:
