@@ -357,6 +357,7 @@ milestone must be written against a contract that already exists.
 | [0012](adr/0012-injectable-clock.md) | An injectable clock is required for reproducibility *(Proposed)* |
 | [0013](adr/0013-browser-credential-transport.md) | A browser presents the control-plane credential on both transports; the server never echoes it |
 | [0014](adr/0014-tls-optional-but-coupled-to-bind.md) | TLS is optional, but a non-loopback bind without it is a startup error |
+| [0015](adr/0015-worker-supervision.md) | Out-of-process workers are supervised by the engine over stdio and report through `HealthSnapshot` |
 
 ADR-0006 and 0007 were accepted during M2 but never registered in this table;
 that omission is corrected above.
@@ -371,6 +372,13 @@ evidence — see the ADR's §Ratification record and §Deferred implementation.
 One entry still carries *(Proposed)*: ADR-0012 (injectable clock) is a published
 decision awaiting acceptance. It is listed so the record is complete, not
 because it binds the implementation. Nothing in `crates/` depends on it yet.
+
+ADR-0015 was accepted on 2026-12-08 together with the M3 plan: the supervisor is
+an independent crate, and the channel to a child process is its stdio, one JSON
+object per line. Acceptance covered the architecture and the first coding
+increment (M3.1, the `[[workers]]` config schema and its six validation rules);
+it did not start a process or change `HealthSnapshot`. Its §Ratification record
+lists the boundaries, and each later M3 task still needs its own authorisation.
 
 The backtest subsystem is planned in [`docs/backtest/`](backtest/), starting with
 [`BACKTEST_ARCHITECTURE.md`](backtest/BACKTEST_ARCHITECTURE.md). It is not

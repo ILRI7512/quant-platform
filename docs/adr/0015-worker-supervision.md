@@ -1,7 +1,8 @@
 # ADR-0015 — Worker processes are supervised by the engine over stdio, and health reuses `HealthSnapshot`
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-08
+- Accepted: 2026-12-08
 - Milestone: M3 (worker lifecycle foundation)
 
 ## Context
@@ -181,6 +182,53 @@ worker, so the backtest job is supervised by a process that is itself supervised
 Neither level may be collapsed, and neither may supervise upward.
 
 ## Consequences
+
+### Ratification record
+
+Status was **Proposed** from 2026-12-08 (when `docs/M3_IMPLEMENTATION_PLAN.md`
+was drafted around it) and became **Accepted** on 2026-12-08, when the project
+owner approved the M3 plan and the two structural choices it rests on: an
+independent `worker-supervisor` crate, and child-process stdio JSONL as the
+channel. The approval carries these boundaries, recorded so that a later
+milestone cannot widen it by re-reading the decision:
+
+- What is approved is the **architecture decision**, not a finished
+  implementation. Acceptance does not assert that any of M3.2..M3.8 exists.
+- The approval covers **M3.1 only** as the first coding increment. Every later
+  task in §9.2 of the plan needs its own authorisation; this ADR may not be
+  cited to start them.
+- No broker, no NATS, no Redis, no message middleware — unchanged from
+  ADR-0008, which M3 does not implement.
+- No RBAC and no scope system. M3 keeps TLS, authentication, the existing
+  authorization gate and least privilege, and leaves the extension path open
+  without building it.
+- `EngineEvent`, `HealthSnapshot`, `ComponentReport` and `HealthProbe` keep
+  their current shape. The supervisor is a *second implementation* of
+  `HealthProbe` (decision 3), not a second health model.
+
+### M3.1 implementation record (config schema only)
+
+M3.1 is the only task this acceptance covers, and it delivered exactly the
+declarative half of decision 1:
+
+- `crates/engine/src/config/workers.rs` defines `WorkerConfig` and
+  `RestartConfig` with the defaults in `docs/M3_IMPLEMENTATION_PLAN.md` §3.1,
+  plus `validate_workers`, the six rules, each named by a stable identifier
+  (`name`, `heartbeat-window`, `start-timeout`, `command`, `restart-bounds`,
+  `credentials`) that appears in the operator-facing error message together with
+  the offending worker's name and index.
+- `Config` gained `workers: Vec<WorkerConfig>` behind `#[serde(default)]`,
+  so a configuration written before M3 loads unchanged.
+- `enabled = false` short-circuits the command rule *before* any filesystem
+  lookup, which is what makes "disabled has no side effect" observable rather
+  than aspirational.
+- Nothing in this record starts a process, opens a pipe or touches
+  `HealthSnapshot`: M3.2 onwards still has to be built and authorised.
+
+The one rule deliberately **not** implemented here is
+`restart.max_delay_ms >= restart.base_delay_ms`. It is a real invariant, but it
+belongs with the backoff code that reads both fields (M3.6); enforcing half of it
+now would report a violation the supervisor cannot yet act on.
 
 ### Positive
 

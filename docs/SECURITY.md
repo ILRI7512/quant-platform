@@ -50,6 +50,14 @@ to be third-party code.
 4. **Never in a config file that is committed.**
 5. **Never in a crash report.** Backtraces are scrubbed before they leave the
    process.
+6. **Never on a command line.** A worker's `command` and `args` are visible to
+   every other process of the same user through the platform's process list.
+   [`Config::validate`](../crates/engine/src/config/workers.rs) refuses to start
+   when it finds a `-password`, `-token`, `-secret`, `-api-key` and similarly
+   named flag with a value, and the rejection message names the flag but never
+   repeats the value — an error ends up in a log, and copying the secret there
+   is the failure the rule exists to prevent. Pass credentials through
+   `[workers.env]` instead.
 
 ### Where they live
 

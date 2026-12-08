@@ -3,7 +3,7 @@
 - 版本：1.0
 - 日期：2026-12-08
 - 状态：待人工批准后才开始编码
-- 上位决策：[ADR-0015](adr/0015-worker-supervision.md)（Proposed）、[ADR-0008](adr/0008-cross-process-event-bus.md)（Accepted，不实现）
+- 上位决策：[ADR-0015](adr/0015-worker-supervision.md)（Accepted）、[ADR-0008](adr/0008-cross-process-event-bus.md)（Accepted，不实现）
 - 输入证据：`docs/M2_TECHNICAL_DEBT_AUDIT.md`、`docs/ARCHITECTURE_DEBT_FOR_M3.md`、`docs/TECHNICAL_DEBT.md`
 
 本文件是 M3 的**唯一施工依据**。ADR-0015 记录"为什么这样决定"，本文件记录
@@ -473,4 +473,4 @@ M3.8 HealthProbe 集成 + 基线 + 验收报告
    结论，D-23/D-25 已显式记录为接受的风险。
 3. 测试总数 ≥ M2 的 379（逐套件对比，不允许某一套件下降）。
 4. §8 七项性能指标全部有实测数。
-5. ADR-0015 状态由 Proposed 改为 Accepted（人工批准）。
+5. ADR-0015 状态由 Proposed 改为 Accepted（人工批准）。**已于 2026-12-08 完成。**

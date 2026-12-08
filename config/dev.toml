@@ -77,3 +77,43 @@ key_path = ""
 # leave it unset unless every caller is a process you control; the token in
 # [auth] already authenticates callers either way.
 # client_ca_path = "certs/client-ca.pem"
+
+# ---------------------------------------------------------------------------
+# Supervised worker processes (M3, ADR-0015)
+# ---------------------------------------------------------------------------
+# Nothing here runs yet: M3.1 shipped the schema and its validation only, the
+# supervisor arrives in M3.2..M3.8. The block is left commented out on purpose
+# so that a checkout behaves exactly as it did in M2.
+#
+# Six rules are enforced at load time (`crates/engine/src/config/workers.rs`),
+# and a violation is a startup error naming both the worker and the rule:
+#
+#   name            lowercase letters, digits and '-'; unique across workers
+#   heartbeat-window  heartbeat_timeout_ms > heartbeat_interval_ms
+#   start-timeout     start_timeout_ms >= 1000
+#   command         non-empty and resolvable *when enabled = true*
+#   restart-bounds  max_attempts >= 1, budget_window_ms >= base_delay_ms
+#   credentials     no -password / -token / -api-key shaped flag on the argv
+#
+# `enabled = false` is exempt from the command rule and looks at no filesystem,
+# so keeping a stale entry switched off is always safe. Credentials belong in
+# `env`, never on the command line (SECURITY.md §4).
+#
+# [[workers]]
+# name = "python-runtime"
+# enabled = false
+# command = "python"
+# args = ["-m", "quant_runtime", "worker"]
+# start_timeout_ms = 5000
+# heartbeat_interval_ms = 1000
+# heartbeat_timeout_ms = 3000
+# grace_shutdown_ms = 5000
+# grace_terminate_ms = 2000
+# [workers.env]
+# QUANT_WORKER_MODE = "stdio"
+# [workers.restart]
+# base_delay_ms = 1000
+# max_delay_ms = 60000
+# max_attempts = 5
+# budget_window_ms = 300000
+# stable_reset_ms = 60000

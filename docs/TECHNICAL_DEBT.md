@@ -55,9 +55,22 @@
 | D-23 | 子进程的孙进程不被回收（Windows 无 SIGTERM、无 job object） | S3 | P2 | M3 | worker 自行停止其子进程；测试只断言直接子进程 |
 | D-24 | worker 端 `detail` 是 200 字节的损失性摘要，没有 `GetWorkerLogs` | S4 | P3 | 需要 UI 时 | 出现第一个"要看 worker 日志"的界面/接口需求 |
 | D-25 | 崩溃循环检测是启发式：每 6 分钟失败一次的 worker 永远看起来健康 | S3 | P2 | M3 | 预算窗口与"连续 Serving 60 s 才重置"的实测覆盖；长周期故障由监控/审计补充 |
+| D-26 | `restart.max_delay_ms >= restart.base_delay_ms` 未在配置层校验 | S4 | P3 | M3.6 | 退避代码落地时一并加入该校验与正反用例 |
 
-D-22 取代 D-02 的延后条款；D-23…D-25 是 ADR-0015 自身承认的边界，写在这里是
-为了不让它们在实现时被当成新发现。
+D-22 取代 D-02 的延后条款；D-23…D-26 是 ADR-0015 自身承认的边界，写在这里是
+为了不让它们在实现时被当成新发现。D-26 由 M3.1 自己记账：六条配置规则里唯一
+没落地的那条，必须在 M3.6 关闭。
+
+## 3bis. M3.1 交付记（2026-12-08）
+
+M3.1（`[[workers]]` 配置 schema 与六条校验规则）已完成，**没有关闭任何债务**：
+D-09 要等 `crates/worker-supervisor` 落地（M3.2..M3.8），D-20 要等 supervisor 成
+为第二个 `HealthProbe` 实现。M3.1 只是把"worker 长什么样"钉死，让后续七个任务
+有共同契约。
+
+ADR-0015 于同日由 Proposed 改 Accepted（`docs/adr/0015-worker-supervision.md`
+§Ratification record），批准范围仅限架构决定与 M3.1 这一个增量；M3.2 起的每个
+任务仍需单独授权。
 
 ## 4. 风险登记（跨阶段）
 

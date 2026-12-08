@@ -2,9 +2,9 @@
 
 - 版本：1.0
 - 日期：2026-12-08
-- 状态：**标准已定，验收未开始**
+- 状态：**标准已定，验收未开始（M3.1 阶段门已交付，见 §4bis）**
 - 对应计划：`docs/M3_IMPLEMENTATION_PLAN.md`
-- 上位决策：[ADR-0015](adr/0015-worker-supervision.md)
+- 上位决策：[ADR-0015](adr/0015-worker-supervision.md)（Accepted）
 
 本文件只定义"什么算做完"。它不是验收报告——报告要在 M3 代码写完之后，
 用现场重跑的证据填进 §5，届时本文件的 §5 才会从空模板变成结论。**现在不得
@@ -141,6 +141,56 @@ bash scripts/integration.sh
 
 PF-6 特别说明：M2 基线 `ping` p50 为 129.5 µs，M3 上限约 142 µs。同参数
 （`--label`、迭代次数、payload）重跑才有可比性。
+
+---
+
+## 4bis. M3.1 阶段门记录（2026-12-08）
+
+本记录只覆盖 M3.1（`[[workers]]` 配置 schema 与六条校验规则），**不构成 M3
+验收**：§2 的功能验收仍全部未勾选，§5 仍然为空。它证明的是"进入 M3.2 的前置
+条件已满足"。
+
+### 4bis.1 交付范围
+
+| 项 | 结果 |
+| --- | --- |
+| `Config.workers: Vec<WorkerConfig>`，`#[serde(default)]` | 已实现，旧配置文件一字不改仍可启动 |
+| 六条校验规则 | 全部实现，每条一个稳定规则名进入错误信息 |
+| 错误信息含 worker 名与规则名 | 形如 `workers[0] ("python-runtime") violates rule "heartbeat-window": …` |
+| `enabled = false` 无副作用 | 命令解析规则在文件系统查询之前短路返回 |
+| 单文件堆积 | 拆为 `crates/engine/src/config/workers.rs`（`config.rs` 原地改名 `config/mod.rs`） |
+
+六条规则标识符（错误信息与审计记录共用）：
+
+`name`、`heartbeat-window`、`start-timeout`、`command`、`restart-bounds`、`credentials`。
+
+**唯一未实现的一条**：`restart.max_delay_ms >= restart.base_delay_ms`。它是真
+不变量，但读取这两个字段的是 M3.6 的退避代码；现在只实现一半会报出一个
+supervisor 还无法处置的违规。已记入 ADR-0015 §M3.1 implementation record 与
+`docs/TECHNICAL_DEBT.md`。
+
+### 4bis.2 现场重跑证据
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo test -p quant-engine --lib config::workers` | 26 passed，0 failed |
+| `cargo test --workspace` | **275 passed**（M2 基线 249 + 新增 26，一例未减） |
+| `cargo fmt --all -- --check` | 干净 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 零告警 |
+| 新依赖 | 无。仅用既有 `serde`、`toml`、`tracing` 与 `std` |
+
+### 4bis.3 与 M2 的兼容性
+
+`[[workers]]` 缺席时 `workers` 为空 `Vec`，`validate_workers` 立即返回 `Ok`。
+`config/dev.toml`、`config/test.toml`、`config/auth.toml` 均未修改，全部仍可加载
+（由 `a_configuration_without_a_workers_table_still_validates` 守住）。
+
+### 4bis.4 本阶段不声称的事
+
+- 不声称 supervisor 存在：`crates/worker-supervisor` 尚未创建（M3.2）。
+- 不声称任何进程被启动、任何健康组件出现。
+- 不声称 `heartbeat_timeout_ms` 等数值已在运行时被真正使用——M3.1 只校验它们
+  的关系，读者不得把"被校验"误读为"被接线"（D-21 的教训）。
 
 ---
 

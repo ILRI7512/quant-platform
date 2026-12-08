@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 
+pub mod workers;
+
+pub use workers::{RestartConfig, WorkerConfig};
+
 /// Root of every configuration file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +38,11 @@ pub struct Config {
     /// non-loopback bind — see [`Config::validate`].
     #[serde(default)]
     pub tls: TlsConfig,
+    /// Out-of-process helpers the engine supervises. Optional: an absent table
+    /// leaves the process tree exactly as M2 left it, which is what makes this
+    /// a compatible addition rather than a new mandatory block.
+    #[serde(default)]
+    pub workers: Vec<WorkerConfig>,
 }
 
 /// Who may call the control plane.
@@ -454,6 +463,7 @@ impl Config {
         self.auth.validate()?;
         self.tls.validate()?;
         self.validate_exposure()?;
+        workers::validate_workers(&self.workers)?;
         Ok(())
     }
 
