@@ -1,7 +1,7 @@
 # M3.4 前置条件检查清单
 
 > **状态**：清单，**未开工**。本文不声称任何一项已满足。
-> **基线**：`bea58fe`（第五轮定稿）+ 本轮文档变更（未提交）
+> **基线**：`be7cfb5`（第六轮定稿）
 > **来源**：第五轮裁决 J-1…J-5；[`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md) v3.1；[`adr/0016-journal-sequence-model.md`](adr/0016-journal-sequence-model.md)（Accepted）
 > **用途**：M3.4（首个真实 worker spawn）开工前的准入核对表。任何一项 BLOCKER 未满足，M3.4 不得开工。
 
@@ -34,8 +34,8 @@
 | --- | --- |
 | 内容 | 删 `reserve()`；六类控制帧 `sequence = 0`；`Fresh` 在淘汰判定前短路；`history_complete`；`first_available_sequence ≡ evicted_before + 1` |
 | 位置 | `crates/engine-server/src/ws/hub.rs`、`session.rs` |
-| 验收 | S-01…S-05 全绿；特别是 S-05 需以"删除 `reserve` 后编译失败"为证，而非 `grep` 命中 |
-| 状态 | ❌ 未实现 |
+| 验收 | S-01…S-05 全绿；特别是 S-05 以"调用 `journal.reserve()` 编译失败（E0599）"为证，而非 `grep` 命中 |
+| 状态 | ✅ **已实现**（2026-12-09）。证据见 §4.1 |
 
 ### B-3 · D-13-B：`ReplayComplete`
 
@@ -61,7 +61,7 @@
 | --- | --- |
 | 内容 | 三水位（`received` / `applied` / `resume_after`）；连续前缀推进；背压不丢帧；重放与实时同一路径 |
 | 位置 | `web/src/api/pushChannel.ts:396-403`、`:410-417` |
-| 验收 | C-01 + **C-05…C-10**（本轮识别缺口，矩阵尚无） |
+| 验收 | C-01 + **C-05…C-09**（本轮识别缺口；C-10 原拟"控制帧不推进位置"与 S-03 重复，已合并，见 §4 注） |
 | 为什么是 BLOCKER | 若位置在应用前推进，Gap 修好了也会因重连越过未应用事件而漏——D-13 的修复被位置语义打折 |
 | 状态 | ❌ 未实现 |
 
@@ -107,18 +107,42 @@ B-7 (D-28) 建议与 B-2 并行
 
 | 来源 | 数量 | 状态 |
 | --- | --- | --- |
-| `JOURNAL_GAP_PROTOCOL.md` §10 矩阵 | **34** | 全部未执行 |
-| 本轮识别的新增缺口 | **8** | 全部未编写（G-07 + C-05…C-10 + 标准 7 的用例） |
-| 合计待建 | **42** | — |
+| `JOURNAL_GAP_PROTOCOL.md` §10 矩阵（原始） | **34** | 其中 `S-01`…`S-05` 已执行（见 §4.1），其余 29 项未执行 |
+| 本轮识别的新增缺口 | **6** | `G-07` + `C-05`…`C-09`，全部未执行 |
+| 合计 | **40** | 已执行 **5** 项，待建 **35** 项 |
 
-**本轮没有运行任何测试。** 上面 34 项在协议文档里是设计矩阵；新增的 8 项连设计条目都还没有独立编号（本文只给出建议编号）。
+**计数更正（第六轮写错，本轮核实）**：原文写"新增 8 项 / 合计 42 项"，是把同一要求数了两遍：
+
+- 原 `C-10`"控制帧不推进客户端位置"与既有矩阵 **`S-03`"控制帧不推进客户端位置"** 是同一个断言，重复计数 1 次；
+- 原文另列的"标准 7 的用例"没有独立断言、独立层级，只是在复述 `C-05`…`C-09` 那六条验收标准，重复计数 1 次。
+
+因此新增由 8 降为 6，合计由 42 降为 40。**这不是删除测试要求**：被删的两条没有各自的断言，其覆盖全部落在 `S-03` 与 `C-05`…`C-09` 上。`G-07` 原编号 `G-07` 保留不变。
+
+**§4.1 D-13-A 的实测状态（2026-12-09）**
+
+D-13-A 已实现并有测试，但**只覆盖 `S-01`…`S-05` 这五项**；矩阵其余 35 项仍是设计条目。
+
+| 项 | 测试 | 位置 | 状态 |
+| --- | --- | --- | --- |
+| S-01 | `s01_recorded_sequences_are_dense_across_eviction` | `crates/engine-server/src/ws/hub.rs` | ✅ |
+| S-01 | `s01_consecutive_pushes_never_leave_a_hole` | 同上 | ✅ |
+| S-01 | `s01_an_empty_journal_reports_first_available_after_last` | 同上 | ✅ |
+| S-01 | `s01_control_frames_are_outside_the_sequence_space` | 同上 | ✅ |
+| S-02 | `s02_control_frames_carry_no_stream_position` | `crates/engine-server/tests/push_channel.rs` | ✅ **四类**（`Welcome`/`Ack`/`Pong`/`GoingAway`）；`Error` 未覆盖、`ReplayComplete` 属 D-13-B |
+| S-03 | `does not advance its position for connection-private control frames` | `web/src/api/pushChannel.test.ts` | ✅ |
+| S-04 | `s04_concurrent_pushes_never_repeat_or_regress` | `crates/engine-server/src/ws/hub.rs` | ✅ |
+| S-05 | 删除 `reserve()`/`record()` 后调用点编译失败（E0599） | 编译器 | ✅（已实测后恢复删除状态） |
+| Fresh 短路面 | `f02_eviction_does_not_resync_a_fresh_client` | 同上 | ✅ |
+| `history_complete` | `f01_a_fresh_client_within_retention_has_complete_history`、`a_position_that_is_still_retained_has_complete_history` | 同上 | ✅ |
+
+**这 5 项之外仍然没有运行任何测试。** 其余 35 项在协议文档里是设计矩阵，没有实现。
 
 ---
 
 ## 5. 本清单不声称的事
 
 - **不声称任何代码已实现或已修复。** B-2…B-6 全部是 ❌。
-- **不声称 §4 的 42 项测试存在。** 它们连文件都还没有。
+- **不声称 §4 的 40 项测试存在。** 除 S-01…S-05（D-13-A 已实现并通过）外，其余 35 项仍只有设计条目。
 - **不声称 B-1 让 D-13 前进了一步。** ADR 被接受只确定规则，不产生代码。
 - **不声称竞态 B 已复现。** 它是从代码推导的 `suspected`，需要负载测试。
 - **不声称 D-13 / D-30 可以关闭。** 两者均为 `open`。
@@ -128,7 +152,7 @@ B-7 (D-28) 建议与 B-2 并行
 ## 6. M3.4 的完成判据（Definition of Done，供开工时对齐）
 
 1. B-2…B-6 全部 ✅，且每项有对应测试通过；
-2. §4 的 42 项全部有实现并通过，或有书面理由降级（不得静默减少）；
+2. §4 的 40 项全部有实现并通过，或有书面理由降级（不得静默减少）；
 3. `cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` / Python 全套 / Web 全套全绿；
 4. 首个真实 worker 的 spawn 有端到端证据（含 D-27 的 `.cmd`/`.bat` 实测）；
 5. D-13 / D-30 在 `TECHNICAL_DEBT.md` 中**当场**由 open 改为 closed，且解除条件逐条对应到测试名。

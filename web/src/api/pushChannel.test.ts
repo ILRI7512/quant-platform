@@ -134,6 +134,38 @@ describe("PushChannel handshake", () => {
   });
 });
 
+describe("PushChannel sequence model", () => {
+  it("does not advance its position for connection-private control frames", () => {
+    const { channel, clock, factory } = harness({
+      backoff: { initialMs: 10, factor: 1, maxMs: 10, jitterMs: 0 },
+    });
+    channel.connect();
+    factory.latest.open();
+
+    // S-03: `sequence = 0` marks a control frame. Welcome is the first thing a
+    // client sees, and it must not look like "one frame consumed".
+    factory.latest.deliver(welcomeFrame({ sequence: 0, epoch: "epoch-a" }));
+    expect(channel.sequence).toBe(0n);
+
+    factory.latest.deliver(logFrame(1, "recorded"));
+    expect(channel.sequence).toBe(1n);
+
+    // A GoingAway carrying 0 is still a control frame: it must neither move
+    // the position forward nor reset it to zero, because that would make the
+    // next Hello replay frames the client already applied.
+    factory.latest.deliver(goingAwayFrame(0, 10));
+    expect(channel.sequence).toBe(1n);
+
+    clock.advance(10);
+    factory.latest.open();
+    const [hello] = sentMessages(factory.latest);
+    if (hello?.body.case !== "hello") {
+      throw new Error("expected Hello");
+    }
+    expect(hello.body.value.resumeAfter).toBe(1n);
+  });
+});
+
 describe("PushChannel reconnect", () => {
   it("reconnects after an unexpected drop", () => {
     const { channel, clock, factory } = harness({

@@ -416,6 +416,28 @@ class PushProbe {
     });
   }
 
+  /**
+   * The next frame that occupies a real position in the journal.
+   *
+   * Connection-private frames — Welcome, Ack, Pong, GoingAway and similar —
+   * carry `sequence = 0` by design, so a client's *position* can only ever
+   * come from a recorded frame. Reading one here is what makes the resume
+   * tests below test a resume instead of a fresh connection.
+   */
+  async nextSequenced(timeoutMs = 5000): Promise<ServerMessage> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error("no sequenced frame arrived");
+      }
+      const message = decodeServer(await this.next(remaining));
+      if (message.sequence > 0n) {
+        return message;
+      }
+    }
+  }
+
   close(): void {
     this.socket?.close();
     this.socket = null;
@@ -436,7 +458,9 @@ describeLive("WebSocket push channel", () => {
       const message = decodeServer(frame);
 
       expect(message.body.case).toBe("welcome");
-      expect(message.sequence).toBeGreaterThan(0n);
+      // Welcome is connection-private: it must not advance the client's
+      // stream position, so it carries no journal sequence (D-13-A).
+      expect(message.sequence).toBe(0n);
     } finally {
       probe.close();
     }
@@ -482,11 +506,13 @@ describeLive("WebSocket reconnect", () => {
     try {
       await first.connect();
       const welcome = decodeServer(await first.next());
-      lastSequence = welcome.sequence;
       expect(welcome.body.case).toBe("welcome");
       if (welcome.body.case === "welcome") {
         epoch = welcome.body.value.epoch;
       }
+      // A position comes from a recorded frame, never from the Welcome.
+      lastSequence = (await first.nextSequenced()).sequence;
+      expect(lastSequence).toBeGreaterThan(0n);
     } finally {
       first.close();
     }
@@ -515,8 +541,9 @@ describeLive("WebSocket reconnect", () => {
     let lastSequence = 0n;
     try {
       await first.connect();
-      const welcome = decodeServer(await first.next());
-      lastSequence = welcome.sequence;
+      await first.next(); // Welcome, deliberately unreadable as a position
+      lastSequence = (await first.nextSequenced()).sequence;
+      expect(lastSequence).toBeGreaterThan(0n);
     } finally {
       first.close();
     }

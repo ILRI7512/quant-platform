@@ -116,7 +116,6 @@ pub async fn run(
             if let SessionEnd::ProtocolViolation(detail) = &end {
                 let _ = send_going_away(
                     &mut socket,
-                    &journal,
                     &app,
                     &connection_id,
                     pb_events::CloseReason::ProtocolError,
@@ -155,7 +154,6 @@ pub async fn run(
                             Ok(message) => {
                                 if let Some(end) = handle_client_message(
                                     &mut socket,
-                                    &journal,
                                     &app,
                                     &connection_id,
                                     &mut subscribed,
@@ -165,7 +163,7 @@ pub async fn run(
                                 }
                             }
                             Err(error) => {
-                                return fail(&mut socket, &journal, &app, &connection_id, &error).await;
+                                return fail(&mut socket, &app, &connection_id, &error).await;
                             }
                         }
                     }
@@ -184,7 +182,6 @@ pub async fn run(
                     Some(Ok(Message::Text(_))) => {
                         return fail_protocol(
                             &mut socket,
-                            &journal,
                             &app,
                             &connection_id,
                             "text frames are not accepted; send protobuf binary frames",
@@ -219,7 +216,6 @@ pub async fn run(
                         );
                         if send_going_away(
                             &mut socket,
-                            &journal,
                             &app,
                             &connection_id,
                             pb_events::CloseReason::SubscriberOverflow,
@@ -239,7 +235,6 @@ pub async fn run(
             _ = shutdown.recv() => {
                 let _ = send_going_away(
                     &mut socket,
-                    &journal,
                     &app,
                     &connection_id,
                     pb_events::CloseReason::Shutdown,
@@ -330,8 +325,19 @@ async fn handshake(
 
     let (resync_required, replayed_from, missed) = match replay {
         Replay::UpToDate => (false, 0, Vec::new()),
-        Replay::Messages(messages) => {
+        Replay::Messages {
+            messages,
+            history_complete,
+        } => {
             let first = messages.first().map_or(0, |m| m.sequence);
+            if !history_complete && hello.resume_after == 0 {
+                // A fresh client is not being resynced — it simply arrives
+                // after the retention window. Say so once, at debug level: the
+                // client is expected to behave identically either way in this
+                // phase, because the "history is incomplete" signal needs a
+                // wire field that D-13-B owns.
+                debug!(replayed = messages.len(), "fresh client joined mid-ring");
+            }
             (false, first, messages)
         }
         Replay::Unavailable { oldest } => {
@@ -356,7 +362,7 @@ async fn handshake(
     };
 
     let message = pb_events::ServerMessage {
-        sequence: journal.reserve(),
+        sequence: super::hub::SEQUENCE_CONTROL,
         at: Some(conversion::now_timestamp()),
         request_id: String::new(),
         body: Some(pb_events::server_message::Body::Welcome(welcome)),
@@ -381,7 +387,7 @@ async fn handshake(
             metadata: Default::default(),
         };
         let error = pb_events::ServerMessage {
-            sequence: journal.reserve(),
+            sequence: super::hub::SEQUENCE_CONTROL,
             at: Some(conversion::now_timestamp()),
             request_id: String::new(),
             body: Some(pb_events::server_message::Body::Error(detail)),
@@ -406,7 +412,6 @@ async fn handshake(
 /// Handles one decoded client frame. Returns `Some(end)` to stop the session.
 async fn handle_client_message(
     socket: &mut WebSocket,
-    journal: &SharedJournal,
     app: &EngineApp,
     connection_id: &str,
     subscribed: &mut BTreeSet<i32>,
@@ -422,7 +427,7 @@ async fn handle_client_message(
             // not enter the replay ring: replaying one client's Pong to another
             // would be wrong, and a replayed Welcome would be nonsense.
             let pong = pb_events::ServerMessage {
-                sequence: journal.reserve(),
+                sequence: super::hub::SEQUENCE_CONTROL,
                 at: Some(conversion::now_timestamp()),
                 request_id: String::new(),
                 body: Some(pb_events::server_message::Body::Pong(pb_events::Pong {
@@ -440,7 +445,7 @@ async fn handle_client_message(
                 subscribed.insert(*channel);
             }
             let ack = pb_events::ServerMessage {
-                sequence: journal.reserve(),
+                sequence: super::hub::SEQUENCE_CONTROL,
                 at: Some(conversion::now_timestamp()),
                 request_id: String::new(),
                 body: Some(pb_events::server_message::Body::Ack(pb_common::Ack {
@@ -455,7 +460,7 @@ async fn handle_client_message(
             // observably live without waiting for the next bus tick.
             let snapshot = app.system().health();
             let health = pb_events::ServerMessage {
-                sequence: journal.reserve(),
+                sequence: super::hub::SEQUENCE_CONTROL,
                 at: Some(conversion::now_timestamp()),
                 request_id: String::new(),
                 body: Some(pb_events::server_message::Body::Health(
@@ -478,7 +483,7 @@ async fn handle_client_message(
                 subscribed.remove(&channel);
             }
             let ack = pb_events::ServerMessage {
-                sequence: journal.reserve(),
+                sequence: super::hub::SEQUENCE_CONTROL,
                 at: Some(conversion::now_timestamp()),
                 request_id: String::new(),
                 body: Some(pb_events::server_message::Body::Ack(pb_common::Ack {
@@ -595,7 +600,6 @@ async fn send_quiet(socket: &mut WebSocket, message: &pb_events::ServerMessage) 
 /// Sends `GoingAway`; failures are ignored because the connection is ending.
 async fn send_going_away(
     socket: &mut WebSocket,
-    journal: &SharedJournal,
     app: &EngineApp,
     connection_id: &str,
     reason: pb_events::CloseReason,
@@ -603,7 +607,7 @@ async fn send_going_away(
 ) -> Result<(), CodecError> {
     let _ = (app, connection_id);
     let message = pb_events::ServerMessage {
-        sequence: journal.reserve(),
+        sequence: super::hub::SEQUENCE_CONTROL,
         at: Some(conversion::now_timestamp()),
         request_id: String::new(),
         body: Some(pb_events::server_message::Body::GoingAway(
@@ -627,14 +631,12 @@ async fn send_going_away(
 /// Reports a decode failure to the client, then ends the session.
 async fn fail(
     socket: &mut WebSocket,
-    journal: &SharedJournal,
     app: &EngineApp,
     connection_id: &str,
     error: &CodecError,
 ) -> SessionEnd {
     let _ = send_going_away(
         socket,
-        journal,
         app,
         connection_id,
         pb_events::CloseReason::ProtocolError,
@@ -647,13 +649,12 @@ async fn fail(
 /// Reports a protocol violation to the client, then ends the session.
 async fn fail_protocol(
     socket: &mut WebSocket,
-    journal: &SharedJournal,
     app: &EngineApp,
     connection_id: &str,
     detail: &str,
     reason: pb_events::CloseReason,
 ) -> SessionEnd {
-    let _ = send_going_away(socket, journal, app, connection_id, reason, detail).await;
+    let _ = send_going_away(socket, app, connection_id, reason, detail).await;
     SessionEnd::ProtocolViolation(detail.to_owned())
 }
 

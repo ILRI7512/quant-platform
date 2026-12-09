@@ -20,6 +20,19 @@ use tokio::sync::broadcast;
 /// Default number of messages retained for replay.
 pub const DEFAULT_JOURNAL_CAPACITY: usize = 512;
 
+/// The sequence carried by connection-private control frames.
+///
+/// `Welcome`, `Error`, `Pong`, `Ack`, `GoingAway` and `ReplayComplete` belong
+/// to one connection only: replaying them to a different client would be
+/// wrong, and recording them would make that possible. They therefore take no
+/// slot in the sequence space at all — the journal is the single source of
+/// positive sequence numbers, and it only numbers what it records.
+///
+/// Clients must treat a non-positive sequence as "not a stream position",
+/// which is the behaviour every already-shipped client has: the browser
+/// channel ignores `sequence <= 0` when advancing its position.
+pub const SEQUENCE_CONTROL: u64 = 0;
+
 /// Counter that makes two epochs minted in the same nanosecond distinct.
 static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -43,12 +56,34 @@ pub fn new_epoch() -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Replay {
     /// The client is up to date; nothing to send.
+    ///
+    /// This outcome implies complete history: a position at `last_sequence`
+    /// cannot be behind `evicted_before`, because eviction never outruns the
+    /// counter that assigned the sequence.
     UpToDate,
     /// The missed messages, in order.
-    Messages(Vec<pb_events::ServerMessage>),
-    /// The client asked for a range the journal no longer holds.
+    Messages {
+        /// The frames to send, oldest first.
+        messages: Vec<pb_events::ServerMessage>,
+        /// Whether every recorded frame after the client's position is still
+        /// in the ring.
+        ///
+        /// False means the client's position is bridgeable only because it is
+        /// *fresh* (it asked for no position at all) — the retained suffix is
+        /// all it gets. That is not a resync: a client that never held the
+        /// evicted frames cannot have applied them.
+        history_complete: bool,
+    },
+    /// The client asked for a position that cannot be honoured.
     Unavailable {
-        /// Oldest sequence still retained, 0 when the journal is empty.
+        /// Lowest sequence a client could resume from, `evicted_before + 1`,
+        /// when the client's position belongs to this sequence space but the
+        /// frames after it are gone.
+        ///
+        /// `0` when nothing can be said about a range the client does not
+        /// actually hold: its `epoch` names another process, or its position is
+        /// one this journal never issued. Reporting a number there would invite
+        /// a resume from a frame the client never saw.
         oldest: u64,
     },
 }
@@ -63,12 +98,15 @@ pub struct EventJournal {
     epoch: String,
     /// Highest sequence that has ever been evicted from the ring.
     ///
-    /// The retained set is a suffix of the *recorded* frames, but the sequence
-    /// space itself has holes: per-connection control frames (Welcome, Ack,
-    /// Pong) take a number without being recorded, because replaying them to a
-    /// different client would be wrong. Resumability therefore cannot be
-    /// decided from `oldest_sequence` alone — this watermark records what was
-    /// actually lost.
+    /// Only [`EventJournal::push`] assigns positive sequences, and only it
+    /// records frames, so the recorded range is dense: `1..=last_sequence`, of
+    /// which `1..=evicted_before` is gone and `evicted_before + 1..=last` is
+    /// retained. Connection-private control frames carry `sequence = 0` and
+    /// therefore never consume a number, which is what makes that density
+    /// hold — see [`SEQUENCE_CONTROL`].
+    ///
+    /// This is the watermark resumability is decided from; `oldest_sequence`
+    /// cannot answer it, because an empty ring reports 0.
     evicted_before: u64,
 }
 
@@ -122,31 +160,22 @@ impl EventJournal {
         message
     }
 
-    /// Allocates a sequence number for a frame that must not be retained.
-    ///
-    /// Per-connection control frames use this: they need a strictly increasing
-    /// position on the client's stream, but recording them would make one
-    /// client's `Welcome` replayable to another.
-    pub fn reserve(&mut self) -> u64 {
-        self.last_sequence = self.last_sequence.saturating_add(1);
-        self.last_sequence
-    }
-
     /// Highest sequence that has been evicted, 0 when nothing was lost.
     #[must_use]
     pub fn evicted_before(&self) -> u64 {
         self.evicted_before
     }
 
-    /// Records a message that already carries its sequence.
-    pub fn record(&mut self, message: pb_events::ServerMessage) {
-        self.last_sequence = self.last_sequence.max(message.sequence);
-        self.entries.push_back(message);
-        while self.entries.len() > self.capacity {
-            if let Some(dropped) = self.entries.pop_front() {
-                self.evicted_before = self.evicted_before.max(dropped.sequence);
-            }
-        }
+    /// Lowest sequence a client could resume from.
+    ///
+    /// Always `evicted_before + 1`, by definition rather than by scanning the
+    /// ring: the recorded range is dense, so the first number still available
+    /// is exactly one past what was lost. When the journal has never recorded
+    /// anything this is 1 and therefore greater than [`Self::last_sequence`],
+    /// which is the only reliable "empty" test.
+    #[must_use]
+    pub fn first_available_sequence(&self) -> u64 {
+        self.evicted_before.saturating_add(1)
     }
 
     /// Sequence of the most recent message, 0 when none was recorded.
@@ -217,12 +246,22 @@ impl EventJournal {
             return Replay::UpToDate;
         }
 
-        // Whether the gap is bridgeable is decided by what was actually lost,
-        // not by the oldest retained number: control frames leave holes in the
-        // sequence space that were never recorded and never will be.
-        if resume_after < self.evicted_before {
+        // A fresh client holds no position at all: `SEQUENCE_CONTROL` is what a
+        // client sends before it has applied anything. Such a client cannot be
+        // missing something it never had, so it starts at the oldest retained
+        // frame instead of being pushed into a resync it does not need. This
+        // must be decided *before* the retention check, otherwise any eviction
+        // would permanently resync every newcomer. (AUD-18.)
+        let fresh = resume_after == SEQUENCE_CONTROL;
+        // Whether the gap is bridgeable is decided by what was actually lost.
+        // The recorded range is dense (only `push` numbers and records), so
+        // "nothing between the position and the ring is gone" is exactly
+        // `resume_after >= evicted_before`.
+        let history_complete = resume_after >= self.evicted_before;
+
+        if !fresh && !history_complete {
             return Replay::Unavailable {
-                oldest: self.oldest_sequence(),
+                oldest: self.first_available_sequence(),
             };
         }
 
@@ -233,7 +272,10 @@ impl EventJournal {
             .filter(|message| keep(message))
             .cloned()
             .collect();
-        Replay::Messages(messages)
+        Replay::Messages {
+            messages,
+            history_complete,
+        }
     }
 }
 
@@ -348,30 +390,21 @@ impl SharedJournal {
         journal.push(at, body)
     }
 
-    /// Allocates a sequence for a frame that must not enter the replay ring.
-    pub fn reserve(&self) -> u64 {
-        let mut journal = match self.inner.lock() {
-            Ok(journal) => journal,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        journal.reserve()
-    }
-
-    /// Records a frame that already carries its sequence.
-    pub fn record(&self, message: pb_events::ServerMessage) {
-        let mut journal = match self.inner.lock() {
-            Ok(journal) => journal,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        journal.record(message);
-    }
-
     /// Highest sequence evicted from the ring.
     #[must_use]
     pub fn evicted_before(&self) -> u64 {
         match self.inner.lock() {
             Ok(journal) => journal.evicted_before(),
             Err(poisoned) => poisoned.into_inner().evicted_before(),
+        }
+    }
+
+    /// Lowest sequence a client could resume from, `evicted_before + 1`.
+    #[must_use]
+    pub fn first_available_sequence(&self) -> u64 {
+        match self.inner.lock() {
+            Ok(journal) => journal.first_available_sequence(),
+            Err(poisoned) => poisoned.into_inner().first_available_sequence(),
         }
     }
 
@@ -478,7 +511,7 @@ mod tests {
 
         let epoch = journal.epoch().to_owned();
         match journal.replay_after(2, &epoch, always) {
-            Replay::Messages(messages) => {
+            Replay::Messages { messages, .. } => {
                 let sequences: Vec<u64> = messages.iter().map(|m| m.sequence).collect();
                 assert_eq!(sequences, [3, 4]);
             }
@@ -501,7 +534,7 @@ mod tests {
         journal.push(None, lifecycle("b"));
         let epoch = journal.epoch().to_owned();
         match journal.replay_after(0, &epoch, always) {
-            Replay::Messages(messages) => assert_eq!(messages.len(), 2),
+            Replay::Messages { messages, .. } => assert_eq!(messages.len(), 2),
             other => panic!("unexpected replay result: {other:?}"),
         }
     }
@@ -528,7 +561,7 @@ mod tests {
 
         let epoch = journal.epoch().to_owned();
         match journal.replay_after(0, &epoch, |_| false) {
-            Replay::Messages(messages) => assert!(messages.is_empty()),
+            Replay::Messages { messages, .. } => assert!(messages.is_empty()),
             other => panic!("unexpected replay result: {other:?}"),
         }
     }
@@ -575,6 +608,167 @@ mod tests {
         );
     }
 
+    // ---- S-01: recorded sequences are dense and increase by one ------------
+
+    #[test]
+    fn s01_recorded_sequences_are_dense_across_eviction() {
+        let mut journal = EventJournal::with_capacity(4);
+        for i in 0..10 {
+            journal.push(None, lifecycle(&format!("e{i}")));
+        }
+        assert_eq!(journal.last_sequence(), 10);
+        assert_eq!(journal.evicted_before(), 6);
+
+        let epoch = journal.epoch().to_owned();
+        match journal.replay_after(0, &epoch, always) {
+            Replay::Messages { messages, .. } => {
+                let sequences: Vec<u64> = messages.iter().map(|m| m.sequence).collect();
+                // The retained range is a dense suffix, and it starts exactly
+                // one past the eviction watermark.
+                assert_eq!(sequences, [7, 8, 9, 10]);
+                assert_eq!(sequences[0], journal.first_available_sequence());
+                assert!(sequences.windows(2).all(|w| w[1] == w[0] + 1));
+            }
+            other => panic!("unexpected replay result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn s01_consecutive_pushes_never_leave_a_hole() {
+        // A hole would mean some frame took a number without being recorded —
+        // the defect that `reserve()` used to cause.
+        let mut journal = EventJournal::with_capacity(32);
+        let mut previous = 0;
+        for i in 0..32 {
+            let message = journal.push(None, lifecycle(&format!("e{i}")));
+            assert_eq!(message.sequence, previous + 1);
+            previous = message.sequence;
+        }
+    }
+
+    #[test]
+    fn s01_an_empty_journal_reports_first_available_after_last() {
+        let journal = EventJournal::with_capacity(4);
+        assert_eq!(journal.last_sequence(), 0);
+        assert_eq!(journal.evicted_before(), 0);
+        // first_available > last_sequence is the only reliable "empty" test.
+        assert_eq!(journal.first_available_sequence(), 1);
+        assert!(journal.first_available_sequence() > journal.last_sequence());
+    }
+
+    #[test]
+    fn s01_control_frames_are_outside_the_sequence_space() {
+        // `SEQUENCE_CONTROL` exists so the choice is named at the one place
+        // control frames are built. Anything non-positive is "not a position".
+        assert_eq!(SEQUENCE_CONTROL, 0);
+        let journal = EventJournal::with_capacity(4);
+        // A control frame can never be mistaken for a position the journal
+        // issued, because the journal starts numbering at 1.
+        assert!(SEQUENCE_CONTROL < journal.first_available_sequence());
+    }
+
+    // ---- S-04: concurrent writers share one sequence space -----------------
+
+    #[test]
+    fn s04_concurrent_pushes_never_repeat_or_regress() {
+        let journal = SharedJournal::with_capacity(4096);
+        let workers: Vec<_> = (0..8)
+            .map(|worker| {
+                let journal = journal.clone();
+                std::thread::spawn(move || {
+                    (0..50)
+                        .map(|i| {
+                            journal
+                                .push(None, lifecycle(&format!("w{worker}-{i}")))
+                                .sequence
+                        })
+                        .collect::<Vec<u64>>()
+                })
+            })
+            .collect();
+
+        let mut all: Vec<u64> = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("worker thread must not panic"))
+            .collect();
+        all.sort_unstable();
+
+        assert_eq!(all.len(), 400);
+        assert_eq!(all.first(), Some(&1));
+        assert_eq!(all.last(), Some(&400));
+        // Dense and unique: no duplicate, no regression, no hole.
+        assert!(
+            all.windows(2).all(|w| w[1] == w[0] + 1),
+            "sequence space must be dense"
+        );
+        assert_eq!(journal.last_sequence(), 400);
+    }
+
+    // ---- F-02 / AUD-18: a fresh client is never resynced by eviction -------
+
+    #[test]
+    fn f02_eviction_does_not_resync_a_fresh_client() {
+        let mut journal = EventJournal::with_capacity(2);
+        for i in 0..5 {
+            journal.push(None, lifecycle(&format!("e{i}")));
+        }
+        let epoch = journal.epoch().to_owned();
+
+        match journal.replay_after(0, &epoch, always) {
+            Replay::Messages {
+                messages,
+                history_complete,
+            } => {
+                assert_eq!(
+                    messages.iter().map(|m| m.sequence).collect::<Vec<_>>(),
+                    [4, 5]
+                );
+                // The client never held frames 1..=3, so it is not "missing"
+                // them — but the server must still say history is incomplete.
+                assert!(!history_complete);
+            }
+            other => panic!("a fresh client must never be sent to resync: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn f01_a_fresh_client_within_retention_has_complete_history() {
+        let mut journal = EventJournal::with_capacity(8);
+        journal.push(None, lifecycle("a"));
+        let epoch = journal.epoch().to_owned();
+
+        match journal.replay_after(0, &epoch, always) {
+            Replay::Messages {
+                messages,
+                history_complete,
+            } => {
+                assert_eq!(messages.len(), 1);
+                assert!(history_complete);
+            }
+            other => panic!("unexpected replay result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_position_that_is_still_retained_has_complete_history() {
+        let mut journal = EventJournal::with_capacity(4);
+        for i in 0..10 {
+            journal.push(None, lifecycle(&format!("e{i}")));
+        }
+        // evicted_before == 6, so a position at 6 lost nothing.
+        let epoch = journal.epoch().to_owned();
+        match journal.replay_after(6, &epoch, always) {
+            Replay::Messages {
+                messages,
+                history_complete,
+            } => {
+                assert!(history_complete);
+                assert_eq!(messages.first().map(|m| m.sequence), Some(7));
+            }
+            other => panic!("unexpected replay result: {other:?}"),
+        }
+    }
+
     #[test]
     fn a_fresh_session_needs_no_epoch() {
         // resume_after = 0 means "no position yet", so there is nothing whose
@@ -584,7 +778,7 @@ mod tests {
         journal.push(None, lifecycle("a"));
 
         match journal.replay_after(0, "", always) {
-            Replay::Messages(messages) => assert_eq!(messages.len(), 1),
+            Replay::Messages { messages, .. } => assert_eq!(messages.len(), 1),
             other => panic!("unexpected replay result: {other:?}"),
         }
     }
@@ -621,7 +815,7 @@ mod tests {
         assert_eq!(journal.last_sequence(), 2);
         let epoch = journal.epoch();
         match journal.replay_after(1, &epoch, always) {
-            Replay::Messages(messages) => assert_eq!(messages.len(), 1),
+            Replay::Messages { messages, .. } => assert_eq!(messages.len(), 1),
             other => panic!("unexpected replay result: {other:?}"),
         }
     }

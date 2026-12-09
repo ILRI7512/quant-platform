@@ -259,6 +259,127 @@ async fn ping_is_answered_with_pong_echoing_the_request_id() {
     ));
 }
 
+/// S-02: connection-private control frames carry no stream position.
+///
+/// `sequence = 0` is what keeps the journal's numbering dense: a control frame
+/// neither advances a client's replay position nor leaves a hole that would
+/// later look like data loss. The decisive assertion is the last one — two
+/// published events separated by a full `Ping`/`Pong` round trip are exactly
+/// one apart, so the control frame consumed nothing.
+///
+/// `ReplayComplete` is the sixth control frame and does not exist yet (D-13-B),
+/// so it is not claimed here.
+#[tokio::test]
+async fn s02_control_frames_carry_no_stream_position() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+
+    // Welcome.
+    send(
+        &mut socket,
+        pb_events::ClientMessage {
+            request_id: "hello-s02".to_owned(),
+            body: Some(pb_events::client_message::Body::Hello(pb_events::Hello {
+                protocol: Some(pb_common::ProtocolVersion { major: 1, minor: 0 }),
+                client: "integration-test/1.0".to_owned(),
+                subscribe: vec![pb_events::Channel::Log as i32],
+                resume_after: 0,
+                epoch: String::new(),
+            })),
+        },
+    )
+    .await;
+    let welcome = next_binary(&mut socket)
+        .await
+        .expect("a Welcome is required");
+    assert!(
+        matches!(
+            welcome.body,
+            Some(pb_events::server_message::Body::Welcome(_))
+        ),
+        "the first frame must be a Welcome, got {:?}",
+        welcome.body
+    );
+    assert_eq!(welcome.sequence, 0, "Welcome is connection-private");
+
+    // Ack.
+    send(
+        &mut socket,
+        pb_events::ClientMessage {
+            request_id: "sub-s02".to_owned(),
+            body: Some(pb_events::client_message::Body::Subscribe(
+                pb_events::Subscribe {
+                    channels: vec![pb_events::Channel::Log as i32],
+                },
+            )),
+        },
+    )
+    .await;
+    let ack = next_binary(&mut socket).await.expect("an Ack is required");
+    assert!(
+        matches!(ack.body, Some(pb_events::server_message::Body::Ack(_))),
+        "expected an Ack, got {:?}",
+        ack.body
+    );
+    assert_eq!(ack.sequence, 0, "Ack is connection-private");
+
+    /// Reads frames until one carries `wanted`, returning its sequence.
+    async fn sequence_of(socket: &mut Socket, wanted: &str) -> u64 {
+        for _ in 0..20 {
+            match next_binary(socket).await {
+                Some(message) => {
+                    if let Some(pb_events::server_message::Body::Log(log)) = &message.body {
+                        if log.message == wanted {
+                            return message.sequence;
+                        }
+                    }
+                }
+                None => break,
+            }
+        }
+        panic!("no frame carrying {wanted:?} arrived");
+    }
+
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "before-ping");
+    let before = sequence_of(&mut socket, "before-ping").await;
+    assert!(
+        before >= 1,
+        "a recorded frame must have a positive position"
+    );
+
+    // Pong.
+    send(
+        &mut socket,
+        pb_events::ClientMessage {
+            request_id: "ping-s02".to_owned(),
+            body: Some(pb_events::client_message::Body::Ping(pb_events::Ping {})),
+        },
+    )
+    .await;
+    loop {
+        let frame = next_binary(&mut socket).await.expect("a Pong is required");
+        if matches!(frame.body, Some(pb_events::server_message::Body::Pong(_))) {
+            assert_eq!(frame.sequence, 0, "Pong is connection-private");
+            break;
+        }
+    }
+
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "after-ping");
+    let after = sequence_of(&mut socket, "after-ping").await;
+
+    assert_eq!(
+        after,
+        before + 1,
+        "a control frame between two recorded frames must not consume a sequence"
+    );
+}
+
 #[tokio::test]
 async fn a_published_event_reaches_a_subscribed_client() {
     let engine = TestEngine::start().await;
@@ -424,6 +545,8 @@ async fn a_server_shutdown_sends_going_away_before_closing() {
         if let Some(pb_events::server_message::Body::GoingAway(away)) = message.body {
             assert_eq!(away.reason, pb_events::CloseReason::Shutdown as i32);
             assert!(!away.message.is_empty(), "the reason must be readable");
+            // S-02: GoingAway is connection-private, so it carries no position.
+            assert_eq!(message.sequence, 0, "GoingAway must not consume a sequence");
             saw_going_away = true;
         }
     }

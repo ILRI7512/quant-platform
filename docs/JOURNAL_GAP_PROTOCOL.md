@@ -718,6 +718,20 @@ message Welcome {
 
 ### 9.7 `sequence = 0` 的兼容规范（J-2）
 
+> **D-13-A 实施中发现的第七类私有帧（待复核）**：`session.rs` 在客户端
+> `Subscribe` 之后会立刻补发一帧**当次连接专属**的 `Health` 快照，注释写的是
+> "让频道在下一个总线周期之前就可观测"。这一帧不入 Journal（入了就会因为某个
+> 客户端订阅而给全局序号表凭空加一条），因此删除 `reserve()` 后它只能取
+> `sequence = 0`。于是它成了规范里"六类控制帧"之外的**第七类私有帧**：
+> 它不是控制帧，却和它们一样不占序号。
+>
+> 目前判定为**可接受但需复核**：客户端 `advanceTo` 对 `sequence <= 0` 直接
+> 返回，不会把位置推回去，因此不会制造 AUD-18/AUD-20 那类错位。但它确实让
+> "`sequence == 0` ⇔ 控制帧"这个更强的断言不成立。若复核认为必须严格二分，
+> 可选做法是把这帧改成 `Welcome` 之后的首个**传输事件**并另给类型，
+> 或干脆由 Health 频道真正周期发布后删掉这帧——两者都超出 D-13-A，
+> 故本轮只登记、不实施。
+
 `sequence = 0` 是一个**对外可见的行为变更**：v2.0 之前 `Welcome.sequence` 是正整数，v3.x 起为 0。因此必须逐类说明旧客户端会怎样。
 
 #### 9.7.1 旧客户端的实际行为（不是理论推演）
@@ -814,7 +828,7 @@ J-4 裁决：**Fail Closed**。细则分两端。
 
 ---
 
-## 10. 测试矩阵（34 项，全部未执行）
+## 10. 测试矩阵（34 项；`S-01`…`S-05` 已执行，其余未执行）
 
 属性列：**层级**（unit / integration / e2e / web）、**覆盖**（E 已有 / M 需改 / N 新增 / U 当前无法验证）、**阶段**（M3.4 / 后续）、**门禁**（是否 M3.4 前置）。
 
@@ -822,11 +836,19 @@ J-4 裁决：**Fail Closed**。细则分两端。
 
 | # | 目标 | 层级 | 覆盖 | 断言 | 阶段 | 门禁 |
 | --- | --- | --- | --- | --- | --- | --- |
-| S-01 | 记录帧序号稠密且 +1 | integration | M | 相邻保留条目 `seq` 差恰为 1，含跨淘汰场景 | M3.4 | **是** |
-| S-02 | 六类控制帧 `sequence == 0` | integration + web | N | `Welcome`/`Error`/`Pong`/`Ack`/`GoingAway`/`ReplayComplete` 均为 0 | M3.4 | **是** |
-| S-03 | 控制帧不推进客户端位置 | web | N | `lastSequence` 在只收到控制帧后保持不变 | M3.4 | **是** |
-| S-04 | 并发 push 无重复号 | integration | M | N 个并发发布后集合大小 == 条目数，且连续 | M3.4 | 否 |
-| S-05 | 无第二个取号入口 | unit（源码扫描） | N | `grep reserve` 在 `crates/` 无命中（CI 级） | M3.4 | **是** |
+| S-01 | 记录帧序号稠密且 +1 | unit + integration | **E** | 相邻保留条目 `seq` 差恰为 1，含跨淘汰场景 | M3.4 | **是** |
+| S-02 | 六类控制帧 `sequence == 0` | integration + web | **M**（四类已覆盖） | `Welcome`/`Ack`/`Pong`/`GoingAway` 已验证为 0；**`Error` 未覆盖**（只在协议不兼容分支出现，缺一个用例）；`ReplayComplete` 待 D-13-B | M3.4 | **是** |
+| S-03 | 控制帧不推进客户端位置 | web | **E** | `lastSequence` 在只收到控制帧后保持不变 | M3.4 | **是** |
+| S-04 | 并发 push 无重复号 | unit + integration | **E** | N 个并发发布后集合大小 == 条目数，且连续 | M3.4 | 否 |
+| S-05 | 无第二个取号入口 | 编译探针 | **E** | 调用 `journal.reserve()` 必须编译失败（E0599），而非 `grep` 命中 | M3.4 | **是** |
+
+> **D-13-A 落地状态（2026-12-09）**：`S-01`…`S-05` 已实现并通过。
+> `reserve()` 与 `record()` 已从 `EventJournal` / `SharedJournal` 删除，正序号只有一个来源 `push()`；
+> `SEQUENCE_CONTROL = 0` 定义在 `crates/engine-server/src/ws/hub.rs`；
+> `S-05` 的证据是一次真实的编译失败（`no method named reserve found`），不是源码扫描。
+> `S-02` 只覆盖**四类**：`Welcome`/`Ack`/`Pong`/`GoingAway`。
+> `Error` 同样走 `SEQUENCE_CONTROL`，但它只在“协议不兼容”分支发送，现有测试没有经过该分支，故**不声称覆盖**；
+> 第六类 `ReplayComplete` 属 D-13-B，同样不声称覆盖。
 
 ### 10.2 ReplayComplete（R）
 
@@ -864,6 +886,7 @@ J-4 裁决：**Fail Closed**。细则分两端。
 | G-04 | 连续 Lagged 的 `after_sequence` 可重复 | unit | N | 两条 Gap 的 `after_sequence` 相同而序号不同 | M3.4 | **是** |
 | G-05 | Gap 被淘汰后判定正确 | integration | N | `evicted_before >= gap.seq` 时后续 Fresh 得 `history_complete == false` | M3.4 | 否 |
 | G-06 | session 自身 Lagged → 断连不写 Gap | integration | E | 观察到 `GoingAway` 且 Journal 无新条目 | M3.4 | 否 |
+| G-07 | **握手窗口发布不溢出**（竞态 B） | integration | N | `event_buffer >= journal_capacity`，且满环重放期间不发生 `Lagged` | M3.4 | **是** |
 
 ### 10.5 客户端位置与状态（C）
 
@@ -873,6 +896,13 @@ J-4 裁决：**Fail Closed**。细则分两端。
 | C-02 | INV-1：Application.complete ⇒ Stream.complete | web | N | 构造违反场景，断言不可达 | M3.4 | **是** |
 | C-03 | `resync_required` 与 Gap 走同一契约 | web | N | 两条路径都触发 `mustResync` 且清位置 | M3.4 | **是** |
 | C-04 | `awaiting_snapshot` 不因重连转 complete | web | N | 断线重连后仍为 `awaiting_snapshot` | M3.4 | **是** |
+| C-05 | 应用成功后位置前进 | web | N | `onEvent` 成功后 `lastSequence == seq` | M3.4 | **是** |
+| C-06 | 乱序完成不越过中洞 | web | N | 空洞未补齐前 `lastSequence` 停在洞前 | M3.4 | **是** |
+| C-07 | 重放与实时同一路径 | web + integration | N | 两条路径都经 `advanceTo`/`onEvent`，语义一致 | M3.4 | **是** |
+| C-08 | 重连不越过未应用事件 | e2e | N | `onEvent` 失败后重连的 `resumeAfter` 仍是已应用水位 | M3.4 | **是** |
+| C-09 | 背压不丢帧 | web | N | 消费端变慢时停止读取而非丢弃帧 | M3.4 | **是** |
+
+> **C-10 未列入**：原拟"控制帧不推进客户端位置"与 `S-03` 是同一断言，已合并计一次（详见 `M3_4_PRECONDITIONS.md` §4）。
 
 ### 10.6 兼容（K）
 

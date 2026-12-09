@@ -25,6 +25,7 @@
 | 1.3 | 2026-12-09 | `b27dd09` | `3b5149c`（未变） | **AUD-18、AUD-19、AUD-20（新增）**；§6.5 问题四的六态机被三维状态机取代；`reserve()` 调用点 8→7 更正 | 第四轮协议复核：读码取证，发现活锁、重复投递、连接内乱序三个新缺陷 |
 | 1.4 | 2026-12-09 | `0b8169a` | `3b5149c`（未变） | **AUD-21（新增）**；方案 D 升格为 ADR-0016；协议文档升到 3.0；撤回 `Welcome.replayed_through`，改用 `ReplayComplete`；测试矩阵 24→34 | 第五轮定稿：方案 D 的 ADR 化、统一序号模型、ReplayComplete 设计 |
 | 1.5 | 2026-12-09 | `bea58fe` | `3b5149c`（未变） | 无新增 AUD；AUD-12 补 §5.6.3 竞态 B；AUD-15 明确**不阻塞** D-13 | 第六轮：J-1…J-5 裁决落实为文档，ADR-0016 转 Accepted，新增 M3.4 前置清单 |
+| 1.6 | 2026-12-09 | `be7cfb5` | `be7cfb5`（未变） | 无新增 AUD；回填 AUD-18 的代码侧状态（D-13-A 已实现序号模型）；条目总数不变 | 第七轮：D-13-A 实施后回填审计记录 |
 
 ### 0.1.1 v1.2 复核的方式与边界
 
@@ -250,6 +251,7 @@ Rust 分项（便于复核，均为实测）：
   2. **原式自身不成立**：487 − 36 = 451 ≠ 444。旧文案里"直接执行"与"跳过"两个数字不是从总数减出来的
 - **修复建议**：改为「离线套件 **501 项**（Rust 307 / Python 111 / Web 73），其中 **465 项直接执行**、36 项因未提供服务端而跳过（Python 10、Web 26）」
 - **校验方法**：Python 与 Web 的跳过原因不同——Python 是 `QUANT_GRPC_ENDPOINT` 未设；Web 是一个测试文件整体跳过 + 单个用例 `it.skip`。README 若写成"因未提供真实引擎而跳过"对 Web 不准确
+- **状态（2026-12-09，D-13-A）**：**已修**。README 改为「511 项（Rust 316 / Python 121 / Web 74），475 项直接执行、36 项跳过」，三项相加自洽，且把此前漏计的 Python 10 项跳过计入总数。
 
 ### AUD-06 · S3 · documentation-only · M3
 
@@ -363,6 +365,7 @@ Rust 分项（便于复核，均为实测）：
 - **为什么现有测试没抓到**：`push_channel.rs:196` 的 `assert!(!welcome.resync_required, "a fresh session needs no resync")` 只在**空** Journal 上验证；它守住了"空环不误报"，但没守住"淘汰后不误报"。
 - **修复建议**：`resume_after == 0` 必须**先于**淘汰判定短路为 `Fresh`，并另用 `history_complete` 表达"你拿到的历史因保留策略而残缺"。见 `JOURNAL_GAP_PROTOCOL.md` §4.3.1–4.3.4。
 - **关联**：`JOURNAL_GAP_PROTOCOL.md` §4.3.2、测试矩阵第 2 项
+- **状态（2026-12-09，D-13-A）**：**代码已修**。`hub.rs` 的 `replay_after` 现在先算 `fresh = resume_after == SEQUENCE_CONTROL`，Fresh 直接跳过淘汰判定；`history_complete` 作为 `Replay::Messages` 的字段返回。回归测试 `f02_eviction_does_not_resync_a_fresh_client` 在 `evicted_before > 0` 的环上断言 Fresh 得到 `Messages { history_complete: false }` 而非 `Unavailable`。**注意**：这只消除了活锁的一半，AUD-18 在"客户端如何消费 `history_complete`"这一侧仍未闭合，归属 D-13-B/D-30，故 D-13 不因此关闭。
 
 ### AUD-19 · S2 · confirmed · 重复投递
 

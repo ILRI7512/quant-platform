@@ -131,6 +131,25 @@ D-29 **未分配**（编号跳过，留待后续按需使用）。
 
 `SparseSequence` 的去留归 D-30 收尾决定，**不在 D-13 范围内**（ADR-0016 R-4）。
 
+### 3ter.4 D-13-A 已完成的部分（2026-12-09，`be7cfb5` 之后的第一个代码提交）
+
+D-13-A（序号模型）已落地，但它**只解开 D-13 的一半**，D-13 仍为 `open`：
+
+| 已满足 | 证据 |
+| --- | --- |
+| 正序号只有一个来源 | `EventJournal::reserve()` 与 `EventJournal::record()` 均已删除 |
+| 控制帧不占序号 | `SEQUENCE_CONTROL = 0`；`Welcome`/`Error`/`Pong`/`Ack`/`GoingAway` 全部携带 0 |
+| 序号稠密 | 保留区间恒为 `evicted_before+1..=last_sequence`，不再有洞 |
+| Fresh 不被误判 | `replay_after` 在淘汰判定**之前**短路 `resume_after == 0`（AUD-18 代码侧） |
+| 两个水位显式化 | `first_available_sequence() == evicted_before + 1`；`Replay::Messages.history_complete` |
+
+**解除条件中仍未满足的部分**（因此不得关闭）：
+
+1. `history_complete` 还没有到达客户端 —— 需要 D-13-B 的 `ReplayComplete` 及配套字段；
+2. `Gap` 仍不存在，`Lagged` 依旧只写 `warn!` 并静默漏帧（D-13-B/C）；
+3. 竞态 B（§3ter.1 末段）未验证，G-07 未实现；
+4. AUD-18 的客户端消费侧（收到 `history_complete == false` 时做什么）属 D-30-A，未实现。
+
 ### 3ter.3 AUD-15 与 D-19 是同一件事
 
 AUD-15（WS 握手只比 `major`）即本表 **D-19**。第五轮确认它**不阻塞 D-13**：
