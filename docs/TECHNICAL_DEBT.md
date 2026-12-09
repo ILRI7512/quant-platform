@@ -98,8 +98,9 @@ ADR-0015 于同日由 Proposed 改 Accepted（`docs/adr/0015-worker-supervision.
 | ID | 摘要 | 严重度 | 优先级 | 归属 | 解除条件 |
 | --- | --- | --- | --- | --- | --- |
 | D-28 | CI 只在 `windows-latest` 运行，`#[cfg(unix)]` 路径无编译与测试证据 | S2 | P1 | M3.4 前 | 至少一个 Linux runner 跑 `cargo test` 与集成子集，或为 unix-only 路径建立独立编译门禁 |
-| D-30 | 客户端重同步契约缺失：位置在应用前推进、无统一 `mustResync`、`SparseSequence` 悬空 | S2 | **P1** | M3.4（**硬性 Blocker**，J-5） | D-30-A/B/C 三项落地并通过 C-01、C-05…C-10 |
+| D-30 | 客户端重同步契约缺失：位置在应用前推进、无统一 `mustResync`、`SparseSequence` 悬空 | S2 | **P1** | M3.4（**硬性 Blocker**，J-5） | D-30-D/A/B/C 四项落地，并通过 C-01、C-05…C-09、C-11…C-26 |
 | D-31 | `GoingAway.retry_after_ms` 是 `uint32`，无法表达"不要重连"；旧构建/第三方将以指数退避无限次重连 | S4 | P3 | 需要时 | D-30 客户端把 `PROTOCOL_ERROR` 定为终态；若要服务端强制终止，需要新增 Proto 字段 |
+| D-32 | **Web 客户端把 `RESYNC_REQUIRED` 当成网络抖动**：`Welcome.resync_required` 仍进 `open`，`GoingAway` 的 `reason` 被忽略，拒绝后继续提交同一失效位置，形成恒定 1 次/秒的无限重握手；`onResync` 全仓零消费者 | **S1** | **P0** | **M3.4 前必须修**（D-13-B 引入的在线缺陷） | D-30-D 落地，C-11…C-26 全绿，且 C-17 在修复前被证明为红 |
 
 D-29 **未分配**（编号跳过，留待后续按需使用）。
 
@@ -125,7 +126,8 @@ D-29 **未分配**（编号跳过，留待后续按需使用）。
 
 | 子项 | 内容 | 依赖 | 门禁 |
 | --- | --- | --- | --- |
-| D-30-A | `last_sequence` 只在应用成功后推进（三水位 + 连续前缀推进） | — | **M3.4 硬性 Blocker** |
+| **D-30-D** | 连接状态机 + 拒绝不重试 + 重同步闸门 + 上层接口（设计见 `docs/D30_CLIENT_RESYNC_DESIGN.md`） | — | **M3.4 前必须**（对应债号 **D-32**） |
+| D-30-A | `last_sequence` 只在应用成功后推进（三水位 + 连续前缀推进） | **D-30-D** | **M3.4 硬性 Blocker** |
 | D-30-B | 三维状态机 + `mustResync` 统一契约 | D-30-A | M3.4 前置 |
 | D-30-C | Gap / ReplayComplete / `resync_required` 三条路径统一 | D-30-B、D-13-B | M3.4 前置 |
 
@@ -240,3 +242,25 @@ AUD-15（WS 握手只比 `major`）即本表 **D-19**。第五轮确认它**不�
 - 不声称任何条目已排期。"M3"指"第一个需要它的里程碑"。
 - 不声称测试套件覆盖了这些条目。D-xx 大多没有测试，因为写它们时没有改代码。
 - 不重开 ADR-0008 的决策。D-04 引用它，不重述、不修订。
+
+### 3ter.6 D-13-B 引入的客户端侧回归（2026-12-09 审查认定）
+
+D-13-B（`65bfe63`）让服务端学会拒绝"不可证明的恢复"，但 Web 客户端没有跟上，
+形成一个**随 D-13-B 一起上线**的缺陷，已登记为 **D-32（S1/P0）**：
+
+| 事实 | 位置 | 后果 |
+| --- | --- | --- |
+| `Welcome.resync_required = true` 仍执行 `setState("open")` | `web/src/api/pushChannel.ts:374` | UI 显示已连接，随后 1 秒后掉回重连，徽章 1Hz 闪烁 |
+| `case "goingAway"` 从不读 `decoded.reason` | `web/src/api/pushChannel.ts:390-398` | 无法区分 `RESYNC_REQUIRED` 与普通重启 |
+| `attempt` 在每次 `Welcome` 被清零 | `web/src/api/pushChannel.ts:355` | 退避永远停在第 1 档，循环恒定 1 次/秒 |
+| `onResync` 全仓无消费者 | `web/src/hooks/usePlatformConnection.ts:96-112` | 业务状态无人清理 |
+| 服务端 `retry_after_ms` 固定 1000 | `crates/engine-server/src/ws/session.rs:838` | 循环节奏确定 |
+
+**触发条件是普通操作**：客户端在离线期间 `subscribe()` 新频道，重连时 `resumeScope`
+变宽，服务端按 v3.2 覆盖判定拒绝 → 进入死循环。
+
+修复方案与 18 项测试矩阵见 `docs/D30_CLIENT_RESYNC_DESIGN.md`（**设计，未实施**）。
+在 D-30-D 落地前，**D-13-B 的"拒绝"语义在 Web 端是不可用的**——服务端正确拒绝了，
+但客户端会把它变成无限重试，且业务状态完全不动。
+
+本轮**只写设计**：没有修改任何生产代码，D-13 / D-30 保持 `open`。

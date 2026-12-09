@@ -68,10 +68,34 @@
 
 1. 收到 `ReplayComplete` 后才把恢复标记为完成（当前 Web 客户端只记日志）。
 2. `history_complete == false` 时**不要**当作错误；只有 `resync_required` 才要求清零重连（D-30）。
+   （**Web 客户端目前尚未实现这一条**，见下方「已知缺陷（D-32）」。）
 3. 重连时携带 `resume_scope`，否则历史永远显示为不完整。
+
+### 已知缺陷（D-32，**未修复**）
+
+Web 客户端（`web/src/api/pushChannel.ts`）针对本版新增的「拒绝恢复」语义**尚未跟进**：
+
+- `Welcome.resync_required = true` 仍被当作连接成功（`setState("open")`，`:374`），
+  心跳照常启动；约 1 秒后 `GoingAway` 把它打回 `reconnecting`。
+- `GoingAway` 的 `reason` 从不读取（`:390-398`），`RESYNC_REQUIRED` 与普通重启
+  走同一条重试路径。
+- 拒绝后 `lastSequence` 不变，重连继续提交**同一个失效位置**；`attempt` 又在每次
+  `Welcome` 被清零（`:355`），退避永远停在第 1 档。
+
+**后果**：恒定 **1 次/秒、永不终止**的重握手循环，服务端每次都正确拒绝，
+客户端每次都重来；页面数据停在旧值，连接徽章 1Hz 闪烁。
+
+**触发条件**（普通操作，非边角）：客户端离线期间 `subscribe()` 了新频道，
+重连时 `resume_scope` 变宽 → 服务端按本版新的覆盖判定拒绝 → 进入循环。
+`resume_after` 被环淘汰时同理。
+
+**影响面**：仅 Web 客户端；服务端行为正确，**不要**为此回退本版服务端改动。
+修复方案与 18 项测试矩阵见 `docs/D30_CLIENT_RESYNC_DESIGN.md`（设计已审查，**未实施**）；
+债号与门禁见 `docs/TECHNICAL_DEBT.md` D-32 与 `docs/M3_4_PRECONDITIONS.md` B-10。
 
 ### 未包含
 
 - `Gap` 帧（`oneof 13` 保留）与 `contains_gap = true` 的生产路径：**未实现**，属 D-13-C。
 - 客户端三水位：**未实现**，属 D-30。
+- Web 客户端重同步闭环：**未实现**，属 D-30-D / 缺陷 D-32（设计已完成）。
 - 实时阶段总线溢出（`Lagged`）的可观测化：**未实现**，仍只写 `warn!` 日志。
