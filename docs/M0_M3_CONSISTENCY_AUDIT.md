@@ -1,28 +1,89 @@
 # M0–M3 全项目历史阶段一致性审计
 
-- 版本：1.0
+- 版本：**1.1**（第二轮复核）
 - 日期：2026-12-09
 - 类型：独立只读审计（架构 → 文档 → 接口 → 代码 → 测试 → CI → 运行行为 → 验收记录）
 - 范围：M0、M1、M2、M3（M3.1–M3.3）
-- 基线：`main` @ `3b5149c2b555795127794824b6860dd15d3b9942`
-- 性质：**只读**。审计过程未修改任何代码、文档、配置，未创建提交，未切换分支，未删除或关闭任何技术债，未进入 M3.4。
+- 代码基准：`3b5149c2b555795127794824b6860dd15d3b9942`（自 v1.0 起未变，本仓库未修改任何代码）
+- 文档基线：`27ac80a`（本报告 v1.0 的归档提交）
+- 性质：**只读**。审计与复核过程未修改任何代码、测试、CI、Proto 或配置，未创建功能提交，未切换分支，未删除或关闭任何技术债，未改变任何 ADR 与阶段验收状态，未进入 M3.4。
 
-> 本文件是审计结论的归档。除本文件自身的创建之外，审计未对仓库做任何改动。
+> 本文件是审计结论的归档。除本文件自身外，审计未对仓库做任何改动。
 > 文档中的"发现"不改变任何已通过阶段的验收结论。
 
 ---
 
-## 0. 审计基线与方法
+## 0. 基线与修订记录
 
-### 0.1 基线
+### 0.1 修订记录
 
-| 项 | 值 |
+| 版本 | 日期 | 修订前提交 | 代码基准 | 修改的 AUD | 修订性质 |
+| --- | --- | --- | --- | --- | --- |
+| 1.0 | 2026-12-09 11:31 | —（初次成文） | `3b5149c` | AUD-01…AUD-14 | 初次审计 |
+| 1.1 | 2026-12-09 | `27ac80a` | `3b5149c`（未变） | AUD-02、AUD-03、AUD-05、AUD-11、**AUD-13（撤回）**、AUD-12（新增 §3 完整设计） | 修正统计与引用错误、撤回误报、补协议级设计 |
+
+**本轮（v1.1）各项修改的证据性质：**
+
+| 修改内容 | 属于 |
 | --- | --- |
-| HEAD | `3b5149c2b555795127794824b6860dd15d3b9942` |
-| 分支状态 | `main...origin/main` 同步，工作树干净 |
-| commit 总数 | 35 |
-| tag | `m2-p0-start`、`m2-lean-audit-checkpoint`（**无 M1/M2 阶段末 tag**） |
-| crate 数 | 6：`bench-harness`、`engine`、`engine-api`、`engine-server`、`proto-gen`、`worker-supervisor` |
+| AUD-05 测试统计重测（Rust/Python/Web 三套现场重跑） | **重新验证** |
+| AUD-03 精确化（区分"六条校验规则"与"六条验收命令"） | **重新验证**（原引用错误） |
+| AUD-11 精确化（两处 sleep，仅一处成立） | **重新验证**（原引用不全） |
+| AUD-13 撤回（`expect` 位于 `#[cfg(test)]`，非生产路径） | **重新验证**（原判定错误） |
+| AUD-02 平台矩阵变更的事实核对 | **重新验证** |
+| AUD-12 的 Gap 契约、`replay_after` 行为表、客户端恢复契约、测试矩阵 | **设计建议**（不含实现） |
+| AUD-12 的现状缺陷描述（pump lag、序号不推进、`resyncRequired` 未被客户端响应） | **重新验证**（读源码确认） |
+
+### 0.2 测试统计（v1.1 现场实测）
+
+三套测试于 **HEAD = `27ac80a`**（代码与 `3b5149c` 相同）现场重跑，结果如下。**本轮未混用任何历史结果。**
+
+| 套件 | Passed | Skipped | Failed | Total | 统计口径 |
+| --- | --- | --- | --- | --- | --- |
+| Rust | 307 | 0 | 0 | 307 | `cargo test --workspace` 全部 `test result:` 行求和（含 `bench-harness` 10、`worker-supervisor` 16、`engine-server` 集成 66；doc-tests 均为 0，不计入） |
+| Python | 111 | 10 | 0 | 121 | `pytest tests -q` 摘要行；10 项因未提供 `QUANT_GRPC_ENDPOINT` 而跳过 |
+| Web | 47 | 26 | 0 | 73 | `vitest run` 摘要行；`Test Files 3 passed \| 1 skipped (4)`，其中一个测试文件整体跳过 |
+| **合计** | **465** | **36** | **0** | **501** | 三套直接相加 |
+
+Rust 分项（便于复核，均为实测）：
+
+| 目标 | 数量 |
+| --- | --- |
+| `quant-engine` lib | 94 |
+| `quant-engine-api` lib | 47 |
+| `quant-engine-server` lib | 74 |
+| `quant-worker-supervisor` lib | 16 |
+| `quant-bench-harness` | 10 |
+| `engine-server` 集成（auth 5 / auth_enforcement 4 / grpc_web 5 / journal_contract 8 / protocol_compat 9 / push_channel 17 / real_process 7 / system_service 6 / tls_e2e 5） | 66 |
+| 合计 | **307** |
+
+### 0.3 本轮执行的验证
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo test --workspace` | 307 passed, 0 failed |
+| `pytest tests -q`（cwd=`python/quant_runtime`） | 111 passed, 10 skipped |
+| `npx vitest run`（cwd=`web`） | 47 passed, 26 skipped |
+| `cargo fmt --all -- --check` | 干净 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 零告警 |
+
+**未执行**：`bash scripts/integration.sh`（需启动真实引擎且耗时较长）。因此该项命令在当前基准上的通过状态仍无本轮证据。
+
+### 0.4 证据等级图例
+
+本报告对每条发现标注且仅标注以下五类之一：
+
+| 等级 | 含义 |
+| --- | --- |
+| `confirmed` | 有直接代码或运行证据确认 |
+| `suspected` | 有迹象但未证伪，不作为缺陷断言 |
+| `documentation-only` | 仅文档与实现/彼此不一致，无运行时后果 |
+| `design recommendation` | 对未来实现的设计建议，当前代码尚无对应行为 |
+| `insufficient evidence` | 当前仓库无法下结论（见 G 节） |
+
+### 0.5 方法
+
+以真实源代码为证据，逐项核对"架构决策 → 设计文档 → 接口规范 → 实际代码 → 自动化测试 → CI 执行 → 实际运行行为 → 阶段验收记录"这条链。不因某阶段已通过人工验收而跳过该阶段。不把推测写成已确认缺陷。
 
 阶段边界 commit：
 
@@ -35,21 +96,7 @@
 | M3.2 | `5ee5e1e` |
 | M3.3 | `84e333f`、`dc97ae3`、`eb2e0bd` |
 
-### 0.2 本轮实际执行的验证
-
-| 命令 | 结果 |
-| --- | --- |
-| `cargo test --workspace` | 307 passed |
-| `pytest python/quant_runtime/tests` | 111 passed, 10 skipped |
-| `npm --prefix web test` | 47 passed, 26 skipped |
-| `cargo fmt --all -- --check` | 干净 |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 零告警 |
-
-**未执行**：`scripts/integration.sh`（需启动真实引擎且耗时较长；按只读约束跳过）。因此该项命令在当前 HEAD 上的通过状态无本轮证据。
-
-### 0.3 方法
-
-以真实源代码为证据，逐项核对"架构决策 → 设计文档 → 接口规范 → 实际代码 → 自动化测试 → CI 执行 → 实际运行行为 → 阶段验收记录"这条链。不因某阶段已通过人工验收而跳过该阶段。不把推测写成已确认缺陷。
+仓库 tag 只有 `m2-p0-start`、`m2-lean-audit-checkpoint`，**无 M1/M2 阶段末 tag**——这是 G 节"历史快照不可整体还原"的直接原因。
 
 ---
 
@@ -63,13 +110,15 @@
 2. **安全边界站得住。** 认证单点在 `engine-api/src/auth.rs`，gRPC 走 tower layer、WS 握手走同一策略，`debug_never_prints_the_token` 有测试；TLS 材料在 bind 前加载，坏证书让启动失败；`Config::validate_exposure` 拒绝非 loopback 且明文。
 3. **错误码的两套数字空间是分离的**，并有 `the_platform_code_never_travels_as_the_status_number` 守着。
 
-**主要风险集中在三个地方，都不是"代码写错了"，而是"证据与实际脱节"：**
+**主要风险集中在三处，都不是"代码写错了"，而是"证据与实际脱节"：**
 
-- **CI 只剩 Windows 一个平台**（AUD-02）。这是最实质性的一条：仓库里存在 `#[cfg(unix)]` 的分支和测试，它们在当今 CI 上根本不参与编译。而删掉 Linux 的那个 commit 自身就在修一个 Windows 绿、Linux 红的 unix-only 回归——即削减动机正确，但削减之后这条风险没有任何登记。
+- **CI 只剩 Windows 一个平台**（AUD-02）。仓库里存在 `#[cfg(unix)]` 的分支和测试，它们在当今 CI 上根本不参与编译。删掉 Linux 的那个 commit 自身就在修一个 Windows 绿、Linux 红的 unix-only 回归——削减动机正确，但削减之后这条风险没有任何登记。
 - **验收报告的"门禁"与"证据"不是同一份清单**（AUD-10）。M3 定义六条验收命令，现场重跑只给了四条。
-- **文档里的计数是手写的**（AUD-03、AUD-05）。规则数写「六条」而代码有七条；README 的测试总数、执行数、跳过数三个数互相算不通。
+- **文档里的计数是手写的**（AUD-03、AUD-05）。配置校验规则写「六条」而代码有七条；README 的测试总数、执行数、跳过数互不相容。
 
-**没有任何一条发现会推翻某个阶段的验收结论。** M0–M3 的既有批准在各自的证据范围内成立。但有两条必须在 M3.4 之前处理（见 F 节）。
+**没有任何一条发现会推翻某个阶段的验收结论。** M0–M3 的既有批准在各自的证据范围内成立。但有一条必须在 M3.4 之前处理：**AUD-12 / D-13**（见 §3 与 F 节）。
+
+**v1.1 的自我修正**：上一版把一条测试代码里的 `.expect(...)` 当成生产 panic 路径（AUD-13），本轮核实后**撤回**；AUD-03 与 AUD-11 的引用范围有误，本轮收窄。
 
 ---
 
@@ -84,6 +133,8 @@
 
 跨阶段：M1→M2 无遗留丢失；M2→M3 的技术债接收完整（D-13/D-19/D-21/D-26 均在 [`TECHNICAL_DEBT.md`](TECHNICAL_DEBT.md) 有归属）；**M2 承诺给 M3 的两项（证书轮换、密钥轮换）在 M3 计划里没有对应任务**（AUD-07）。
 
+发现总数（v1.1）：**13 条有效**（AUD-01…AUD-12、AUD-14）＋ **1 条已撤回**（AUD-13）。等级分布：S2 四条、S3 九条，无 S0/S1。
+
 ---
 
 ## C. 问题登记表
@@ -96,23 +147,54 @@
 - **证据**：根 `Cargo.toml` 有六个成员，文档列三个
 - **冲突**：主架构文档落后三个里程碑，却声明描述当前仓库
 - **修复建议**：状态改为 M3 进行中，补三个 crate 与 `worker-supervisor` 的层级位置
-- **阻塞后续**：否（但 M4 之前必须修，否则新读者会以为进程监管不存在）
+- **阻塞后续**：否（但 M4 之前必须修）
 
 ### AUD-02 · S2 · confirmed · CI
 
-- **文件**：`.github/workflows/ci.yml:29,63,120,163`；`crates/engine-server/src/main.rs:100`；`crates/engine-server/tests/real_process.rs:43`
-- **设计依据**：`eefdda3` 之前是 `ubuntu-latest, windows-latest, macos-latest` matrix
-- **实际实现**：四个 job 全部 `runs-on: windows-latest`；`main.rs:100` 的 SIGTERM 分支与 `real_process.rs:43` 的 `GRACEFUL_TIMEOUT` 都是 `#[cfg(unix)]`，在 Windows 上不编译
+- **文件**：`.github/workflows/ci.yml:29,63,120,163`；`crates/engine-server/src/main.rs:100`；`crates/engine-server/tests/real_process.rs:38`、`:711`
+- **设计依据**：`eefdda3` 之前的平台分配
+- **实际实现**：四个 job 全部 `runs-on: windows-latest`
+- **`eefdda3` 的真实变更**（`git show eefdda3 -- .github/workflows/ci.yml` 核对）：
+  - Rust job：`name: Rust (${{ matrix.os }})` + `matrix.os: [ubuntu-latest, windows-latest, macos-latest]` → 单一 `windows-latest`
+  - Python / Web / End-to-end 三个 job：`runs-on: ubuntu-latest` → `windows-latest`
+  - 即：**改前只有 Rust job 是三平台，另三个是 Linux-only；改后四个全 Windows**
+- **`#[cfg(unix)]` 代码**（`grep -rn "cfg(unix)" crates/` 的完整结果）：
+  - `crates/engine-server/src/main.rs:100` — SIGTERM handler 分支
+  - `crates/engine-server/tests/real_process.rs:38` — `const GRACEFUL_TIMEOUT`
+  - `crates/engine-server/tests/real_process.rs:237` — 优雅退出的用例属性
+  - `crates/engine-server/tests/real_process.rs:711` — 另一处 unix-only 用例
 - **证据**：`eefdda3` 提交正文自证——"The regression test that covered this is `#[cfg(unix)]`, which is why Windows passed on every run while Linux failed on every run."
-- **冲突**：削减平台覆盖是用户明确要求，但削减后"unix 路径零证据"这一事实未登记为技术债或风险
-- **修复建议**：登记为 D-28（见 E 节）；或在 M3.4 之前恢复一个 Linux job 只跑 `cargo test --workspace`
-- **阻塞后续**：**是**。M3.4 起要真实 spawn 子进程，SIGTERM、进程组、`/proc` 语义全是 unix 与 Windows 分叉处
+- **冲突**：削减平台覆盖是用户明确要求，但削减后"unix 路径零编译、零测试证据"这一事实未登记为技术债或风险
+- **修复建议**：见 §4 的最小成本方案；登记为 D-28
+- **阻塞后续**：**是**。M3.4 起要真实 spawn 子进程，SIGTERM、进程组、退出码语义全是 unix 与 Windows 分叉处
 
 ### AUD-03 · S3 · documentation-only · M3
 
-- **文件**：代码 `crates/engine/src/config/workers.rs:34-52`（7 个 `RULE_*`）；文档 `workers.rs:5`、[`ARCHITECTURE.md:379`](ARCHITECTURE.md)、[`M3_ACCEPTANCE.md:96,149,158,163`](M3_ACCEPTANCE.md)、[`M3_IMPLEMENTATION_PLAN.md:387,411`](M3_IMPLEMENTATION_PLAN.md)（均写「六条」）
-- **冲突**：`RULE_CWD` 是 M3.1 复审（`3407232`）新增的第七条，所有计数未同步
-- **修复建议**：统一为「七条」。这类手写计数无任何自动守护（见 E 节 E-3）
+**（v1.1 精确化：上一版把"六条验收命令"误并入本条的引用范围）**
+
+- **实际规则数：七条。** `crates/engine/src/config/workers.rs` 的 `pub const RULE_*`：
+  | 行 | 常量 | 值 |
+  | --- | --- | --- |
+  | 34 | `RULE_NAME` | `name` |
+  | 36 | `RULE_HEARTBEAT_WINDOW` | `heartbeat-window` |
+  | 38 | `RULE_START_TIMEOUT` | `start-timeout` |
+  | 40 | `RULE_COMMAND` | `command` |
+  | 42 | `RULE_RESTART_BOUNDS` | `restart-bounds` |
+  | 44 | `RULE_CREDENTIALS` | `credentials` |
+  | 50 | `RULE_CWD` | `cwd` |
+- **写「六条校验规则」的位置（应改为七条）**：
+  - `crates/engine/src/config/workers.rs:6` — 模块注释 "the six rules that decide whether that description is usable"
+  - [`ARCHITECTURE.md:379`](ARCHITECTURE.md) — "the `[[workers]]` config schema and its six validation rules"
+  - [`M3_ACCEPTANCE.md:96`](M3_ACCEPTANCE.md) — "六条配置校验规则每个至少一正一反两例"
+  - [`M3_ACCEPTANCE.md:149`](M3_ACCEPTANCE.md) — "M3.1（`[[workers]]` 配置 schema 与六条校验规则）"
+  - [`M3_ACCEPTANCE.md:158`](M3_ACCEPTANCE.md) — 表行 "六条校验规则 \| 全部实现"
+  - [`M3_ACCEPTANCE.md:163`](M3_ACCEPTANCE.md) — "六条规则标识符"
+  - [`M3_IMPLEMENTATION_PLAN.md:387`](M3_IMPLEMENTATION_PLAN.md) — M3.1 行 "六条校验规则各有正反用例"
+  - [`M3_IMPLEMENTATION_PLAN.md:411`](M3_IMPLEMENTATION_PLAN.md) — "六条校验规则各有一个通过用例与一个拒绝用例"
+- **不得改动的位置（是"六条验收命令"，不是规则）**：`docs/M3_ACCEPTANCE.md:23`、`:118`、`:487`；`docs/M3_IMPLEMENTATION_PLAN.md:314`、`:394`、`:470`。这些指的是 §3.4 的六条命令，数字正确。
+- **冲突**：`RULE_CWD` 是 M3.1 复审（`3407232`）新增的第七条，所有"规则计数"未同步
+- **修复建议**：仅改上表八处为「七条」；验收命令相关六处保持不动
+- **性质**：这类手写计数无任何自动守护（见 E 节 E-3）
 
 ### AUD-04 · S3 · documentation-only · M0
 
@@ -122,11 +204,16 @@
 
 ### AUD-05 · S3 · documentation-only · M2–M3
 
+**（v1.1 已用现场实测重写）**
+
 - **文件**：[`README.md:109-110`](../README.md)
-- **实际实现**：文档写「487 项（Rust 307 / Python 107 / Web 73），其中 444 项直接执行、36 项跳过」
-- **证据（本轮实测）**：Rust 307、Python **111**、Web **47 passed / 26 skipped**
-- **冲突**：总数应为 491、直接执行 465；且旧数 487−36=451≠444，算式本身也不成立
-- **修复建议**：改为「491 项（Rust 307 / Python 111 / Web 73），其中 465 项直接执行、26 项因未提供真实端点跳过」
+- **文档现值**：「离线套件 **487 项**（Rust 307 / Python 107 / Web 73），其中 **444 项直接执行**、36 项跳过」
+- **v1.1 实测**（见 §0.2）：Rust 307 / Python **111** / Web 73，合计 **501**；passed **465**、skipped **36**、failed **0**
+- **两处错误**：
+  1. Python 数字停在上一次统计（107），实测 111，总数应为 501 而非 487
+  2. **原式自身不成立**：487 − 36 = 451 ≠ 444。旧文案里"直接执行"与"跳过"两个数字不是从总数减出来的
+- **修复建议**：改为「离线套件 **501 项**（Rust 307 / Python 111 / Web 73），其中 **465 项直接执行**、36 项因未提供服务端而跳过（Python 10、Web 26）」
+- **校验方法**：Python 与 Web 的跳过原因不同——Python 是 `QUANT_GRPC_ENDPOINT` 未设；Web 是一个测试文件整体跳过 + 单个用例 `it.skip`。README 若写成"因未提供真实引擎而跳过"对 Web 不准确
 
 ### AUD-06 · S3 · documentation-only · M3
 
@@ -136,60 +223,67 @@
 
 ### AUD-07 · S3 · documentation-only · 跨 M2→M3
 
-- **文件**：[`SECURITY.md:374`](SECURITY.md)（小节标题 "Known gaps in M0"）
-- **冲突**：该节把 "No certificate rotation" 与 "No secret rotation" 归属 **M3**，但 [`M3_IMPLEMENTATION_PLAN.md`](M3_IMPLEMENTATION_PLAN.md) §9 的 M3.1–M3.10 无任何轮换任务
+- **文件**：[`SECURITY.md:374`](SECURITY.md) 小节标题 "Known gaps in M0"；`:381`「No certificate rotation … M3」；`:385`「No secret rotation … M3」
+- **冲突**：该节把证书轮换与密钥轮换归属 **M3**，但 [`M3_IMPLEMENTATION_PLAN.md`](M3_IMPLEMENTATION_PLAN.md) §9 的 M3.1–M3.10 无任何轮换任务
 - **修复建议**：要么在 M3 计划里补两项，要么改归属到 M4 并登记
-- **性质**：这是跨阶段计划冲突——M2 的承诺在 M3 计划里蒸发
+- **性质**：跨阶段计划冲突——M2 的承诺在 M3 计划里蒸发
 
 ### AUD-08 · S3 · confirmed · M3 分层
 
 - **文件**：[`M3_IMPLEMENTATION_PLAN.md:67`](M3_IMPLEMENTATION_PLAN.md)；`crates/worker-supervisor/Cargo.toml`；`crates/engine-api/src/usecases/mod.rs:55`；根 `Cargo.toml:9,22`
 - **设计依据**：计划声明 `engine-server → worker-supervisor → engine-api → engine`
 - **实际实现**：`worker-supervisor` 只依赖 `quant-engine`，不依赖 `quant-engine-api`；`HealthProbe` 在 `engine-api` 里，因此 M3.8 想让 supervisor 成为第二个实现必须先加一条依赖边
-- **更严重的一点**：全仓库除 members 与 `workspace.dependencies` 外，没有任何 crate 依赖 `quant-worker-supervisor`。它被编译、有 16 个测试，但不参与任何运行时路径
+- **更严重的一点**：全仓库除 `members` 与 `workspace.dependencies` 外，没有任何 crate 依赖 `quant-worker-supervisor`。它被编译、有 16 个测试，但不参与任何运行时路径
 - **冲突**：不是缺陷，是"计划的依赖链还没建起来"。当前 crate 是孤儿
-- **修复建议**：在 M3.8 任务书里显式写明"新增 `quant-engine-api` 依赖边"，并把它列为该任务的验收项之一
+- **修复建议**：在 M3.8 任务书里显式写明"新增 `quant-engine-api` 依赖边"，并列为该任务的验收项
 - **阻塞后续**：M3.8 之前不阻塞
 
 ### AUD-09 · S3 · documentation-only · M3
 
-- **文件**：[`M3_IMPLEMENTATION_PLAN.md:74`](M3_IMPLEMENTATION_PLAN.md)「`engine` 与 `engine-api` **一个字符都不改**」
-- **冲突**：同文档 §3.1 与 M3.1 任务本身就是在改 `crates/engine/src/config/workers.rs`（926 行）
-- **修复建议**：把该约束限定为"engine 的领域语义与公开类型不改"，或直接删掉，因为它与自己交付的第一个任务矛盾
+- **文件**：[`M3_IMPLEMENTATION_PLAN.md:74`](M3_IMPLEMENTATION_PLAN.md)「`engine` 与 `engine-api` **一个字符都不改**。若发现必须改，先停下写 ADR。」
+- **冲突**：同文档 §3.1 与 M3.1 任务本身就是在改 `crates/engine/src/config/workers.rs`（926 行），且**没有为此写 ADR**。按该条自己的规则，M3.1 属于"未按约定先写 ADR 就改了 engine"
+- **修复建议**：把约束改为"engine 的领域语义与公开类型不改；config 作为装配层可扩展"，或补一份 ADR 说明 config 归 engine 的理由
+- **性质**：这是本轮唯一一条"未经批准的设计偏移"候选项；考虑到 M3.1 任务书由用户直接授权，更准确的定性是"计划条款未被兑现，而非实现越界"
 
 ### AUD-10 · S2 · confirmed · M3 验收证据
 
 - **文件**：[`M3_ACCEPTANCE.md:107-118`](M3_ACCEPTANCE.md)（§3.4 六条命令）；`:312-317`（现场重跑表四条）
-- **设计依据**：§1 条件 5 要求六条全绿才可判通过
+- **设计依据**：§1 条件 5 与 §3.4 末句「六条全绿是必要条件」
 - **实际实现**：证据表缺 `npm --prefix web test` 与 `bash scripts/integration.sh`
 - **证据**：两处清单直接对不上
-- **冲突**：门禁声明与门禁证据不是同一份清单。这不代表那两条没通过（本轮实测 web 为 47 passed），但报告本身没有证明
+- **冲突**：门禁声明与门禁证据不是同一份清单。这不代表那两条没通过（v1.1 实测 web 为 47 passed），但**报告本身没有证明**
 - **修复建议**：补两条的本轮实测记录，或把 §3.4 缩到实际执行的四条并说明另两条由 CI 承担
 - **阻塞后续**：否
 
 ### AUD-11 · S3 · suspected · 测试时序
 
-- **文件**：`crates/engine-server/tests/journal_contract.rs:160`
-- **实际实现**：`tokio::time::sleep(Duration::from_millis(20))` 作同步屏障，注释自陈 "Yield so the single writer actually records each event before the next is published"
-- **冲突**：一个主题就是"顺序"的测试，用时间假设来保证顺序
-- **判断**：**suspected 而非 confirmed**——20ms 相对本地调度余量充足，未见假绿证据；但它不是同步原语
-- **修复建议**：改为订阅 `EventBus` 的确认信号，或轮询 journal 长度到目标值
+**（v1.1 精确化：上一版只引用了一处 sleep，实际有两处，性质不同）**
 
-### AUD-12 · S2 · confirmed（已知，登记正确，未修）· M3–M4
+- **文件**：`crates/engine-server/tests/journal_contract.rs:160` 与 `:171`
+- **`:160` — 成立**：`for i in 0..5 { publish; sleep(20ms) }`，注释自陈 "Yield so the single writer actually records each event before the next is published; without this the assertion would race the pump."
+  - 该用例的断言对象是"容量为 3 的环最终恰好保留 3 条"。若泵慢于 20 ms，两次发布之间可能被合并处理，淘汰次序就会不同——**用时间假设保住了一个关于顺序的断言**
+  - 另注：[`M3_ACCEPTANCE.md:104`](M3_ACCEPTANCE.md) 自定规则「不得用 sleep 代替同步原语（超过 100 ms 的固定 sleep 视为不合格）」。20 ms 未越过 100 ms 门槛，但"用 sleep 代替同步原语"这半句是被违反的
+- **`:171` — 不成立，属正确写法**：`while Instant::now() < deadline { if journal.len() == 3 { break } sleep(20ms) }` —— 有 5 s 截止与显式失败信息的有界轮询，不是固定等待
+- **判断**：`:160` 为 **suspected**（未见假绿证据，20 ms 余量在本地充足）；`:171` 从发现清单中移除
+- **修复建议**：把 `:160` 改为发布后轮询 `journal.len()` 达到目标值再发下一条
 
-- **文件**：`crates/engine-server/src/ws/pump.rs:44-49`；`crates/engine-server/src/ws/hub.rs:196-215`；[`TECHNICAL_DEBT.md:40`](TECHNICAL_DEBT.md)（D-13，P1，open）
-- **实际实现**：`BusError::Lagged` 时只 `warn!(skipped, ...)`；被跳事件从未入 journal，序号由 journal 自增，因此 `replay_after` 只比 `resume_after`/`epoch`/`evicted_before`，无法发现内容空洞
-- **冲突**：重连客户端会收到连续序号却缺事件——"序号连续"被当作"内容完整"用了
-- **修复建议**：R-10 已定"M3.4 之前必须关"。最小修法是 lag 时打断序号（跳号并在 journal 记一条 gap 标记），而不是静默跳过
-- **阻塞后续**：**是**，且是 R-10 明写的硬前置
+### AUD-12 · S2 · confirmed（现状缺陷）+ design recommendation（修复设计）· M3–M4
 
-### AUD-13 · S3 · confirmed · 异常处理
+现状缺陷与协议级修复设计见 **§3 整节**。要点：
 
-- **文件**：`crates/engine/src/error.rs:206,215`
-- **实际实现**：`.expect("build.rs must inject QUANT_GIT_SHA")` / `.expect("build.rs must inject QUANT_BUILD_TIME")`
-- **冲突**：缺构建元数据时是 panic，不走错误路径
-- **判断**：可接受（构建脚本必然运行），但属于"未处理异常"清单里应当被记录的一条
-- **修复建议**：改为编译期失败，或退化为 `unknown`
+- `crates/engine-server/src/ws/pump.rs:44-49` 在 `BusError::Lagged` 时只 `warn!`，**不推进也不记录**
+- 因此丢失事件既不进 journal，也不占用序号——序号保持连续，无空洞可检测
+- `replay_after` 只依据 `last_sequence` / `epoch` / `evicted_before` 判定，三者在丢失期间均未变化 → 误判为可完整恢复
+- 「Gap 后无新事件」时 `resume_after == last_sequence` → **错误返回 `UpToDate`**
+- 已登记为 [`TECHNICAL_DEBT.md:40`](TECHNICAL_DEBT.md) D-13（P1，open），R-10 明确"M3.4 之前必须关"
+
+### AUD-13 · 已撤回 · v1.1
+
+**上一版把 `crates/engine/src/error.rs:206,215` 的 `.expect("build.rs must inject QUANT_GIT_SHA")` / `.expect("build.rs must inject QUANT_BUILD_TIME")` 判为生产 panic 路径，这是误判。**
+
+- `crates/engine/src/error.rs:196` 起是 `#[cfg(test)] mod tests`，`:197` 是 `mod tests {`。这两个 `expect` 位于测试内，紧跟其后的 `assert!(!sha.is_empty(), ...)` 也证明它是断言构建元数据被注入，而非生产错误路径
+- 生产代码中不存在同类 `expect`
+- **结论**：本条撤回，不计入发现总数，也不再出现在 F、E 两节
 
 ### AUD-14 · S3 · documentation-only · M0
 
@@ -200,20 +294,293 @@
 
 ---
 
+## 3. AUD-12 协议级修复设计
+
+> 本节全部为设计建议。**不含任何实现**，本轮不修改代码、proto 或测试。
+
+### 3.1 问题模型
+
+#### 3.1.1 `BusError::Lagged` 的触发条件
+
+`pump.rs:38` 用 `app.events().subscribe()` 拿到 `tokio::sync::broadcast::Receiver`。broadcast 是固定容量的环形缓冲；接收者落后超过容量时，`recv()` 返回 `Err(Lagged { skipped })`，其中 `skipped` 是被覆盖掉的条数。
+
+触发条件因此有三个，缺一不可：环满、某接收者在该环上落后超过容量、且后续仍有发布。生产上对应"泵任务被调度延迟/阻塞一段时间"。
+
+#### 3.1.2 丢失的事件为什么没有进入 Journal
+
+`pump.rs:41-49` 只在 `Ok(event)` 分支调用 `record_and_publish`（`:65-76`），后者调用 `journal.push(...)`。`Lagged` 分支（`:44-49`）只写了 `warn!`，**没有任何 journal 调用**。
+
+所以被覆盖的事件从未经过 `push()`，从未入环，也从未被任何人观察到内容。
+
+#### 3.1.3 Journal 序号为什么仍可能连续
+
+`hub.rs:109` 是 `self.last_sequence = self.last_sequence.saturating_add(1)`，即序号在**`push()` 内部**、由"被记录成功的帧"驱动。
+
+于是序号的语义是**"已记录帧的计数"**，不是"事件计数"。丢失的 N 个事件根本没走到 `push()`，序号自然一个都不涨——下一条成功记录的事件直接拿到 `last+1`。
+
+**这一点比"会跳号"更糟**：不是"客户端看到跳号可以推断丢失"，而是"编号上完全无痕"。
+
+#### 3.1.4 `replay_after()` 为什么可能误判为可完整恢复
+
+`hub.rs:195-237` 的判定只看四个量：`epoch`、`resume_after`、`last_sequence`、`evicted_before`。丢失期间四个量全都未变，于是：
+
+- `resume_after > last_sequence`？否
+- `resume_after == last_sequence`？**是 → 提前返回 `UpToDate`**（此分支在 `:216`，早于任何淘汰判定）
+- `resume_after < evicted_before`？否（没有淘汰）
+- 否则 → `Messages(entries.filter(seq > resume_after))`
+
+在"丢失后仍有新事件"的情形下，返回的是从 `last+1` 开始的连续帧，客户端得到的序号恰好接续它自己的位置——**看起来完美可恢复**。
+
+#### 3.1.5 客户端为什么可能收到"已最新"但数据不完整
+
+两条独立路径：
+
+1. **`UpToDate` 路径**：丢失后没有任何新事件发布时，`last_sequence` 停留在丢失前的值，客户端重连带 `resume_after == last_sequence`，`:216` 直接返回 `UpToDate`。
+2. **`Messages` 空集路径**：若存在按频道过滤（`:192-193` 的 `keep`），`Messages` 可能为空数组；`session.rs:333-336` 把空数组当作 `(false, 0, vec![])`，`resync_required=false`。**契约上"空 Messages"与"真的没有遗漏"不可区分。**
+
+#### 3.1.6 四类"缺失"必须分开
+
+| 类别 | 触发 | 是否可检测 | 现状处理 |
+| --- | --- | --- | --- |
+| **① EventBus 丢失** | pump 收到 `Lagged` | **不可检测** | 仅 `warn!`，无任何协议信号（**AUD-12 本体**） |
+| **② Journal 淘汰** | 环容量不足，挤出旧条目 | 可检测 | `evicted_before` 水位 → `Unavailable{oldest}`（`hub.rs:223-227`） |
+| **③ 客户端断线期间的事件缺失** | 客户端离线 | 可检测 | 泵持续记录，重连靠 `replay_after` 补齐（`pump.rs:11-15` 的设计意图） |
+| **④ Epoch 变化** | 进程重启 | 可检测 | `hub.rs:201-208` → `Unavailable{oldest:0}` |
+
+另有一类**不是丢失**的编号空洞：`hub.rs:130-133` 的 `reserve()` 为每连接控制帧（Welcome / Ack / Pong）分配序号但不入环。这类空洞只出现在该连接自己的流上，客户端必然已收到，**不需要也不应该**被当成 gap。
+
+**结论：① 是唯一既不检测也不上报的类别，且它会伪装成"完整"。**
+
+### 3.2 Gap 契约方案对比
+
+#### 方案 A：编号跳号
+
+`Lagged{skipped}` 时把 `last_sequence` 推进 `skipped`，但不记录任何条目。
+
+| 维度 | 评价 |
+| --- | --- |
+| 数据完整性保证 | 弱。仅"编号有洞"这一线索，且依赖客户端主动校验连续性 |
+| 序号语义 | 从"已记录帧计数"变为"事件计数"；与 `reserve()` 的控制帧编号混在同一空间，语义更复杂 |
+| 重放兼容性 | 不可靠。`entries` 里仍是从 `last+1` 开始的条目，`filter(seq > resume_after)` 返回的帧序号不接续，但服务端**仍返回 `Messages` 且 `resync_required=false`** |
+| 客户端改动 | 必须新增连续性校验；当前 `pushChannel.ts` 无此校验 |
+| 单写者约束 | 仍需 `&mut`，可满足 |
+| 存储开销 | 0 |
+| 失败恢复能力 | 无。不能自愈，只能整体重同步 |
+| 协议向后兼容性 | 破坏"序号连续"这一既有隐含契约，旧客户端静默漏数据 |
+
+**额外致命点**：丢失后若无新事件，`last_sequence` 被推进后 `resume_after < last_sequence`，`Messages` 过滤结果为空数组 → `resync_required=false`。**A 方案单独使用仍然产生"空集即完整"的假象。** 这正是"简单跳号不足以解决问题"的实证。
+
+#### 方案 B：显式 Gap 记录（journaled gap frame）
+
+`Lagged{skipped}` 时，在单个临界区内：`from = last+1`，`last += skipped`，`to = last`，并向环里推入一个 **Gap 帧**，其 `sequence = to`，载荷含 `{from_sequence, to_sequence, lost_count, reason}`。
+
+| 维度 | 评价 |
+| --- | --- |
+| 数据完整性保证 | 强。丢失范围被显式表述，服务端与客户端都能判定 |
+| 序号语义 | 保持"已记录帧计数"不变——Gap 帧本身是一条被记录的帧，占 `to`。**编号仍然连续**，不破坏既有契约 |
+| 重放兼容性 | 优。Gap 帧就在环里，`replay_after` 无需额外索引即可把它交给客户端；被淘汰后由 `evicted_before` 兜底 |
+| 客户端改动 | 新增一种 `body` 分支；未知类型降级为重同步 |
+| 单写者约束 | 完全满足——只有泵能看到 `Lagged` |
+| 存储开销 | 每条 Gap 一帧，O(1) |
+| 失败恢复能力 | 可定位、可审计、可指示重同步 |
+| 协议向后兼容性 | `server_message.Body` 是 oneof，新增变体属加法；**需协议 minor 版本提升**，且客户端必须把"未知 body"当重同步而非忽略 |
+
+#### 方案 C：连续性水位（不可恢复标记）
+
+维护 `gap_watermark`，凡是 `resume_after < gap_watermark` 一律 `Unavailable`。
+
+| 维度 | 评价 |
+| --- | --- |
+| 数据完整性保证 | 中。只能回答"能不能完整恢复"，不告诉丢了什么 |
+| 序号语义 | 不变 |
+| 重放兼容性 | 过度保守：任何早于最近 gap 的位置都被判不可恢复，哪怕它只差几个正常事件 |
+| 客户端改动 | 0（复用 `resync_required`） |
+| 单写者约束 | 满足 |
+| 存储开销 | O(1) |
+| 失败恢复能力 | 可恢复但信息不足，无法审计"丢了多少、什么范围" |
+| 协议向后兼容性 | 完全兼容 |
+
+#### 推荐：B，并把 C 降级为可选只读摘要
+
+**理由：**
+
+1. **B 修好了"空集即完整"**——Gap 帧本身在环里，`Messages` 不再为空，`resync_required` 可以如实置位。
+2. **B 保持编号连续**，因此不破坏任何既有客户端契约，也不需要客户端新增连续性校验（A 的强制要求）。
+3. **B 让 `UpToDate` 分支自然失效**：丢失后 `last_sequence` 已被推进到 `to`，客户端带着旧位置重连时 `resume_after < to`，`:216` 的 `UpToDate` 分支不会被命中。
+4. **B 的可审计性**是 C 给不出的：`lost_count` 与 `from/to` 可进日志与指标。
+5. **C 仍有价值但降级**：无需单独维护 `gap_watermark`——把"环里最老的 Gap 帧"读出来就是水位；若嫌扫描昂贵，可缓存 `last_gap_to` 作为 O(1) 快路径。
+
+**关于"是否允许 coalesce"**：不合并已发布的帧（已推送的内容不可改写）。多次 `Lagged` 各产生一帧；后一帧的 `from` 自然等于前一帧的 `to + 1`。若泵长期落后，Gap 帧本身会挤占环容量——这是正确的压力信号，不应掩盖。
+
+### 3.3 `replay_after()` 行为契约
+
+下表为**契约定义**（当前实现只满足第 1、3、5、6、10、11 行）。
+
+记 `p = resume_after`，`L = last_sequence`，`E = evicted_before`，`G = 环内最早未越过的 Gap 区间 [f,t]`。
+
+| # | 情形 | 条件 | 返回值 | 客户端动作 |
+| --- | --- | --- | --- | --- |
+| 1 | 正常连续 | `E ≤ p < L`，中间无 Gap | `Messages(非空)` | 顺序应用 |
+| 2 | EventBus 丢失，恢复点在 Gap 之前 | `p < f ≤ t` | `Messages` 以 Gap 帧开头 | **必须重同步** |
+| 3 | 恢复点在 Gap 范围内 | `f ≤ p < t` | `Messages` 含该 Gap 帧（因 `t > p`） | **必须重同步** |
+| 4 | 恢复点在 Gap 之后 | `p ≥ t` 且后续无 Gap | `Messages` 或 `UpToDate` | 正常应用 |
+| 5 | Journal 淘汰导致不可用 | `p < E` | `Unavailable{oldest}` | 重同步 |
+| 6 | Epoch 不一致（含缺 epoch） | `p > 0 && epoch ≠ E` | `Unavailable{oldest:0}` | 重同步 |
+| 7 | **Gap 后暂无新事件** | `p < t == L` | `Messages([Gap])` | **必须重同步**（不得 `UpToDate`） |
+| 8 | 连续多个 Gap | `p` 早于两个 Gap | `Messages` 含多个 Gap 帧，按序号递增 | 取第一个即重同步 |
+| 9 | Gap 与淘汰交叉 | `p < E` 且存在 Gap | `Unavailable`（淘汰优先，因其时间上更早） | 重同步 |
+| 10 | 已越过一切 Gap 且无新事件 | `p == L` | `UpToDate` | 无动作 |
+| 11 | 位置超出本进程已发行范围 | `p > L` | `Unavailable{oldest:0}` | 重同步 |
+
+**对"没有新事件时是否可能错误返回 `UpToDate`"的直接回答：**
+
+- **当前实现：会。** `hub.rs:216-218` 的 `resume_after == last_sequence → UpToDate` 位于所有 gap 判定之前，而 `Lagged` 分支（`pump.rs:44-49`）不推进 `last_sequence`，于是丢失后该分支恰好成立。
+- **采用 B 之后：不会。** 丢失会把 `last_sequence` 推进到 `to`，客户端带旧位置重连必然 `p < L`，直接跳过 `:216` 分支，落入第 7 行。
+
+**对"空 Messages 与真的没有遗漏不可区分"的回答**：B 之后仍然存在 `Messages(vec![])` 的可能（`keep` 过滤把全部命中项滤掉）。契约上必须把它定义成"**本订阅频道无新增**"，而**不是**"无遗漏"；遗漏由 Gap 帧表述。这条必须写进 `events.proto` 注释与客户端实现。
+
+### 3.4 客户端恢复契约
+
+**现状（v1.1 实测，`web/src/api/pushChannel.ts`）**：
+
+- `:357-367` —— 只在 **epoch 变化**时 `this.lastSequence = 0n` 并调用 `options.onResync?.(decoded.epoch)`
+- `:375` —— `decoded.resyncRequired` **只用于拼日志字符串**，不改变任何状态
+- 因此：**服务端在 `session.rs:337-346` 置 `resync_required=true` 时，客户端不会清空缓存、不会通知消费者**，只是打一行日志然后接着用旧 `lastSequence` 应用后续帧
+
+这是与 AUD-12 同源的**客户端侧 confirmed 缺陷**，且它独立存在：即使服务端把 Gap 修对，当前客户端也不会响应。
+
+**目标契约：**
+
+| 要求 | 设计 |
+| --- | --- |
+| 收到 Gap 或不可恢复结果时停止应用增量 | 立即置 `resyncRequired=true`，后续帧暂存丢弃（不应用），直到重同步完成 |
+| 清除或标记本地同步状态 | `lastSequence = 0n`；事件缓存标记 `incomplete`；向 UI 暴露 `resyncRequired` |
+| 如何发起完整快照同步 | **设计缺口**：当前 proto 只有 `GetVersion` / `Negotiate` / `GetHealth` / `Ping` / `Echo` / `StreamHealth`，**没有任何快照 RPC**（`proto/quant/v1/system.proto:101-111` 已核对）。建议在后续阶段新增 `GetEventSnapshot`，本轮不设计其字段 |
+| 防止旧事件覆盖新快照 | 以 `epoch + connectionId` 作为代际标记；跨代际的帧一律丢弃 |
+| 恢复增量订阅 | 以新连接的 `Welcome.sequence` 为新起点 |
+| 避免重复应用 | 只接受 `sequence > lastSequence`；Gap 帧自身的序号计入已消费 |
+
+**必须如实声明**：由于不存在快照同步，当前"重同步"只能做到"清空本地并从此之后重来"，**重同步窗口内发生的事件会被永久丢弃且不被告知**。这是**设计缺口**，不得假设已有机制填补。
+
+### 3.5 单写者与并发安全
+
+**现状核实**：编号分配并非严格单写者。
+
+- `push()`（记录帧）由泵调用：`pump.rs:72`
+- `reserve()`（控制帧占号，不入环）由会话调用：`session.rs:360`（Welcome），Ack / Pong 同理
+- 两者都要 `&mut EventJournal`，由 `SharedJournal` 的互斥锁串行化
+
+因此准确表述是：**"journal 内容单写者 + 编号受控预留者"**。设计必须建立在这个事实上。
+
+| 约束 | 设计 |
+| --- | --- |
+| Gap 由谁创建 | **只能由泵**——它是唯一观察 `BusError::Lagged` 的地方（`pump.rs:44`） |
+| Gap 与正常事件如何排序 | 同一 `&mut` 临界区内完成"推进 `last_sequence` + 入环"，与 `push()` 天然互斥有序 |
+| 是否允许其他组件分配序号 | 只有 `reserve()` 允许，且仅限每连接控制帧；**禁止**任何组件用 `reserve()` 伪造或跳过事件 |
+| 连续性状态如何原子更新 | `from` / `to` / 入环三件事必须在同一临界区；不得分两次加锁 |
+| 多次 Lagged 如何合并 | 不合并已发布帧；每次 `Lagged` 各出一帧，`from` 自动接续前一帧的 `to + 1` |
+| Gap 记录自身是否可能被淘汰 | 可能。淘汰后由 `evicted_before ≥ to` 兜底为 `Unavailable`，语义仍然正确（但丢失范围的信息随帧消失） |
+
+### 3.6 测试设计矩阵
+
+下表为设计建议，**本轮不新增任何测试**。
+
+| # | 用例 | 前置状态 | 操作 | 预期结果 |
+| --- | --- | --- | --- | --- |
+| T1 | Lagged 后后续事件不得被误判为完整历史 | 环容量小，泵订阅后不消费 | 触发 `Lagged{skipped:5}`，随后发布 1 条事件 | `replay_after(p_before_gap)` 返回的帧序列含 Gap 帧；`resync_required` 为 true 或首帧即 Gap |
+| T2 | Gap 前的恢复点必须发现 Gap | 同上，客户端位置 `p < f` | `replay_after(p)` | 首帧为 Gap，且 `from = p+1`、`lost_count == skipped` |
+| T3 | Gap 范围内的恢复点必须要求重同步 | 客户端位置 `f ≤ p < t` | `replay_after(p)` | 返回含 Gap 帧；不得返回 `UpToDate` |
+| T4 | Gap 之后的恢复点可恢复 | 客户端位置 `p ≥ t` | `replay_after(p)` | 返回正常 `Messages`，不含该 Gap 帧 |
+| T5 | **Gap 后无新事件不得返回 `UpToDate`** | 触发 `Lagged` 后不发布任何事件 | `replay_after(p_before_gap)` | 返回 `Messages([Gap])`；**断言不是 `UpToDate`** |
+| T6 | 多个 Gap 行为正确 | 连续触发两次 `Lagged` | `replay_after(p_before_both)` | 两个 Gap 帧按序号递增；`from₂ == to₁ + 1` |
+| T7 | Gap 与淘汰边界交叉 | 环满 + `Lagged` + 继续发布直至淘汰 Gap 帧 | `replay_after(p)` | 返回 `Unavailable{oldest}` |
+| T8 | Epoch 变化 | 新建 journal（新 epoch） | 用旧 epoch 的 `p` 请求 | `Unavailable{oldest:0}` |
+| T9 | 实时推送与断线重连结果一致 | 一个活跃会话 + 一个断线会话同时经历同一 `Lagged` | 分别收集帧序列 | 两者看到的 Gap 帧 `from/to/lost_count` 完全一致 |
+| T10 | 序号单调性与单写者约束 | 并发：泵发布 + 会话 `reserve()` | 收齐所有帧 | 序号严格递增；无重复；Gap 帧不破坏单调性 |
+| T11 | 空 Messages 不等于完整 | `keep` 过滤掉全部命中项 | `replay_after(p)` | 返回 `Messages([])`；文档与实现都明确它表示"本频道无新增"，不是"无遗漏" |
+
+**另需一条守护性测试**（对应 E-3 的系统性建议）：断言 `RULE_*` 常量个数与文档中声明的规则条数相等，防止计数再次漂移。
+
+---
+
+## 4. AUD-02：CI 平台覆盖建议
+
+> 只提方案，不改 Workflow。
+
+### 4.1 现状核对
+
+- 四个 job 全部 `windows-latest`（`ci.yml:29,63,120,163`）
+- `eefdda3` 的真实变更：Rust job 从 `matrix.os: [ubuntu-latest, windows-latest, macos-latest]` 降为单 `windows-latest`；Python / Web / End-to-end 三个 job 从 `ubuntu-latest` 改为 `windows-latest`
+- 全仓 `#[cfg(unix)]` 共 4 处（`main.rs:100`、`real_process.rs:38,237,711`），在 Windows 上**不参与编译**
+- M3.4 起要真实 spawn 子进程：信号（SIGTERM/Ctrl+C）、进程组、`wait` 语义、退出码约定、孤儿进程回收——每一项在 unix 与 Windows 上行为都不同
+
+### 4.2 最小成本方案
+
+**保留 Windows 现有四个 job 不动**，新增**一个** Linux job：
+
+| 项 | 建议 |
+| --- | --- |
+| Job 名 | `rust-linux` |
+| `runs-on` | `ubuntu-latest` |
+| 步骤 | checkout → 安装 Rust → **显式安装 protobuf 工具链** → `cargo test --workspace` |
+| 不做什么 | 不跑 fmt（平台无关，Windows 已覆盖）、不跑 clippy（同上）、不跑 Python/Web/E2E（与平台无关） |
+| 预计成本 | 单次约 5–7 分钟；仅 `Cargo.lock` 变化或 Rust 路径变更时才可能失败 |
+| 为何要显式装 protoc | 不能依赖 runner 镜像预置；用 `apt-get install -y protobuf-compiler` 或 setup-protoc action，与 Web job 的 `Install protobuf toolchain` 步骤保持同一依赖假设 |
+
+### 4.3 是否需要 macOS
+
+**不必。** 全仓没有任何 `cfg(target_os = "macos")` 分支（`grep -rn "cfg(target_os" crates/` 零命中），也没有 macOS 专有 API。需要区分的只有 unix 与 Windows 两个族，Linux 覆盖前者。恢复 macOS 只增加成本、不增加证据。
+
+### 4.4 Unix 特有测试必须在哪个平台执行
+
+| 测试 | 位置 | 必须在 |
+| --- | --- | --- |
+| SIGTERM 优雅退出（`GRACEFUL_TIMEOUT` 路径） | `real_process.rs:237` | **Linux**（或任意 unix） |
+| 信号不可用时的降级行为 | `real_process.rs:711` | **Linux** |
+| 引擎的 SIGTERM handler | `main.rs:100` | 编译期即需要 unix |
+| `tls_e2e` / `push_channel` / `journal_contract` | 对应 `tests/*.rs` | 双平台皆可（无 cfg 分支），Linux 上跑一遍等于免费回归 |
+
+### 4.5 与 M3.4 的关系
+
+若决定**不**恢复 Linux job，则 M3.4 任务书必须显式写明：unix 路径在当前 CI 下无证据，并在验收时说明如何补测（例如在 Linux 容器内手工执行 `cargo test --workspace` 并附记录）。**"默认 Windows 绿即通过"是不能接受的替代。**
+
+---
+
+## 5. 其它发现的复核结果
+
+| 编号 | v1.0 判定 | v1.1 复核 | 说明 |
+| --- | --- | --- | --- |
+| AUD-01 | 成立 | **仍成立** | `ARCHITECTURE.md:3` 仍为 M0；crate 清单仍缺三个 |
+| AUD-02 | 成立 | **仍成立，且事实更精确** | 三个 job 原来就是 ubuntu-only，不止 Rust job 变化 |
+| AUD-03 | 成立 | **成立但引用需收窄** | 规则计数 8 处需改；"六条验收命令"6 处不得改 |
+| AUD-04 | 成立 | **仍成立** | `M0_ACCEPTANCE.md:5` 未变 |
+| AUD-05 | 成立 | **已用实测重写** | Python 107→111；总数 487→501；原算式 487−36≠444 |
+| AUD-06 | 成立 | **仍成立** | `TECHNICAL_DEBT.md:48` 仍为 open |
+| AUD-07 | 成立 | **仍成立** | `SECURITY.md:381,385` 仍指 M3，M3 计划仍无轮换任务 |
+| AUD-08 | 成立 | **仍成立** | `worker-supervisor` 仍只依赖 `quant-engine` |
+| AUD-09 | 成立 | **仍成立，定性更准** | 该条自带"须先写 ADR"，M3.1 未写 ADR 即改了 engine |
+| AUD-10 | 成立 | **仍成立** | 六条 vs 四条的证据差依旧 |
+| AUD-11 | 成立 | **收窄** | 仅 `:160` 成立；`:171` 是有界轮询，移出清单 |
+| AUD-12 | 成立 | **成立，并新增 §3 完整设计** | 另发现客户端不响应 `resyncRequired`（3.4） |
+| AUD-13 | 成立 | **撤回（误报）** | 位于 `#[cfg(test)]`，非生产路径 |
+| AUD-14 | 成立 | **仍成立** | `DATA_SCHEMA.md:3` 未变 |
+
+---
+
 ## D. 关键链路追踪表
 
 | 链路 | 实现位置 | 测试位置 | 有效性判断 |
 | --- | --- | --- | --- |
-| 请求与响应 | proto `SystemService` 6 RPC → `engine-server/src/grpc/service.rs` → `engine-api` usecases → `engine` | `engine-server/tests/*.rs`（76 个集成测试） | **有效**。真实 socket，不是 mock |
+| 请求与响应 | proto `SystemService` 6 RPC → `engine-server/src/grpc/service.rs` → `engine-api` usecases → `engine` | `engine-server/tests/*.rs`（66 个集成测试） | **有效**。真实 socket，不是 mock |
 | 身份认证 | `engine-api/src/auth.rs`；gRPC tower layer；WS 走 `Sec-WebSocket-Protocol` | `auth_enforcement.rs` 枚举全部 RPC；`debug_never_prints_the_token` | **有效且防回归**。加 RPC 不保护会双测同时失败 |
-| WebSocket 推送 | `ws/hub.rs`（事件日志）+ `ws/mod.rs:74` `FrameBus` | `push_channel.rs`（含 1200ms 冻结标签页模拟） | **有效**，但背压空洞见 AUD-12 |
-| 事件 Journal | `ws/pump.rs` 单写者 | `journal_contract.rs` | **部分有效**——`journal_contract.rs:160` 的 20ms sleep 是时序假设 |
-| HealthSnapshot | `engine` 值对象；`HealthProbe` 在 `engine-api/src/usecases/mod.rs:55`；`CoreOnlyProbe` 是唯一生产实现 | `app.rs` 内 `Degraded` 测试替身 | **有效但只覆盖核心引擎**。worker 上报不存在（M3.8） |
+| WebSocket 推送 | `ws/hub.rs`（事件日志）+ `ws/mod.rs:74` `FrameBus` | `push_channel.rs`（17 例，含 1200ms 冻结标签页模拟） | **有效**，但背压空洞见 AUD-12 |
+| 事件 Journal | `ws/pump.rs` 单写者；`hub.rs:104-123` `push` / `:130-133` `reserve` | `journal_contract.rs`（8 例） | **部分有效**——`:160` 的 20ms 是时序假设；且无用例覆盖 `Lagged` |
+| HealthSnapshot | `engine` 值对象；`HealthProbe` 在 `engine-api/src/usecases/mod.rs:55`；`CoreOnlyProbe` 是唯一生产实现（`usecases/mod.rs:133`） | `app.rs:77` 内 `Degraded` 测试替身 | **有效但只覆盖核心引擎**。worker 上报不存在（M3.8） |
 | Python Runtime | `quant_runtime/client.py`（7 处 metadata 注入）；`worker.py` 行读取 | `test_auth.py`、`test_transport.py`、`test_worker.py` | **有效**。`test_worker.py` 的门控超时会在 `__exit__` 抛错，不静默通过 |
 | Worker 生命周期 | `worker-supervisor/src/state.rs`（8 变体状态机 + `report()`） | 16 个 lib 测试（纯映射） | **只到状态机**。spawn/握手/心跳/停止全未实现，且 crate 无依赖者 |
 | 配置加载 | `engine/src/config/mod.rs` + `config/workers.rs`（7 规则） | `config/workers.rs` 内 36 个测试 | **有效**。含相对路径正反用例、凭据不泄漏断言 |
-| 错误处理 | 平台 `ErrorCode` 与 gRPC 状态码分离；`the_platform_code_never_travels_as_the_status_number` | `engine-server` 错误映射测试 | **有效**。这是 M2 复检修出的真实碰撞（`6` 既 `RISK_REJECTED` 又 `ALREADY_EXISTS`） |
-| CI | `.github/workflows/ci.yml` 四 job（rust / python / web / end-to-end） | 端到端 job 调 `scripts/integration.ps1:103-112,127-131,222-226` 起真实引擎跑 `live.test.ts` | **部分有效**。覆盖真实，但只有 Windows 一个平台；且 web job 尾部注释误称自己验证了浏览器传输——真正跑 live 的是 end-to-end job |
+| 错误处理 | 平台 `ErrorCode` 与 gRPC 状态码分离；`the_platform_code_never_travels_as_the_status_number` | `engine-server` 错误映射测试 | **有效**。M2 复检修出的真实碰撞（`6` 既 `RISK_REJECTED` 又 `ALREADY_EXISTS`） |
+| CI | `.github/workflows/ci.yml` 四 job（rust / python / web / end-to-end），全 Windows | 端到端 job 调 `scripts/integration.ps1:103-112,127-131,222-226` 起真实引擎跑 `live.test.ts` | **部分有效**。覆盖真实，但只有 Windows 一个平台；web job 尾部注释误称自己验证了浏览器传输——真正跑 live 的是 end-to-end job |
 
 ---
 
@@ -221,12 +588,15 @@
 
 只列**现有 [`TECHNICAL_DEBT.md`](TECHNICAL_DEBT.md) 没登记**的。
 
-- **D-28（S2）· CI 平台覆盖削减未记账**：四 job 全部 `windows-latest`，`#[cfg(unix)]` 代码与测试在其他平台上永不编译。M3.4 起子进程生命周期（SIGTERM、进程组、退出码语义）正是平台分叉最剧烈处。建议在 M3.4 任务书里列为前置，或恢复一个只跑 `cargo test --workspace` 的 Linux job。
-- **D-29（S3）· `worker-supervisor` 是孤儿 crate**：无任何 crate 依赖它，`HealthProbe` 在 `engine-api` 而它不依赖 `engine-api`。M3.8 需新增依赖边，应写进任务书而非留待发现。
-- **E-3（S2，系统性）· 文档计数无自动守护**：M2 已因同类问题吃过一次亏（[`API_SPEC.md`](API_SPEC.md) 错误表停在 8 项），M3 又重复（规则数六/七、测试总数 487/491）。建议加一个 grep 级 CI 校验：从 `workers.rs` 数出 `RULE_*` 常量个数，与文档中的「N 条」比对；测试总数由 `cargo test` 输出解析后与 README 比对。成本极低，能一次性关掉这一类漂移。
+- **D-28（S2）· CI 平台覆盖削减未记账**：四 job 全部 `windows-latest`，`#[cfg(unix)]` 代码与测试在其他平台上永不编译。M3.4 起子进程生命周期正是平台分叉最剧烈处。方案见 §4。
+- **D-29（S3）· `worker-supervisor` 是孤儿 crate**：无任何 crate 依赖它，且不依赖 `engine-api`。M3.8 需新增依赖边。
+- **D-30（S2，新，v1.1 发现）· 服务端 `resync_required` 未被客户端响应**：`web/src/api/pushChannel.ts:375` 只把它拼进日志，`:357-367` 的清缓存逻辑只对 epoch 变化生效。即使服务端判定"必须重同步"，客户端仍沿用旧 `lastSequence` 继续应用增量。这是与 D-13 同源但**独立**的缺陷，须单独立项。
+- **E-3（S2，系统性）· 文档计数无自动守护**：M2 已在 [`API_SPEC.md`](API_SPEC.md) 错误表上吃过一次同类亏（停在 8 项），M3 又重复（规则数六/七、测试总数 487/501）。建议加 grep 级 CI 校验：`RULE_*` 常量个数 ↔ 文档"七条"；测试总数由输出解析后 ↔ README。成本极低。
 - **E-4（S3）· 阶段验收报告状态位无收口流程**：[`M0_ACCEPTANCE.md`](M0_ACCEPTANCE.md) 至今停在「待人工验收」而 M1 已引用它「已通过」。
 
-以下**不建议**新增：`expect` panic（AUD-13，可接受）；`journal_contract.rs` 的 20ms sleep（AUD-11，未证伪）。
+**不建议新增**：`journal_contract.rs:160` 的 20 ms（AUD-11，未证伪，且已在本报告登记为 suspected）。
+
+**已撤回**：v1.0 的"AUD-13 `expect` panic"——那是测试代码，不构成技术债。
 
 ---
 
@@ -234,43 +604,50 @@
 
 ### 必须修复（M3.4 之前）
 
-1. **AUD-12 / D-13** — pump lag 导致序号连续而内容空洞。R-10 已硬性要求。这是唯一可能造成"客户端以为数据完整其实不完整"的项，属数据正确性。
-2. **AUD-02 / D-28** — CI 平台覆盖。要么恢复 Linux job，要么在 M3.4 任务书里显式接受"unix 路径无 CI 证据"并说明如何补测。
+1. **AUD-12 / D-13** — pump lag 导致内容空洞且不可检测，「Gap 后无新事件」时还会错误返回 `UpToDate`。R-10 已硬性要求。设计方案见 §3。
+2. **D-30（v1.1 新增）** — 客户端不响应 `resyncRequired`，与 D-13 同源、独立存在。若只修服务端，客户端仍会静默漏数据。
+3. **AUD-02 / D-28** — CI 平台覆盖。按 §4 恢复一个 Linux job，或在 M3.4 任务书里显式接受"unix 路径无 CI 证据"并说明补测方式。
 
 ### 建议修复（成本都在分钟级）
 
-3. **AUD-10** — M3 验收报告的门禁清单与证据清单对齐。
-4. **AUD-03 + AUD-05 + E-3** — 统一规则数为七、修正 README 三个测试数、加文档计数校验。
-5. **AUD-01** — ARCHITECTURE 状态与 crate 清单更新。
-6. **AUD-06** — 关闭 D-21。
-7. **AUD-07** — 轮换任务的归属二选一。
-8. **AUD-08** — 把"新增 `quant-engine-api` 依赖边"写进 M3.8 任务书。
+4. **AUD-10** — 验收报告的门禁清单与证据清单对齐。
+5. **AUD-03 + AUD-05 + E-3** — 改八处"六条规则"为七条（**不动六处"六条命令"**）、修正 README 三个测试数、加文档计数校验。
+6. **AUD-01** — ARCHITECTURE 状态与 crate 清单更新。
+7. **AUD-06** — 关闭 D-21。
+8. **AUD-07** — 轮换任务的归属二选一。
+9. **AUD-08** — 把"新增 `quant-engine-api` 依赖边"写进 M3.8 任务书。
 
 ### 接受风险（记录即可）
 
-9. AUD-09（计划自相矛盾，历史文档，改了反而抹掉决策痕迹——建议加一行更正注记而非删改）
-10. AUD-11（20ms 屏障，未证伪）
-11. AUD-13（`expect` 构建元数据）
+10. AUD-09（计划条款未兑现，历史文档——建议加更正注记而非删改）
+11. AUD-11（`:160` 的 20 ms，未证伪）
 12. AUD-14（DATA_SCHEMA 阶段标签）
 
 ### 后续阶段处理
 
 13. AUD-08 的依赖边 → M3.8
 14. AUD-07 若选"推后" → M4
+15. §3.4 的快照同步 RPC → 需单独立项（当前不存在，不属本轮）
+
+### 已撤回
+
+- **AUD-13**（v1.0 误报，见 C 节 AUD-13）
 
 ---
 
 ## G. 证据不足清单
 
-以下问题**无法**用当前仓库证据下结论，不写成缺陷：
+以下问题**无法**用当前仓库证据下结论，不写成缺陷。
 
 1. **历史阶段代码快照不可整体还原。** 仓库只有 35 个 commit、两个检查点 tag（`m2-p0-start`、`m2-lean-audit-checkpoint`），没有 M1/M2 阶段末 tag。历史状态只能 `git show <commit>:<path>` 逐文件局部还原，不能整体签出比较。因此"某个当前问题是否在 M1 就已存在"这类问题不断言。
-2. **性能基线的可重复性未验证。** 有 `crates/bench-harness` 与 [`performance/M2_BASELINE.md`](performance/M2_BASELINE.md)，但无 CI 回归门禁。本轮未重跑（耗时长，且只读审计不宜压机器），故"M2 基线今天是否仍成立"无证据。
-3. **Windows 上 `.cmd` / `.bat` 的真实启动行为（D-27）未验证。** M3.1 约束禁止启动子进程，本审计同样只读。`workers.rs` 只做了"文件存在 + 可解析"判定，不能推出"一定可以执行"，这一点代码注释已如实标注。
+2. **性能基线的可重复性未验证。** 有 `crates/bench-harness` 与 [`performance/M2_BASELINE.md`](performance/M2_BASELINE.md)，但无 CI 回归门禁。本轮未重跑（耗时长），故"M2 基线今天是否仍成立"无证据。
+3. **Windows 上 `.cmd` / `.bat` 的真实启动行为（D-27）未验证。** M3.1 约束禁止启动子进程，本审计同样只读。`workers.rs` 只做"文件存在 + 可解析"判定，**不能**推出"一定可以执行"，这一点代码注释已如实标注。
 4. **跨语言 golden contract 无法评估。** Rust supervisor ↔ Python worker 的 JSONL 契约在 M3.4 才落地，当前 Python 端协议与 Rust 端状态机之间没有任何契约测试。
 5. **Unix 行为无法证伪。** CI 只有 Windows，本地也只有 Windows。AUD-02 说的是"无证据"，不是"必然出错"。
 6. **`docs/backtest/` 与 `docs/strategy/` 的规划一致性无法审计**——两者都只规划未实现，没有代码可对照。
-7. **`scripts/integration.sh` 本轮未执行**，故 AUD-10 中该条命令的当前通过状态无本轮证据（CI 的 end-to-end job 用的是等价的 `integration.ps1`，但那是另一个脚本）。
+7. **`bash scripts/integration.sh` 本轮未执行**，故 AUD-10 中该条命令的当前通过状态无本轮证据（CI 的 end-to-end job 用的是等价的 `integration.ps1`，但那是另一个脚本）。
+8. **§3 的 Gap 设计未经验证。** 它是纸面设计：没有实现、没有测试、没有性能测量。其"编号保持连续"的推论基于当前 `push()` 语义（`hub.rs:104-123`），若未来有人改变序号分配方式，该推论需重新论证。
+9. **客户端缺陷 D-30 只在 TypeScript 一侧核实。** 未检查是否存在其他消费者（例如未来的桌面端）也忽略 `resyncRequired`。
 
 ---
 
@@ -285,6 +662,7 @@
 - **Python 客户端认证覆盖**：`python/quant_runtime/src/quant_runtime/client.py` 的 7 处调用点全部注入 `metadata=self._channel.metadata()`（`:105,141,171,193,216,250` 等），认证没有漏掉的 RPC。
 - **TS proto 生成链**：`web/package.json` 已有 `pretypecheck` / `prebuild` / `pretest` → `gen:proto:if-needed`，早期 `TS2307 找不到模块 '../gen/quant/v1/*_pb'` 的问题已被 `eefdda3` 修掉，不是现存缺陷。
 - **M1 / M2 验收状态位**：[`M1_ACCEPTANCE.md:6`](M1_ACCEPTANCE.md)、[`M2_ACCEPTANCE.md:6`](M2_ACCEPTANCE.md) 的结论与 README 阶段表一致。
+- **序号空洞的已知类型**：`hub.rs:62-72` 的注释已正确解释"控制帧占号不入环"，并说明 `evicted_before` 为何不能用手 `oldest_sequence` 判定——这段注释准确，不是缺陷。
 
 ---
 
@@ -293,15 +671,34 @@
 ```bash
 git log --oneline -40
 git status --porcelain=v1
+
+# 测试统计（v1.1 实测）
 cargo test --workspace
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
 cd python/quant_runtime && python -m pytest tests -q
 npm --prefix web test
-grep -rn "trait HealthProbe\|impl HealthProbe" --include=*.rs crates/
-grep -rn "cfg(unix)" --include=*.rs crates/
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+
+# AUD-02
 grep -n "runs-on" .github/workflows/ci.yml
-grep -n "RULE_" crates/engine/src/config/workers.rs
+git show eefdda3 -- .github/workflows/ci.yml | grep -E "^[-+].*(runs-on|matrix|os:)"
+grep -rn "cfg(unix)\|cfg(target_os" --include=*.rs crates/
+
+# AUD-03
+grep -nE "^pub const RULE_" crates/engine/src/config/workers.rs
+grep -n "six\|六条" docs/ARCHITECTURE.md docs/M3_ACCEPTANCE.md docs/M3_IMPLEMENTATION_PLAN.md crates/engine/src/config/workers.rs
+
+# AUD-08
+grep -n "quant-engine" crates/worker-supervisor/Cargo.toml
+grep -rn "trait HealthProbe" --include=*.rs crates/
+
+# AUD-13（撤回证据）
+awk 'NR<=210 && /^#\[cfg\(test\)\]|^mod tests/ {print NR": "$0}' crates/engine/src/error.rs
+
+# AUD-12
+grep -n "Lagged" -A4 crates/engine-server/src/ws/pump.rs
+grep -n "resyncRequired\|onResync" web/src/api/pushChannel.ts
+grep -n "rpc " proto/quant/v1/system.proto
 ```
 
 > Python 测试必须从 `python/quant_runtime` 目录执行；从 `python/` 执行会报
