@@ -1,4 +1,4 @@
-import type { JSX } from "react";
+import type { JSX, ReactNode } from "react";
 
 import { summarizeComponents, usePlatformConnection } from "./hooks/usePlatformConnection";
 import type {
@@ -123,6 +123,24 @@ export function App(): JSX.Element {
               Disconnect
             </button>
           </div>
+          {view.resyncRequired ? (
+            <div className="notice notice--warn">
+              <p>
+                The server refused to resume from the previous position, so this view was
+                rebuilt from scratch. Consumption stays paused until the rebuild is
+                confirmed.
+              </p>
+              <button type="button" onClick={actions.resumeConsumption}>
+                Confirm state rebuilt
+              </button>
+            </div>
+          ) : null}
+          {view.historyIncomplete ? (
+            <p className="notice notice--warn">
+              Part of the history before this session was no longer retained; what is
+              shown is complete only from the earliest available sequence.
+            </p>
+          ) : null}
           <ul className="events">
             {view.pushEvents.length === 0 ? (
               <li className="muted">No pushed events yet.</li>
@@ -146,7 +164,7 @@ export function App(): JSX.Element {
 function Card(props: {
   title: string;
   subtitle: string;
-  children: JSX.Element | JSX.Element[] | string;
+  children: ReactNode;
 }): JSX.Element {
   return (
     <section className="card">

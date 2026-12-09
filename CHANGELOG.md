@@ -71,31 +71,31 @@
    （**Web 客户端目前尚未实现这一条**，见下方「已知缺陷（D-32）」。）
 3. 重连时携带 `resume_scope`，否则历史永远显示为不完整。
 
-### 已知缺陷（D-32，**未修复**）
+### 已修复（D-32 → D-30-D，2026-12-10）
 
-Web 客户端（`web/src/api/pushChannel.ts`）针对本版新增的「拒绝恢复」语义**尚未跟进**：
+上一版登记的 D-32「Web 客户端把 `RESYNC_REQUIRED` 当成网络抖动」**已修复**。客户端现在：
 
-- `Welcome.resync_required = true` 仍被当作连接成功（`setState("open")`，`:374`），
-  心跳照常启动；约 1 秒后 `GoingAway` 把它打回 `reconnecting`。
-- `GoingAway` 的 `reason` 从不读取（`:390-398`），`RESYNC_REQUIRED` 与普通重启
-  走同一条重试路径。
-- 拒绝后 `lastSequence` 不变，重连继续提交**同一个失效位置**；`attempt` 又在每次
-  `Welcome` 被清零（`:355`），退避永远停在第 1 档。
+- `Welcome.resync_required = true` **不再进入** `open`（也不启动心跳），而是进入
+  `resync_required`；服务端用 `GoingAway(RESYNC_REQUIRED)` 表达同一件事时走同一分支，
+  两者连续出现只通知一次。
+- 拒绝后**不再提交失效位置**：下一次 `Hello.resume_after = 0`，且 `resume_scope` 一并清零
+  （新会话无从证明覆盖）。`epoch` 仍照常回显，服务端重启仍可被发现。
+- 重同步有界：连续 `maxResyncAttempts`（默认 5）次被拒后进入 `failed`，不再重连。
+- 新增上层闸门：只有应用确认状态已重建（`resumeConsumption()`）后，通道才以 Fresh
+  身份重连。**Fresh 连接本身不代表业务状态已恢复。**
+- `Welcome.history_complete = false` 走独立通知（`onHistoryIncomplete`），不当作失败，
+  也不触发重同步。
 
-**后果**：恒定 **1 次/秒、永不终止**的重握手循环，服务端每次都正确拒绝，
-客户端每次都重来；页面数据停在旧值，连接徽章 1Hz 闪烁。
+**不兼容提醒**：`PushState` 取值集合扩展为
+`idle | connecting | recovering | open | reconnecting | resync_required | resyncing | closed | failed`。
+按字面量穷举 `PushState` 的界面代码需要跟进；`resync_required` 不是错误态，是"等待上层确认"。
 
-**触发条件**（普通操作，非边角）：客户端离线期间 `subscribe()` 了新频道，
-重连时 `resume_scope` 变宽 → 服务端按本版新的覆盖判定拒绝 → 进入循环。
-`resume_after` 被环淘汰时同理。
-
-**影响面**：仅 Web 客户端；服务端行为正确，**不要**为此回退本版服务端改动。
-修复方案与 18 项测试矩阵见 `docs/D30_CLIENT_RESYNC_DESIGN.md`（设计已审查，**未实施**）；
-债号与门禁见 `docs/TECHNICAL_DEBT.md` D-32 与 `docs/M3_4_PRECONDITIONS.md` B-10。
+**仍未验证**：`usePlatformConnection` 的闸门行为（设计文档 C-26）缺 DOM 测试环境，
+登记为 `docs/TECHNICAL_DEBT.md` D-33，**不得**读作已验证。
 
 ### 未包含
 
 - `Gap` 帧（`oneof 13` 保留）与 `contains_gap = true` 的生产路径：**未实现**，属 D-13-C。
 - 客户端三水位：**未实现**，属 D-30。
-- Web 客户端重同步闭环：**未实现**，属 D-30-D / 缺陷 D-32（设计已完成）。
+- ~~Web 客户端重同步闭环~~：已在 D-30-D 完成（见「已修复」），余 C-26…C-28 见 D-33。
 - 实时阶段总线溢出（`Lagged`）的可观测化：**未实现**，仍只写 `warn!` 日志。

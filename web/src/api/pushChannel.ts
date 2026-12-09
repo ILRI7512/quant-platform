@@ -12,7 +12,7 @@
  * `retry.ts`.
  */
 
-import { Channel } from "../gen/quant/v1/events_pb";
+import { Channel, CloseReason } from "../gen/quant/v1/events_pb";
 
 import {
   classify,
@@ -35,7 +35,13 @@ import { backoffDelay } from "./retry";
 
 import { TOKEN_PROTOCOL_PREFIX, hexEncode, loadToken } from "./auth";
 
-import type { PushEvent, PushState, TransportLogEntry } from "../models";
+import type {
+  HistoryIncomplete,
+  PushEvent,
+  PushState,
+  ResyncRequest,
+  TransportLogEntry,
+} from "../models";
 
 /** Default endpoint; the dev proxy forwards `/ws` to the engine. */
 export const DEFAULT_URL = "/ws";
@@ -97,6 +103,33 @@ export interface PushChannelOptions {
    * Receives the new epoch.
    */
   readonly onResync?: (epoch: string) => void;
+  /**
+   * Called once when the server refused to recover this client's position.
+   *
+   * The channel then stops retrying on its own: reconnecting with the same
+   * refused position is what turns one refusal into an infinite loop. The upper
+   * layer is expected to rebuild its state and call
+   * {@link PushChannel.resumeConsumption}.
+   */
+  readonly onResynchronisationRequired?: (request: ResyncRequest) => void;
+  /**
+   * Called when the server honoured the replay but no longer retains the
+   * history in front of it (`history_complete = false`).
+   *
+   * This is not a refusal: the connection stays usable. It is reported so the
+   * upper layer can decide whether a full refresh is warranted.
+   */
+  readonly onHistoryIncomplete?: (info: HistoryIncomplete) => void;
+  /** Called when the channel cannot recover by retrying at all. */
+  readonly onFatal?: (reason: string) => void;
+  /**
+   * How many consecutive refusals to tolerate.
+   *
+   * Each refusal already stops automatic retrying; this bound catches the case
+   * where the upper layer keeps confirming and the server keeps refusing, which
+   * would otherwise be an unbounded rebuild loop driven from above.
+   */
+  readonly maxResyncAttempts?: number;
   /** Randomness for jitter, for tests. */
   readonly random?: () => number;
 }
@@ -188,6 +221,17 @@ export class PushChannel {
   private cancelPing: Cancel | null = null;
   private cancelHandshake: Cancel | null = null;
   private stopped = false;
+  /**
+   * Whether the upper layer has already been told about the current refusal.
+   *
+   * `Welcome` and `GoingAway` describe the same event from two sides, and a run
+   * of closes can repeat it, so the notification has to be deduplicated or the
+   * application would rebuild its state several times for one refusal.
+   */
+  private resyncNotified = false;
+  /** Consecutive refusals, reset by any successful recovery. */
+  private resyncAttempts = 0;
+  private readonly maxResyncAttempts: number;
 
   public constructor(private readonly options: PushChannelOptions = {}) {
     this.url = resolveUrl(options.url ?? DEFAULT_URL);
@@ -198,6 +242,7 @@ export class PushChannel {
     this.backoff = options.backoff ?? DEFAULT_BACKOFF;
     this.pingIntervalMs = options.pingIntervalMs ?? 20_000;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 5_000;
+    this.maxResyncAttempts = options.maxResyncAttempts ?? 5;
     this.random = options.random ?? Math.random;
   }
 
@@ -224,10 +269,23 @@ export class PushChannel {
    */
   public connect(): void {
     this.stopped = false;
-    if (this.state === "connecting" || this.state === "open") {
+    if (
+      this.state === "connecting" ||
+      this.state === "recovering" ||
+      this.state === "open" ||
+      this.state === "resyncing"
+    ) {
+      return;
+    }
+    // A refusal is cleared only by the upper layer confirming that its state was
+    // rebuilt. Reconnecting with the refused position on our own is exactly the
+    // loop this state exists to prevent.
+    if (this.state === "resync_required") {
+      this.log("warn", "connect ignored: a resynchronisation is required first");
       return;
     }
     this.attempt = 0;
+    this.resyncNotified = false;
     this.openOnce();
   }
 
@@ -239,6 +297,7 @@ export class PushChannel {
    */
   public close(): void {
     this.stopped = true;
+    this.resyncNotified = false;
     this.clearTimers();
     this.setState("closed");
     const socket = this.socket;
@@ -251,6 +310,47 @@ export class PushChannel {
         // Already closed by the peer; nothing to do.
       }
     }
+  }
+
+  /**
+   * Resumes consumption after the upper layer has rebuilt its state.
+   *
+   * This is the only way out of `resync_required`. The next connection is a
+   * *fresh* one — `resume_after = 0` and no scope proof — because the refused
+   * position must not be offered again, and because the channel cannot know
+   * that the application's state is consistent with any later position.
+   */
+  public resumeConsumption(): void {
+    this.rebuildFresh("upper layer confirmed its state was rebuilt");
+  }
+
+  /**
+   * Discards the cached position and reconnects from scratch.
+   *
+   * A manual version of {@link resumeConsumption} for callers that know their
+   * cached state is stale without the server having refused it.
+   */
+  public reset(): void {
+    this.rebuildFresh("manual reset");
+  }
+
+  /** Drops every cached position and opens a fresh connection. */
+  private rebuildFresh(reason: string): void {
+    // `failed` is terminal for automation: retrying is what the bound was there
+    // to stop, and a human deciding to start over means a new channel.
+    if (this.stopped || this.state === "failed" || this.state === "closed") {
+      return;
+    }
+    this.discardSocket();
+    this.lastSequence = 0n;
+    this.grantedChannels = [];
+    this.resyncNotified = false;
+    this.attempt = 0;
+    this.log("info", `reconnecting fresh: ${reason}`);
+    this.setState("resyncing");
+    // A fresh socket, not a pill change: `resyncing` persists until the server
+    // accepts the new connection, so the UI cannot show "open" in between.
+    this.openOnce("resyncing");
   }
 
   /**
@@ -283,12 +383,22 @@ export class PushChannel {
   }
 
   /** Opens one connection attempt. */
-  private openOnce(): void {
-    this.setState(this.attempt === 0 ? "connecting" : "reconnecting");
+  private openOnce(initialState?: PushState): void {
+    this.setState(
+      initialState ??
+        (this.attempt === 0
+          ? this.lastSequence > 0n
+            ? "recovering"
+            : "connecting"
+          : "reconnecting"),
+    );
     const socket = this.socketFactory(this.url);
     this.socket = socket;
 
     socket.onopen = () => {
+      if (this.socket !== socket) {
+        return;
+      }
       this.log("info", `socket open (attempt ${this.attempt + 1})`);
       this.send(
         encodeHello({
@@ -309,6 +419,11 @@ export class PushChannel {
     };
 
     socket.onmessage = (event) => {
+      // A socket that has already been replaced must not drive the state
+      // machine: its frames describe a session we have left behind.
+      if (this.socket !== socket) {
+        return;
+      }
       this.onFrame(event.data);
     };
 
@@ -325,6 +440,16 @@ export class PushChannel {
       this.clearTimers();
       if (this.stopped) {
         this.setState("closed");
+        return;
+      }
+      // Nothing to retry towards: the position was refused, or the failure is
+      // one that repeating cannot fix. Reconnecting here is what produced the
+      // one-connection-per-second loop this state exists to stop.
+      if (this.state === "resync_required" || this.state === "failed") {
+        this.log(
+          "warn",
+          `socket closed (code ${event.code ?? 0}) while ${this.state}; not retrying`,
+        );
         return;
       }
       this.log("warn", `socket closed (code ${event.code ?? 0}); will retry`);
@@ -352,7 +477,7 @@ export class PushChannel {
 
     switch (decoded.kind) {
       case "welcome": {
-        this.attempt = 0;
+        const requested = this.lastSequence;
         this.clearHandshakeTimer();
         // A position is only comparable within the process that issued it. If
         // the server's epoch changed, everything cached is stale: the number
@@ -361,6 +486,7 @@ export class PushChannel {
         const restarted = this.epoch !== "" && decoded.epoch !== this.epoch;
         if (restarted) {
           this.lastSequence = 0n;
+          this.grantedChannels = [];
           this.log(
             "warn",
             `server epoch changed (${this.epoch} -> ${decoded.epoch}); ` +
@@ -369,14 +495,47 @@ export class PushChannel {
           this.options.onResync?.(decoded.epoch);
         }
         this.epoch = decoded.epoch;
+
+        // A refused recovery is not a connection: entering `open` here is what
+        // let the client keep re-offering the same dead position.
+        if (decoded.resyncRequired) {
+          this.enterResyncRequired({
+            source: "welcome",
+            cause: "unknown",
+            detail: "server refused to recover the requested position",
+            resumeAfter: restarted ? 0n : requested,
+            firstAvailableSequence: decoded.firstAvailableSequence,
+            retryAfterMs: null,
+          });
+          return;
+        }
+
+        this.attempt = 0;
+        this.resyncNotified = false;
+        this.resyncAttempts = 0;
         this.grantedChannels = decoded.grantedChannels;
         this.advanceTo(decoded.sequence);
         this.setState("open");
+        // A replay that was honoured over a window with a hole in front of it is
+        // usable but not complete. Reporting it separately keeps the upper layer
+        // from treating a partial rebuild as a full one; it is not a refusal, so
+        // the connection stays open.
+        if (!decoded.historyComplete) {
+          this.options.onHistoryIncomplete?.({
+            resumeAfter: restarted ? 0n : requested,
+            firstAvailableSequence: decoded.firstAvailableSequence,
+            historyComplete: false,
+          });
+          this.log(
+            "warn",
+            `history before ${decoded.firstAvailableSequence.toString()} is no longer retained`,
+          );
+        }
         this.log(
           "info",
           `connected as ${decoded.client} (${decoded.connectionId}); ` +
             `${decoded.channels} channel(s)` +
-            (decoded.resyncRequired || restarted ? ", resync required" : ""),
+            (restarted ? ", resync required" : ""),
         );
         this.startPing();
         return;
@@ -390,6 +549,30 @@ export class PushChannel {
       case "goingAway": {
         this.advanceTo(decoded.sequence);
         this.log("warn", `server going away: ${decoded.message}`);
+        // The reason enum is the only machine-readable signal; the message text
+        // is for humans and is never parsed for a cause.
+        if (decoded.reason === CloseReason.RESYNC_REQUIRED) {
+          this.enterResyncRequired({
+            source: "going-away",
+            cause: "unknown",
+            detail: decoded.message,
+            resumeAfter: this.lastSequence,
+            firstAvailableSequence: null,
+            retryAfterMs: decoded.retryAfterMs > 0 ? decoded.retryAfterMs : null,
+          });
+          return;
+        }
+        if (
+          decoded.reason === CloseReason.UNAUTHORIZED ||
+          decoded.reason === CloseReason.PROTOCOL_ERROR
+        ) {
+          this.enterFatal(
+            decoded.reason === CloseReason.UNAUTHORIZED
+              ? "the server refused this client's credential"
+              : "the server reported a protocol error",
+          );
+          return;
+        }
         // Honour the server's requested delay so a restart is not stampeded.
         this.failCurrent(
           "going away",
@@ -410,6 +593,16 @@ export class PushChannel {
         return;
       }
       case "event": {
+        // Consumption is gated on `open`: a frame that arrives while the
+        // channel is refusing or rebuilding must not reach the application,
+        // whose state is by definition not consistent with it.
+        if (this.state !== "open") {
+          this.log(
+            "warn",
+            `dropped a frame received while ${this.state}`,
+          );
+          return;
+        }
         // Advancing on every frame — not just health — is what makes
         // resumption correct: the client must resume after the last frame it
         // actually consumed, whatever its type.
@@ -461,19 +654,68 @@ export class PushChannel {
     }
   }
 
+  /** Drops the current socket without deciding what happens next. */
+  private discardSocket(reason = "leaving session"): void {
+    const socket = this.socket;
+    this.socket = null;
+    if (socket === null) {
+      return;
+    }
+    detach(socket);
+    try {
+      socket.close(1011, reason);
+    } catch {
+      // Already closed.
+    }
+  }
+
+  /**
+   * Enters `resync_required` and stops retrying.
+   *
+   * Idempotent on purpose: `Welcome` and `GoingAway` describe one refusal, and
+   * only the first of them may reach the upper layer.
+   */
+  private enterResyncRequired(request: ResyncRequest): void {
+    if (this.state === "resync_required") {
+      this.log("info", "resynchronisation already required; ignoring the repeat");
+      return;
+    }
+    this.resyncAttempts += 1;
+    // A rebuild that the server refuses again must not be repeatable forever:
+    // past the bound, the channel stops and reports, leaving recovery to a
+    // human rather than to another round trip.
+    if (this.resyncAttempts > this.maxResyncAttempts) {
+      this.enterFatal(
+        `the server refused recovery ${this.resyncAttempts} times in a row`,
+      );
+      return;
+    }
+    this.discardSocket();
+    this.clearTimers();
+    this.setState("resync_required");
+    this.log(
+      "warn",
+      `recovery refused via ${request.source}; automatic retry stopped`,
+    );
+    if (!this.resyncNotified) {
+      this.resyncNotified = true;
+      this.options.onResynchronisationRequired?.(request);
+    }
+  }
+
+  /** Enters `failed`: retrying cannot fix the reported condition. */
+  private enterFatal(detail: string): void {
+    this.discardSocket();
+    this.clearTimers();
+    this.setState("failed");
+    this.log("error", `fatal: ${detail}; not retrying`);
+    this.options.onFatal?.(detail);
+  }
+
   /** Closes the current attempt and schedules the next one. */
   private failCurrent(reason: string, overrideDelayMs?: number): void {
     this.clearTimers();
-    const socket = this.socket;
-    this.socket = null;
-    if (socket !== null) {
-      detach(socket);
-      try {
-        socket.close(1011, reason);
-      } catch {
-        // Already closed.
-      }
-    }
+    this.discardSocket(reason);
     if (this.stopped) {
       this.setState("closed");
       return;

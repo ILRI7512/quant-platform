@@ -36,6 +36,10 @@ export interface ConnectionView {
   readonly log: readonly TransportLogEntry[];
   readonly busy: boolean;
   readonly error: string | null;
+  /** True while the server has refused recovery and the app must rebuild. */
+  readonly resyncRequired: boolean;
+  /** True when the last recovery was honoured over a history with a hole. */
+  readonly historyIncomplete: boolean;
 }
 
 /** Actions the dashboard can trigger. */
@@ -46,6 +50,11 @@ export interface ConnectionActions {
   stopStream(): void;
   reconnectPush(): void;
   disconnectPush(): void;
+  /**
+   * Confirms that the application has rebuilt its state, letting the channel
+   * reconnect from scratch.
+   */
+  resumeConsumption(): void;
 }
 
 /** Bounded log, so a long-running session cannot grow without limit. */
@@ -76,6 +85,17 @@ export function usePlatformConnection(baseUrl = ""): {
   const [log, setLog] = useState<readonly TransportLogEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [resyncRequired, setResyncRequired] = useState(false);
+  const [historyIncomplete, setHistoryIncomplete] = useState(false);
+
+  /**
+   * Set while a resynchronisation is waiting for the application to reload its
+   * state. The channel will not reconnect until this clears, so everything the
+   * app shows has to be rebuilt before consumption resumes.
+   */
+  const resyncPending = useRef(false);
+  /** Lets the channel's refusal callback reload without a dependency cycle. */
+  const refreshRef = useRef<() => void>(() => {});
 
   const appendLog = useCallback((entry: TransportLogEntry) => {
     setLog((current) => pushCapped(current, [entry]));
@@ -104,6 +124,35 @@ export function usePlatformConnection(baseUrl = ""): {
           setFrames((current) => pushCapped(current, [{ sequence: event.sequence, status: event.health.status, components: [event.health] }], 50));
         }
       },
+      onHistoryIncomplete: (info) => {
+        // Not a failure: the connection is usable, but the hole has to be
+        // visible so nobody reads the partial history as the whole story.
+        setHistoryIncomplete(true);
+        appendLog({
+          at: new Date(),
+          level: "warn",
+          source: "websocket",
+          message: `history before sequence ${info.firstAvailableSequence.toString()} is no longer retained`,
+        });
+      },
+      onResynchronisationRequired: (request) => {
+        // Nothing derived from the old stream survives: the application rebuilds
+        // from scratch and confirms when it is done.
+        setResyncRequired(true);
+        setPushEvents([]);
+        setFrames([]);
+        appendLog({
+          at: new Date(),
+          level: "warn",
+          source: "websocket",
+          message: `server refused the recovery (${request.source}); rebuilding application state`,
+        });
+        resyncPending.current = true;
+        refreshRef.current();
+      },
+      onFatal: (detail) => {
+        setError(detail);
+      },
     });
     channelRef.current = channel;
     channel.connect();
@@ -127,13 +176,27 @@ export function usePlatformConnection(baseUrl = ""): {
         setServer(version);
         setHandshake(negotiated);
         setHealth(report);
+        // The rebuild is only "done" once this call has landed: only then may
+        // the channel reconnect from a fresh position.
+        if (resyncPending.current) {
+          resyncPending.current = false;
+          setResyncRequired(false);
+          channelRef.current?.resumeConsumption();
+          appendLog({
+            at: new Date(),
+            level: "info",
+            source: "websocket",
+            message: "application state rebuilt; resuming consumption from scratch",
+          });
+        }
       } catch (failure) {
         setError(String(failure));
       } finally {
         setBusy(false);
       }
     })();
-  }, [api]);
+  }, [api, appendLog]);
+  refreshRef.current = refresh;
 
   /** Round-trips a payload, proving request/response and correlation ids. */
   const runEcho = useCallback(() => {
@@ -189,6 +252,16 @@ export function usePlatformConnection(baseUrl = ""): {
     if (channel === null) {
       return;
     }
+    if (resyncPending.current) {
+      // A refusal is waiting on the application, not on the transport: pressing
+      // the button means "retry the rebuild", never "reuse the old position".
+      refreshRef.current();
+      return;
+    }
+    if (channel.currentState === "resync_required") {
+      channel.reset();
+      return;
+    }
     channel.close();
     channel.connect();
   }, []);
@@ -196,6 +269,25 @@ export function usePlatformConnection(baseUrl = ""): {
   /** Closes the push channel without tearing down the app. */
   const disconnectPush = useCallback(() => {
     channelRef.current?.close();
+  }, []);
+
+  /**
+   * Called by the application once it has rebuilt its state: only from here may
+   * the channel reconnect, and it does so from a fresh position.
+   */
+  const resumeConsumption = useCallback(() => {
+    const channel = channelRef.current;
+    if (channel === null) {
+      return;
+    }
+    if (channel.currentState === "resync_required") {
+      channel.resumeConsumption();
+      return;
+    }
+    // The rebuild is still in flight; reload and let `refresh` resume.
+    resyncPending.current = true;
+    setResyncRequired(true);
+    refreshRef.current();
   }, []);
 
   const view: ConnectionView = {
@@ -209,6 +301,8 @@ export function usePlatformConnection(baseUrl = ""): {
     log,
     busy,
     error,
+    resyncRequired,
+    historyIncomplete,
   };
 
   const actions: ConnectionActions = {
@@ -218,6 +312,7 @@ export function usePlatformConnection(baseUrl = ""): {
     stopStream,
     reconnectPush,
     disconnectPush,
+    resumeConsumption,
   };
 
   return { view, actions };

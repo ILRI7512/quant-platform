@@ -59,9 +59,54 @@ export interface TransportLogEntry {
 export type PushState =
   | "idle"
   | "connecting"
+  | "recovering"
   | "open"
   | "reconnecting"
-  | "closed";
+  | "resync_required"
+  | "resyncing"
+  | "closed"
+  | "failed";
+
+/**
+ * Why the channel is asking the upper layer to rebuild its state.
+ *
+ * The protocol does not carry a fine-grained refusal cause: `Welcome` has one
+ * boolean and `GoingAway` has one enum value, neither of which says *which*
+ * condition failed. `source` records where the refusal was observed — a fact —
+ * and `cause` stays `unknown` until a field exists to carry more. The engine's
+ * human-readable `message` is deliberately not parsed for a cause.
+ */
+export interface ResyncRequest {
+  /** Where the refusal was observed. */
+  readonly source: "welcome" | "going-away";
+  /** Machine cause; `unknown` until the protocol carries one. */
+  readonly cause: "unknown";
+  /** Non-authoritative diagnostic text, for the log only. */
+  readonly detail: string;
+  /** Position that was refused; 0n when the client asked for a fresh start. */
+  readonly resumeAfter: bigint;
+  /** Lowest sequence the server said it can still replay, when it said so. */
+  readonly firstAvailableSequence: bigint | null;
+  /** Advisory delay the server suggested, when it suggested one. */
+  readonly retryAfterMs: number | null;
+}
+
+/**
+ * A recovery that succeeded but whose history is incomplete.
+ *
+ * `history_complete = false` with `resync_required = false` means the replay was
+ * honoured over a window that has a hole in front of it. That is neither a
+ * refusal nor a complete history, so it is reported separately and the upper
+ * layer decides whether a full refresh is warranted.
+ */
+export interface HistoryIncomplete {
+  /** Position the replay started from. */
+  readonly resumeAfter: bigint;
+  /** Lowest sequence the server can still replay. */
+  readonly firstAvailableSequence: bigint;
+  /** Always false; present so the value is carried, not inferred. */
+  readonly historyComplete: false;
+}
 
 /** A frame received on the push channel, already decoded. */
 export type PushEvent =

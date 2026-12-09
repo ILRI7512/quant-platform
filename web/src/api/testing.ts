@@ -13,6 +13,7 @@ import type { Scheduler, Cancel } from "./retry";
 import { toBytes } from "./frames";
 import type { SocketLike } from "./pushChannel";
 import {
+  CloseReason,
   ServerMessageSchema,
   type ServerMessage,
 } from "../gen/quant/v1/events_pb";
@@ -220,8 +221,19 @@ export function errorFrame(sequence: number, code: number, message: string): Ser
   });
 }
 
-/** Builds a `ServerMessage` carrying `GoingAway`. */
-export function goingAwayFrame(sequence: number, retryAfterMs: number): ServerMessage {
+/**
+ * Builds a `ServerMessage` carrying `GoingAway`.
+ *
+ * `reason` defaults to `CLOSE_REASON_SHUTDOWN`, so every test written before the
+ * recovery-rejection cases keeps the meaning it was written with. `retryAfterMs`
+ * is advisory only: the protocol calls it a suggested delay, not an instruction.
+ */
+export function goingAwayFrame(
+  sequence: number,
+  retryAfterMs: number,
+  reason: CloseReason = CloseReason.SHUTDOWN,
+  message = "server is shutting down",
+): ServerMessage {
   return create(ServerMessageSchema, {
     sequence: BigInt(sequence),
     requestId: "",
@@ -229,8 +241,8 @@ export function goingAwayFrame(sequence: number, retryAfterMs: number): ServerMe
       case: "goingAway",
       value: {
         $typeName: "quant.v1.events.GoingAway",
-        reason: 1,
-        message: "server is shutting down",
+        reason,
+        message,
         retryAfterMs,
       },
     },

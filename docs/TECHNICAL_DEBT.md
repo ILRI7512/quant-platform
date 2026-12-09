@@ -98,9 +98,9 @@ ADR-0015 于同日由 Proposed 改 Accepted（`docs/adr/0015-worker-supervision.
 | ID | 摘要 | 严重度 | 优先级 | 归属 | 解除条件 |
 | --- | --- | --- | --- | --- | --- |
 | D-28 | CI 只在 `windows-latest` 运行，`#[cfg(unix)]` 路径无编译与测试证据 | S2 | P1 | M3.4 前 | 至少一个 Linux runner 跑 `cargo test` 与集成子集，或为 unix-only 路径建立独立编译门禁 |
-| D-30 | 客户端重同步契约缺失：位置在应用前推进、无统一 `mustResync`、`SparseSequence` 悬空 | S2 | **P1** | M3.4（**硬性 Blocker**，J-5） | D-30-D/A/B/C 四项落地，并通过 C-01、C-05…C-09、C-11…C-26 |
+| D-30 | 客户端重同步契约缺失：位置在应用前推进、无统一 `mustResync`、`SparseSequence` 悬空 | S2 | **P1** | M3.4（**硬性 Blocker**，J-5） | D-30-D ✅ 已完成（2026-12-10）；余 D-30-A/B/C，并通过 C-01、C-05…C-09、C-26…C-28 |
 | D-31 | `GoingAway.retry_after_ms` 是 `uint32`，无法表达"不要重连"；旧构建/第三方将以指数退避无限次重连 | S4 | P3 | 需要时 | D-30 客户端把 `PROTOCOL_ERROR` 定为终态；若要服务端强制终止，需要新增 Proto 字段 |
-| D-32 | **Web 客户端把 `RESYNC_REQUIRED` 当成网络抖动**：`Welcome.resync_required` 仍进 `open`，`GoingAway` 的 `reason` 被忽略，拒绝后继续提交同一失效位置，形成恒定 1 次/秒的无限重握手；`onResync` 全仓零消费者 | **S1** | **P0** | **M3.4 前必须修**（D-13-B 引入的在线缺陷） | D-30-D 落地，C-11…C-26 全绿，且 C-17 在修复前被证明为红 |
+| D-32 | **Web 客户端把 `RESYNC_REQUIRED` 当成网络抖动**：`Welcome.resync_required` 仍进 `open`，`GoingAway` 的 `reason` 被忽略，拒绝后继续提交同一失效位置，形成恒定 1 次/秒的无限重握手；`onResync` 全仓零消费者 | **S1** | **P0** | ~~M3.4 前必须修~~ **已修复（2026-12-10，D-30-D）** | ✅ C-11…C-25 全绿，C-17 先红（61 socket）后绿（1 socket）；余 C-26…C-28 见 D-33 |
 
 D-29 **未分配**（编号跳过，留待后续按需使用）。
 
@@ -122,11 +122,19 @@ D-29 **未分配**（编号跳过，留待后续按需使用）。
 `GoingAway` → 重连 → 再次重放，形成可能自持的重连循环。建议并入 D-13-B，并增补
 矩阵用例 G-07（当前 34 项矩阵未覆盖）。
 
+### 3ter.3 D-30-D 新增（2026-12-10）
+
+| # | 债务 | 严重度 | 优先级 | 何时必须关闭 | 关闭条件 |
+| --- | --- | --- | --- | --- | --- |
+| D-33 | **Web 端没有组件/Hook 测试环境**：`vitest.config.ts` 是 `environment: "node"`，仓库无 jsdom 与 `@testing-library/react`，因此 `usePlatformConnection` 的重同步闸门（设计文档 C-26）无法被自动化验证；当前证据只到"通道状态机层" | S3 | P2 | D-30-A 验收前 | 引入 DOM 测试环境（需评估新增依赖），补 C-26，`web/src/hooks/` 至少有闸门用例 |
+
+理由：C-26 断言的是"上层未清旧状态时不得假装连续"，属于 hook 行为；用 unit 级测试代替会夸大战果。本轮据实登记，不声称已覆盖。
+
 ### 3ter.2 D-30 的三项拆分
 
 | 子项 | 内容 | 依赖 | 门禁 |
 | --- | --- | --- | --- |
-| **D-30-D** | 连接状态机 + 拒绝不重试 + 重同步闸门 + 上层接口（设计见 `docs/D30_CLIENT_RESYNC_DESIGN.md`） | — | **M3.4 前必须**（对应债号 **D-32**） |
+| **D-30-D** | 连接状态机 + 拒绝不重试 + 重同步闸门 + 上层接口（设计见 `docs/D30_CLIENT_RESYNC_DESIGN.md`） | — | ✅ **已完成 2026-12-10**（对应债号 **D-32** 关闭） |
 | D-30-A | `last_sequence` 只在应用成功后推进（三水位 + 连续前缀推进） | **D-30-D** | **M3.4 硬性 Blocker** |
 | D-30-B | 三维状态机 + `mustResync` 统一契约 | D-30-A | M3.4 前置 |
 | D-30-C | Gap / ReplayComplete / `resync_required` 三条路径统一 | D-30-B、D-13-B | M3.4 前置 |

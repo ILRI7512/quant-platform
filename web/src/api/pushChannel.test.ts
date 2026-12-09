@@ -4,18 +4,26 @@ import { fromBinary } from "@bufbuild/protobuf";
 import {
   ClientMessageSchema,
   Channel,
+  CloseReason,
   type ClientMessage,
 } from "../gen/quant/v1/events_pb";
 import { PushChannel } from "./pushChannel";
 import {
   FakeClock,
+  FakeSocket,
   SocketFactory,
   errorFrame,
   goingAwayFrame,
   logFrame,
   welcomeFrame,
 } from "./testing";
-import type { PushEvent, PushState, TransportLogEntry } from "../models";
+import type {
+  HistoryIncomplete,
+  PushEvent,
+  PushState,
+  ResyncRequest,
+  TransportLogEntry,
+} from "../models";
 
 /** A channel wired to fakes, plus everything a test wants to assert on. */
 function harness(
@@ -23,6 +31,7 @@ function harness(
     readonly channels?: readonly Channel[];
     readonly pingIntervalMs?: number;
     readonly handshakeTimeoutMs?: number;
+    readonly maxResyncAttempts?: number;
     readonly backoff?: { initialMs: number; factor: number; maxMs: number; jitterMs: number };
   } = {},
 ) {
@@ -31,6 +40,10 @@ function harness(
   const events: PushEvent[] = [];
   const log: TransportLogEntry[] = [];
   const states: PushState[] = [];
+  const resyncRequests: ResyncRequest[] = [];
+  const incomplete: HistoryIncomplete[] = [];
+  const fatal: string[] = [];
+  const epochs: string[] = [];
 
   const channel = new PushChannel({
     url: "/ws",
@@ -41,15 +54,55 @@ function harness(
       ? {}
       : { handshakeTimeoutMs: options.handshakeTimeoutMs }),
     ...(options.backoff === undefined ? {} : { backoff: options.backoff }),
+    ...(options.maxResyncAttempts === undefined
+      ? {}
+      : { maxResyncAttempts: options.maxResyncAttempts }),
     socketFactory: factory.factory,
     scheduler: clock,
     random: () => 0,
     onEvent: (event) => events.push(event),
     onLog: (entry) => log.push(entry),
     onStateChange: (state) => states.push(state),
+    onResync: (epoch) => epochs.push(epoch),
+    onResynchronisationRequired: (request) => resyncRequests.push(request),
+    onHistoryIncomplete: (info) => incomplete.push(info),
+    onFatal: (reason) => fatal.push(reason),
   });
 
-  return { channel, clock, factory, events, log, states };
+  return { channel, clock, factory, events, log, states, resyncRequests, incomplete, fatal, epochs };
+}
+
+/**
+ * Plays a server that refuses to recover the client's position, once per
+ * connection attempt, for `totalMs` of fake time.
+ *
+ * This is the shape the engine produces when `Hello.resume_after` cannot be
+ * bridged: `Welcome{resync_required}` (carrying `sequence == 0`), then
+ * `GoingAway{RESYNC_REQUIRED}`, then the transport closes. Driving it here means
+ * the retry loop is exercised through the real socket lifecycle rather than
+ * asserted on a helper.
+ */
+function serveRejections(
+  factory: SocketFactory,
+  clock: FakeClock,
+  totalMs: number,
+  retryAfterMs = 1_000,
+): number {
+  let elapsed = 0;
+  while (elapsed < totalMs) {
+    const socket = factory.latest;
+    if (socket.readyState === 0) {
+      socket.open();
+      socket.deliver(welcomeFrame({ sequence: 0, resyncRequired: true }));
+      socket.deliver(
+        goingAwayFrame(0, retryAfterMs, CloseReason.RESYNC_REQUIRED),
+      );
+      socket.drop(1000);
+    }
+    clock.advance(retryAfterMs);
+    elapsed += retryAfterMs;
+  }
+  return factory.count;
 }
 
 /** Decodes every frame the socket received. */
@@ -500,5 +553,275 @@ describe("PushChannel keepalive", () => {
     const before = factory.latest.sent.length;
     clock.advance(1_000);
     expect(factory.latest.sent.length).toBe(before);
+  });
+});
+
+describe("PushChannel recovery rejection", () => {
+  /** Opens the newest socket and answers its Hello with a refusal. */
+  function refuse(socket: FakeSocket): void {
+    socket.open();
+    socket.deliver(welcomeFrame({ sequence: 0, resyncRequired: true }));
+  }
+
+  it("C-11 never reports open when the welcome refuses the recovery", () => {
+    const { channel, factory, states } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+
+    refuse(factory.latest);
+
+    expect(channel.currentState).toBe("resync_required");
+    expect(states).not.toContain("open");
+  });
+
+  it("C-12 starts no keepalive and moves no position after a refusal", () => {
+    const { channel, clock, factory } = harness({ pingIntervalMs: 100 });
+    channel.connect();
+    const socket = factory.latest;
+
+    refuse(socket);
+    clock.advance(1_000);
+
+    const pings = sentMessages(socket).filter((message) => message.body.case === "ping");
+    expect(pings).toHaveLength(0);
+    expect(channel.sequence).toBe(0n);
+  });
+
+  it("C-13 delivers no business event once the recovery was refused", () => {
+    const { channel, factory, events } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+    const socket = factory.latest;
+
+    refuse(socket);
+    // The server may still have frames in flight for the connection it is
+    // closing; none of them may reach the application.
+    socket.deliver(logFrame(1, "in flight after the refusal"));
+
+    expect(events).toHaveLength(0);
+    expect(channel.sequence).toBe(0n);
+  });
+
+  it("C-14 treats GoingAway(RESYNC_REQUIRED) as a refusal, not a retry", () => {
+    const { channel, clock, factory } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+    factory.latest.open();
+
+    factory.latest.deliver(goingAwayFrame(0, 1_000, CloseReason.RESYNC_REQUIRED));
+
+    expect(channel.currentState).toBe("resync_required");
+    clock.advance(10_000);
+    expect(factory.count).toBe(1);
+  });
+
+  it("C-15 reports one refusal when Welcome and GoingAway describe the same one", () => {
+    const { channel, factory, resyncRequests, clock } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+    const socket = factory.latest;
+
+    refuse(socket);
+    socket.deliver(goingAwayFrame(0, 1_000, CloseReason.RESYNC_REQUIRED));
+    socket.drop(1000);
+    clock.advance(60_000);
+
+    expect(resyncRequests).toHaveLength(1);
+    expect(factory.count).toBe(1);
+  });
+
+  it("C-16 resumes with a fresh position instead of the refused one", () => {
+    const { channel, factory } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+    const first = factory.latest;
+    first.open();
+    first.deliver(welcomeFrame({ sequence: 5, epoch: "epoch-a" }));
+    expect(channel.sequence).toBe(5n);
+
+    first.deliver(welcomeFrame({ sequence: 0, epoch: "epoch-a", resyncRequired: true }));
+
+    channel.resumeConsumption();
+    const second = factory.latest;
+    second.open();
+
+    const [hello] = sentMessages(second);
+    if (hello?.body.case !== "hello") {
+      throw new Error("expected Hello");
+    }
+    // The refused position is not offered again, and the scope proof that went
+    // with it is not reused either: a fresh session proves nothing.
+    expect(hello.body.value.resumeAfter).toBe(0n);
+    expect(hello.body.value.resumeScope).toEqual([]);
+    // The epoch is still echoed, so a restarted server is still detectable.
+    expect(hello.body.value.epoch).toBe("epoch-a");
+  });
+
+  it("C-17 stops retrying once the server refuses to recover the position", () => {
+    const { channel, clock, factory, resyncRequests, states } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+
+    // One minute of a server that answers every attempt with the same refusal.
+    const sockets = serveRejections(factory, clock, 60_000);
+
+    // Reconnecting with the refused position is what turns one rejection into a
+    // loop: before the fix this was 61 sockets, one per second.
+    expect(sockets).toBe(1);
+    expect(channel.currentState).toBe("resync_required");
+    expect(states).toEqual(["connecting", "resync_required"]);
+    expect(resyncRequests).toHaveLength(1);
+    expect(channel.sequence).toBe(0n);
+  });
+
+  it("C-18 does not read a later fresh welcome as proof the application is ready", () => {
+    const { channel, factory, events, states } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+    const socket = factory.latest;
+
+    refuse(socket);
+    // A handshake that looks perfectly healthy, replayed on the abandoned
+    // socket: success on the wire is not the same as a rebuilt application.
+    socket.deliver(welcomeFrame({ sequence: 1 }));
+
+    expect(channel.currentState).toBe("resync_required");
+    expect(states).not.toContain("open");
+    expect(events).toHaveLength(0);
+  });
+
+  it("C-19 resumes consumption only after the upper layer confirms", () => {
+    const { channel, factory, events } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+    refuse(factory.latest);
+    expect(events).toHaveLength(0);
+
+    channel.resumeConsumption();
+    const fresh = factory.latest;
+    fresh.open();
+    fresh.deliver(welcomeFrame({ sequence: 1 }));
+    expect(channel.currentState).toBe("open");
+
+    fresh.deliver(logFrame(2, "after the rebuild"));
+    expect(events).toHaveLength(1);
+    expect(channel.sequence).toBe(2n);
+  });
+
+  it("C-21 keeps the epoch-change path distinct from a refusal", () => {
+    const { channel, clock, factory, epochs, resyncRequests } = harness({
+      pingIntervalMs: 0,
+      backoff: { initialMs: 10, factor: 1, maxMs: 10, jitterMs: 0 },
+    });
+    channel.connect();
+    const first = factory.latest;
+    first.open();
+    first.deliver(welcomeFrame({ sequence: 7, epoch: "epoch-a" }));
+    first.drop();
+
+    clock.advance(10);
+    const second = factory.latest;
+    second.open();
+    second.deliver(welcomeFrame({ sequence: 0, epoch: "epoch-b" }));
+
+    // The old position was dropped before it could be compared with the new
+    // stream, the consumer was told, and the connection stayed usable.
+    expect(epochs).toEqual(["epoch-b"]);
+    expect(channel.sequence).toBe(0n);
+    expect(channel.currentState).toBe("open");
+    expect(resyncRequests).toHaveLength(0);
+  });
+
+  it("C-22 gives up after the configured number of refused rebuilds", () => {
+    const { channel, clock, factory, fatal, resyncRequests } = harness({
+      pingIntervalMs: 0,
+      maxResyncAttempts: 2,
+    });
+    channel.connect();
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      refuse(factory.latest);
+      channel.resumeConsumption();
+    }
+
+    expect(channel.currentState).toBe("failed");
+    expect(fatal).toHaveLength(1);
+    // The first two refusals were reported; the third crossed the bound.
+    expect(resyncRequests).toHaveLength(2);
+
+    const sockets = factory.count;
+    clock.advance(600_000);
+    expect(factory.count).toBe(sockets);
+  });
+
+  it("C-23 does not notify when the user closes during a pending resync", () => {
+    const { channel, clock, factory, resyncRequests } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+    refuse(factory.latest);
+
+    channel.close();
+    clock.advance(60_000);
+
+    expect(channel.currentState).toBe("closed");
+    expect(factory.count).toBe(1);
+    expect(resyncRequests).toHaveLength(1);
+  });
+
+  it("C-24 still retries a plain GoingAway(SHUTDOWN)", () => {
+    const { channel, clock, factory, resyncRequests } = harness({
+      pingIntervalMs: 0,
+      backoff: { initialMs: 250, factor: 1, maxMs: 250, jitterMs: 0 },
+    });
+    channel.connect();
+    factory.latest.open();
+
+    factory.latest.deliver(goingAwayFrame(0, 250, CloseReason.SHUTDOWN));
+    expect(channel.currentState).toBe("reconnecting");
+    expect(resyncRequests).toHaveLength(0);
+
+    clock.advance(250);
+    expect(factory.count).toBe(2);
+  });
+
+  it("C-25 reports incomplete history without treating it as a refusal", () => {
+    const { channel, factory, incomplete, resyncRequests } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+    const socket = factory.latest;
+    socket.open();
+
+    socket.deliver(welcomeFrame({ sequence: 1, firstAvailableSequence: 42, historyComplete: false }));
+
+    expect(channel.currentState).toBe("open");
+    expect(resyncRequests).toHaveLength(0);
+    expect(incomplete).toHaveLength(1);
+    expect(incomplete[0]?.firstAvailableSequence).toBe(42n);
+    expect(incomplete[0]?.historyComplete).toBe(false);
+  });
+
+  it("survives a storm of repeated refusals and closes without extra sockets", () => {
+    const { channel, clock, factory, resyncRequests } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+    const socket = factory.latest;
+
+    refuse(socket);
+    for (let repeat = 0; repeat < 5; repeat += 1) {
+      socket.deliver(goingAwayFrame(0, 1_000, CloseReason.RESYNC_REQUIRED));
+      socket.drop(1000);
+    }
+    clock.advance(120_000);
+
+    expect(factory.count).toBe(1);
+    expect(resyncRequests).toHaveLength(1);
+    expect(channel.currentState).toBe("resync_required");
+  });
+
+  it("ignores frames from a socket that has been replaced", () => {
+    const { channel, factory, states } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+    const stale = factory.latest;
+    refuse(stale);
+
+    channel.resumeConsumption();
+    const fresh = factory.latest;
+    fresh.open();
+    fresh.deliver(welcomeFrame({ sequence: 1 }));
+    expect(channel.currentState).toBe("open");
+
+    // A late frame from the abandoned socket must not move the state back.
+    stale.deliver(goingAwayFrame(0, 1_000, CloseReason.RESYNC_REQUIRED));
+    expect(channel.currentState).toBe("open");
+    expect(states.at(-1)).toBe("open");
   });
 });

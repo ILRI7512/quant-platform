@@ -103,12 +103,12 @@
 | --- | --- |
 | 内容 | `Welcome.resync_required` 不得进 `open`；`GoingAway(RESYNC_REQUIRED)` 不进普通重试；拒绝后不得重提同一位置；上层重同步确认闸门；`PushState` 扩展 |
 | 位置 | `web/src/api/pushChannel.ts:354-398`、`web/src/hooks/usePlatformConnection.ts:96-112`、`web/src/models.ts:59-64` |
-| 设计 | [`D30_CLIENT_RESYNC_DESIGN.md`](D30_CLIENT_RESYNC_DESIGN.md)（**设计，未实施**） |
-| 验收 | C-11…C-26 全绿；C-27/C-28 可随 B-5 一起验收；**C-17 必须先在修复前被证明为红** |
+| 设计 | [`D30_CLIENT_RESYNC_DESIGN.md`](D30_CLIENT_RESYNC_DESIGN.md)（设计 + §9.2 实施记录） |
+| 验收 | C-11…C-25 ✅ 全绿；C-26 因缺 DOM 测试环境未执行（债号 **D-33**）；C-27/C-28 随 B-5 验收；**C-17 已先红（61 socket）后绿（1 socket）** |
 | 为什么是 BLOCKER | D-13-B 的拒绝语义在 Web 端目前不可用：服务端正确拒绝，客户端却无限重试且业务状态不动。M3.4 会在这种"假装重连"的状态下引入子进程生命周期 |
 | 与 B-5 的关系 | B-5 的验收第 5 条（重连不越过未应用事件）需要"拒绝后不得重试原位置"这一前提，**B-10 必须先于 B-5** |
 | 触发难度 | 低：客户端离线期间 `subscribe()` 新频道即触发（`pushChannel.ts:262-271` + v3.2 覆盖判定） |
-| 状态 | ❌ 未实现（仅完成设计审查） |
+| 状态 | ✅ **已完成（2026-12-10）** — D-32 关闭；余 C-26…C-28 由 D-33 跟踪 |
 
 ---
 

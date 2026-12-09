@@ -106,7 +106,7 @@ pwsh -File scripts/integration.ps1 # Windows
 bash scripts/integration.sh --rust-only  # 仅离线 Rust 套件
 ```
 
-当前：**离线套件 537 项**（Rust 341 / Python 121 / Web 75），其中 **501 项**在本机直接
+当前：**离线套件 553 项**（Rust 341 / Python 121 / Web 91），其中 **517 项**在本机直接
 执行、**36 项**需要真实引擎故离线跳过（Python 10、Web 26）——这些由
 `scripts/integration.sh`（Windows 用 `scripts/integration.ps1`）全量跑通。
 （每个阶段的实际数字以该阶段的验收报告为准，本行随阶段更新。）
