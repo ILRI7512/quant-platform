@@ -11,6 +11,12 @@ express "write the stop once the beat has started" and the only way to keep the
 suite green on a loaded machine. Section 3.3 of the acceptance standard treats a
 fixed sleep over 100 ms as a failure, and rightly so: it turns an ordering
 assertion into a bet on the scheduler.
+
+Bounded waits do remain, in roles that are not synchronisation: a **negative
+proof** (``wait_for_lines(..., timeout=0.2) is False``, the only way to show
+that nothing was published), and **failure detection** on a blocking read or an
+event that should arrive. Each returns the instant its condition holds. None of
+them is a sleep standing in for an ordering fact.
 """
 
 from __future__ import annotations
@@ -26,15 +32,17 @@ from quant_runtime import protocol, worker
 
 
 class RecordingSink:
-    """A binary write sink that records complete lines and lets tests wait on them.
+    """A binary write sink that keeps a real stream's write/flush split.
 
-    The worker emits exactly one newline-terminated line per write and flushes
-    immediately, so a write boundary *is* a line boundary. Recording on that
-    boundary keeps the waiter free of any parsing guesswork.
+    ``write`` only appends to a pending buffer: nothing becomes visible and no
+    waiter is woken. ``flush`` commits the buffered bytes as complete lines and
+    wakes the waiters. That split is the whole point -- the worker's ``emit``
+    must call ``flush`` for a line to arrive, so deleting that call fails these
+    tests instead of silently passing them.
 
-    This also makes the flush guarantee observable: a worker that buffered its
-    output instead of flushing would never wake a waiter, and the test would fail
-    on a timeout rather than pass late.
+    A real ``sys.stdout.buffer`` behaves exactly this way when its stdout is a
+    pipe: written bytes sit in a block buffer until something flushes them. This
+    sink is therefore a faithful stand-in rather than a stricter invention.
     """
 
     def __init__(self) -> None:
@@ -44,33 +52,54 @@ class RecordingSink:
         self._raw = bytearray()
 
     def write(self, data: bytes) -> int:
+        """Buffer ``data`` without publishing it or waking anyone."""
         with self._condition:
             self._raw.extend(data)
             self._pending.extend(data)
-            if data.endswith(b"\n"):
-                self._lines.extend(bytes(self._pending).splitlines())
-                self._pending.clear()
-                self._condition.notify_all()
         return len(data)
 
     def flush(self) -> None:
-        """Nothing to do: :meth:`write` already recorded and notified."""
+        """Commit every complete buffered line, then wake the waiters.
+
+        A trailing fragment stays pending: it is not a line yet, and publishing
+        it would let a test pass on output the worker has not finished writing.
+        """
+        with self._condition:
+            buffered = bytes(self._pending)
+            cut = buffered.rfind(b"\n")
+            if cut < 0:
+                return
+            self._lines.extend(buffered[:cut].split(b"\n"))
+            self._pending = bytearray(buffered[cut + 1 :])
+            self._condition.notify_all()
 
     def wait_for_lines(self, count: int, timeout: float = 2.0) -> bool:
-        """Block until ``count`` lines have arrived. False on timeout."""
+        """Block until ``count`` lines have been flushed. False on timeout.
+
+        Legal as a negative assertion too: with a short timeout it returns False
+        when nothing was published, which is how a test proves that ``write``
+        alone wakes nobody.
+        """
         with self._condition:
             return self._condition.wait_for(lambda: len(self._lines) >= count, timeout)
 
     @property
     def lines(self) -> list[bytes]:
+        """The flushed lines, without their trailing newline."""
         with self._condition:
             return list(self._lines)
 
     @property
+    def pending(self) -> bytes:
+        """Bytes written but not yet flushed. Empty after a clean run."""
+        with self._condition:
+            return bytes(self._pending)
+
+    @property
     def raw(self) -> bytes:
+        """Every byte written, flushed or not -- the wire, not the buffer."""
         with self._condition:
             return bytes(self._raw)
-
 
 class PipeFeeder:
     """Feeds bytes to the worker over a real pipe, on a background thread.
@@ -96,18 +125,25 @@ class PipeFeeder:
         self._sink = sink
         self._script = script
         self._close_after = close_after
+        self._failure: str | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self) -> None:
         try:
             for after_lines, payload in self._script:
                 if after_lines:
-                    # A timeout here means the worker never produced what the
-                    # script expected. Fall through and write anyway: the write
-                    # either lands (and the assertions explain the failure) or
-                    # hits a dead pipe (and is swallowed). Hanging would tell us
-                    # nothing.
-                    self._sink.wait_for_lines(after_lines)
+                    # A timeout means the worker never produced the output this
+                    # write was gated on. Writing anyway would let the run go
+                    # green with the gate never satisfied -- a skipped
+                    # precondition dressed up as a pass. Stop, and fail.
+                    if not self._sink.wait_for_lines(after_lines):
+                        self._failure = (
+                            f"feeder timed out waiting for {after_lines} line(s) "
+                            f"before writing {payload!r}; the sink held "
+                            f"{len(self._sink.lines)}. The worker never produced "
+                            "what the next step was gated on."
+                        )
+                        return
                 os.write(self._write_fd, payload)
         except OSError:
             pass
@@ -122,12 +158,22 @@ class PipeFeeder:
         self._thread.start()
         return os.fdopen(self._read_fd, "rb", buffering=0)
 
-    def __exit__(self, *_exc: object) -> None:
-        self._thread.join(timeout=2)
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self._thread.join(timeout=5.0)
         try:
             os.close(self._write_fd)
         except OSError:
             pass
+        if self._thread.is_alive():
+            self._failure = self._failure or (
+                "the feeder thread was still running 5 s after the worker returned"
+            )
+        if self._failure is not None and exc_type is None:
+            # Re-raised on the test's thread: an assertion cannot be raised from
+            # inside the thread that discovered it. Deliberately suppressed when
+            # the body already failed, so a real error is not replaced by its
+            # own symptom.
+            raise AssertionError(self._failure)
 
 
 def _run_worker(
@@ -295,18 +341,36 @@ def test_every_line_is_pure_ascii() -> None:
     raw.decode("ascii")  # raises if any byte is outside ASCII
 
 
-def test_a_line_is_readable_immediately_after_it_is_written() -> None:
-    """Guards the block-buffering trap: an unflushed line strands until exit.
+def test_a_line_reaches_a_buffered_pipe_immediately() -> None:
+    """Guards the block-buffering trap against a real, buffered OS pipe.
 
-    The reader here blocks in ``os.read`` until bytes arrive, so a missing flush
-    shows up as a timeout rather than as a mysteriously late greeting. The
-    deadline is failure detection, not synchronisation.
+    ``worker.run`` is handed an ``io.BufferedWriter`` -- block-buffered, exactly
+    like ``sys.stdout.buffer`` once stdout is a pipe. Without the ``flush`` in
+    ``emit`` the greeting stays in that buffer until the process exits and the
+    reader below never wakes.
+
+    The stream is deliberately left open until after the assertion: closing it
+    flushes, which would cover for a missing ``flush``. The 2 s bound is failure
+    detection, not synchronisation -- it returns the moment the greeting lands.
     """
     read_fd, write_fd = os.pipe()
-    seen: list[bytes] = []
+    out = os.fdopen(write_fd, "wb")
+    received: list[bytes] = []
+    arrived = threading.Event()
 
-    def run() -> None:
-        out = os.fdopen(write_fd, "wb", buffering=0)
+    def reader() -> None:
+        try:
+            chunk = os.read(read_fd, 4096)
+        except OSError:
+            return
+        if chunk:
+            received.append(chunk)
+            arrived.set()
+
+    reader_thread = threading.Thread(target=reader, name="pipe-reader", daemon=True)
+    reader_thread.start()
+
+    try:
         worker.run(
             in_stream=io.BytesIO(b""),  # immediate EOF; we only want the greeting
             out_stream=out,
@@ -314,22 +378,94 @@ def test_a_line_is_readable_immediately_after_it_is_written() -> None:
             version="0.1.0",
             pid=7,
         )
+        assert arrived.wait(timeout=2.0), (
+            "hello never reached the pipe; emit() is not flushing the buffer"
+        )
+        assert received[0].startswith(b'{"type":"hello"')
+    finally:
+        out.close()
+        os.close(read_fd)
+        reader_thread.join(timeout=2.0)
 
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
 
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        chunk = os.read(read_fd, 4096)
-        if chunk:
-            seen.append(chunk)
-            break
+# --------------------------------------------------------------------------
+# the sink's flush contract
+# --------------------------------------------------------------------------
 
-    os.close(read_fd)
-    thread.join(timeout=2)
 
-    assert seen, "hello did not arrive promptly; the write is not being flushed"
-    assert seen[0].startswith(b'{"type":"hello"')
+def test_write_alone_does_not_publish_a_line() -> None:
+    """Regression: publishing inside ``write`` hid a missing ``flush``.
+
+    With the old sink, deleting ``emit``'s ``out_stream.flush()`` left every
+    test green, because ``write`` was doing the publishing. The guarantee the
+    suite claims to test was therefore untested.
+    """
+    sink = RecordingSink()
+
+    sink.write(b'{"type":"hello"}\n')
+
+    assert sink.lines == [], "write() must buffer, not publish"
+    assert sink.pending == b'{"type":"hello"}\n', "the bytes must still be pending"
+    # A negative proof, not synchronisation: it must be False, and it returns
+    # the instant anything is published. Without it a notify_all left inside
+    # write() would go unnoticed.
+    assert sink.wait_for_lines(1, timeout=0.2) is False, (
+        "write() woke a waiter; only flush() may publish a line"
+    )
+
+
+def test_flush_publishes_the_pending_line() -> None:
+    sink = RecordingSink()
+    sink.write(b'{"type":"hello"}\n')
+
+    sink.flush()
+
+    assert sink.lines == [b'{"type":"hello"}']
+    assert sink.pending == b""
+    assert sink.wait_for_lines(1, timeout=2.0) is True, "flush() woke nobody"
+
+
+def test_flush_does_not_publish_a_trailing_fragment() -> None:
+    sink = RecordingSink()
+    sink.write(b'{"type":"hel')
+
+    sink.flush()
+
+    assert sink.lines == [], "an incomplete line is not a line"
+    assert sink.pending == b'{"type":"hel'
+
+    sink.write(b'lo"}\n')
+    sink.flush()
+
+    assert sink.lines == [b'{"type":"hello"}']
+    assert sink.pending == b""
+
+
+def test_the_worker_flushes_every_line_it_writes() -> None:
+    """Every line must be committed at write time, not deferred to exit.
+
+    Together these pin the whole guarantee from both sides: lines stay invisible
+    until flushed, so the feeder's gating depends on real flushes; and after a
+    normal run nothing is left pending, so no line was held back.
+    """
+    import json
+
+    sink = RecordingSink()
+    with PipeFeeder(sink, [(1, b'{"type":"stop"}\n')]) as in_stream:
+        rc = worker.run(
+            in_stream=in_stream,
+            out_stream=sink,
+            heartbeat_interval_ms=40,
+            version="0.1.0",
+            pid=99,
+        )
+
+    assert rc == 0
+    assert sink.pending == b"", "a line was written but never flushed"
+    kinds = [json.loads(raw)["type"] for raw in sink.lines]
+    assert kinds[0] == "hello"
+    assert kinds[-1] == "bye"
+    assert len(kinds) >= 2
 
 
 # --------------------------------------------------------------------------

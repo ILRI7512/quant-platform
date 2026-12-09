@@ -300,7 +300,7 @@ supervisor 还无法处置的违规。已记入 ADR-0015 §M3.1 implementation r
 | `python/quant_runtime/src/quant_runtime/worker.py` | 新增 | `LineReader`（有界读取）、读线程、心跳循环、两条关停路径 |
 | `python/quant_runtime/src/quant_runtime/__init__.py` | 修改 | 改为 PEP 562 惰性导出，使包导入不再拉入 `grpc` |
 | `python/quant_runtime/src/quant_runtime/__main__.py` | 修改 | `worker` 子命令在**任何传输导入之前**分发 |
-| `python/quant_runtime/tests/test_worker.py` | 新增 | 22 项：主路径、容错、协议线、退出路径、契约 |
+| `python/quant_runtime/tests/test_worker.py` | 新增 | 26 项：主路径、容错、协议线、退出路径、契约、sink 的 flush 契约 |
 | `python/quant_runtime/tests/test_worker_bounds.py` | 新增 | 25 项：`MAX_LINE_BYTES` 边界与重同步 |
 | `python/quant_runtime/tests/test_worker_contract.py` | 新增 | 13 项：golden lines，逐字节固定协议 |
 | `docs/M3.3_TASK_BRIEF.md` | 修改 | v1.0 → v1.1；§6 歧义修正；新增 §2.8 输入边界 |
@@ -311,7 +311,7 @@ supervisor 还无法处置的违规。已记入 ADR-0015 §M3.1 implementation r
 
 | 命令 | 结果 |
 | --- | --- |
-| `cd python/quant_runtime && python -m pytest tests -q` | **107 passed, 10 skipped** |
+| `cd python/quant_runtime && python -m pytest tests -q` | **111 passed, 10 skipped** |
 | `cargo test --workspace` | **307 passed, 0 failed**（与 M3.2 基线一致） |
 | `cargo fmt --all -- --check` | 干净 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 零告警 |
@@ -328,6 +328,11 @@ rc = 0
 stderr: <empty>
 CRLF present: False
 ```
+
+这次端到端的**能力边界**必须写清楚。它在子进程退出后一次性读走全部输出，因此只能
+证明「没有丢行、没有 CRLF、退出码正确」，**不能证明逐行 flush**——一个把输出全部攒到
+进程退出才刷的 worker，会给出完全相同的输出。逐行 flush 由 4quater.4ter 的两个用例在
+进程内证明：那里用的是真正块缓冲的管道，以及能区分 `write` 与 `flush` 的 sink。
 
 ### 4quater.3 实施中发现并修复的缺陷
 
@@ -374,15 +379,16 @@ CRLF present: False
 的 stop 仍然生效」，而能否生效与等多久毫无因果关系。
 
 **修法。** 新增 `RecordingSink`：带 `threading.Condition` 的写入端，在**换行
-边界**记录完整行并 `notify_all`。worker 每行一次 `write` 且立即 `flush`，所以
-写入边界就是行边界，等待方无需猜测协议。`PipeFeeder` 的脚本单元由
-`(delay, payload)` 改为 `(after_lines, payload)`，语义是「当 sink 已积累
-`after_lines` 行时写入」，`0` 表示不等待。`worker.run` 的 `out_stream` 由
-`io.BytesIO` 换成 `RecordingSink`，断言仍然在 worker 返回后对**全部**行执行。
+边界**把完整行入账并 `notify_all`。`PipeFeeder` 的脚本单元由 `(delay, payload)`
+改为 `(after_lines, payload)`，语义是「当 sink 已积累 `after_lines` 行时写入」，
+`0` 表示不等待。`worker.run` 的 `out_stream` 由 `io.BytesIO` 换成
+`RecordingSink`，断言仍然在 worker 返回后对**全部**行执行。
 
-这一改法额外获得两个好处：`flush` 契约变成**可观测**的（不 flush 则 waiter 永不
-唤醒，测试超时失败而非迟到通过）；`test_stop_is_honoured_without_waiting_for_the_next_beat`
-的测量不再包含喂入延迟，**2.0 s 的上界比原来更紧**。
+**但这一版把 flush 契约写成了一句不成立的注释。** 首版 `RecordingSink` 在
+`write()` 里就入账并唤醒，`flush()` 是空操作；注释却声称「a worker that
+buffered its output would never wake a waiter」。两者相反。后果是删掉 `emit()`
+里的 `out_stream.flush()`，全部用例仍然通过（见 4quater.4ter 的变异对照），
+即该保证当时**并未被测试**。已在 4quater.4ter 修正。
 
 **断言强度未降低。** 唯一放宽的是把 `seqs` 的非空断言由「存在心跳」改为显式
 `len(seqs) >= 2`——原来只断言 `"heartbeat" in kinds`，即一条心跳即可通过；现在
@@ -397,14 +403,70 @@ CRLF present: False
 | 全套 Python 用例 | 107 passed / 10 skipped | **107 passed / 10 skipped** |
 | Rust workspace | 307 passed | **307 passed** |
 
-**稳定性证据。** 连续 5 次执行 `pytest tests/test_worker.py -q`，结果与耗时分别为
-`22 passed in 1.03s / 1.01s / 0.99s / 0.97s / 0.99s / 0.98s`，方差极小——
-去掉了对固定延时的依赖后，用例不再随机器负载漂移。
+**稳定性证据。** 连续 6 次执行 `pytest tests/test_worker.py -q`，六次耗时依次为
+`1.03s / 1.01s / 0.99s / 0.97s / 0.99s / 0.98s`，方差极小——去掉了对固定延时的
+依赖后，用例不再随机器负载漂移。（原文把六次记成了「连续 5 次」，此处改正。）
 
-**残留的 sleep。** `test_a_line_is_readable_immediately_after_it_is_written`
-仍有一个 `time.monotonic() + 2.0` 的**超时上界**。它不是同步原语：读取由阻塞的
-`os.read` 驱动，该值只在缺 flush 时用于失败判定，且 §3.3 针对的是固定 sleep 作为
-同步手段。保留它才能让「flush 缺失」以失败而非挂起暴露。
+**残留的等待。** 有两处 2 s 上界，都不是同步原语：`PipeFeeder.__exit__` 的
+`join(timeout=5.0)`，以及 `test_a_line_reaches_a_buffered_pipe_immediately` 里
+读线程的 `arrived.wait(timeout=2.0)`。前者用于发现「喂入线程卡死」，后者用于发现
+「行没被 flush 出来」——两者都是**失败判定**，条件成立即刻返回，不做任何固定时长
+的睡眠。§3.3 针对的是用固定 sleep 当同步手段，不是禁止有界等待。
+
+`PipeFeeder` 的门控超时现在会让测试**显式失败**而不是静默继续：超时时不再写入
+（写入会让运行在门控从未满足的情况下变绿），并把失败记录到 `_failure`，由
+`__exit__` 在测试线程上抛成 `AssertionError`。
+
+### 4quater.4ter 验收复核：flush 契约（2026-12-09）
+
+验收方指出 4quater.4bis 的 `RecordingSink` 使 flush 保证事实上未被测试。
+**结论：成立，已修正。**
+
+**判定依据。** 三处叠加，任何一处单独都足以让结论不成立：
+
+1. `RecordingSink.write()` 完成入账并 `notify_all`，`flush()` 是空操作。删掉
+   `emit()` 的 `out_stream.flush()`，等待方照样被唤醒。
+2. `PipeFeeder` 调用 `wait_for_lines()` 却不看返回值。门控超时后它照常写入，
+   于是「顺序前提从未满足」的运行仍然是绿的——这正是 §3.3 想去掉的那类侥幸。
+3. `test_a_line_is_readable_immediately_after_it_is_written` 用
+   `buffering=0` 的无缓冲流，`flush()` 在其上是恒等操作，从结构上不可能证明必要性。
+
+**修法。**
+
+| 项 | 改前 | 改后 |
+| --- | --- | --- |
+| `write()` | 入账 + 唤醒 | 只入缓冲，不发布不唤醒 |
+| `flush()` | 空操作 | 提交完整行 + `notify_all` |
+| 半行（无换行结尾） | 不可能出现 | 保留为 pending，不当作一行 |
+| 门控超时 | 静默继续写入 | 停止写入，`__exit__` 抛 `AssertionError` |
+| 管道用例 | `buffering=0`，`flush` 恒等 | 块缓冲 `io.BufferedWriter`，不 close 直到断言之后 |
+
+**变异对照（决定性证据）。** 在 `worker.py` 的 `emit()` 中把
+`out_stream.flush()` 替换为 `pass`，跑同一套 `test_worker.py`：
+
+| 测试文件 | 变异下的结果 |
+| --- | --- |
+| 改前（提交 `dc97ae3`） | **22 passed** —— 完全没察觉 |
+| 改后（本轮） | **17 failed, 9 passed** |
+
+这一对照就是本轮修复的全部意义所在：改前那 22 个通过并不包含任何 flush 证据。
+
+**新增四个用例。**
+
+| 用例 | 断言 |
+| --- | --- |
+| `test_write_alone_does_not_publish_a_line` | `write()` 后 `lines == []`、`pending` 仍持字节、`wait_for_lines(1, 0.2) is False` |
+| `test_flush_publishes_the_pending_line` | `flush()` 后 `lines == [b'{"type":"hello"}']`、`pending == b""`、等待方被唤醒 |
+| `test_flush_does_not_publish_a_trailing_fragment` | 半行不被当作一行；补齐换行后才发布 |
+| `test_the_worker_flushes_every_line_it_writes` | 正常跑完后 `pending == b""`，且 hello 在首、bye 在尾 |
+
+第三个用例覆盖「换行边界识别与完整行记录」这一保留要求：`flush()` 只提交到最后一个
+换行符为止，尾部残片留在 pending。
+
+**能力边界（不声称的事）。** 仓库里**没有**拉起子进程的自动化 smoke 测试；
+4quater.2 的端到端是一次**手工**运行，且在进程退出后一次性读输出，因此它**不能**
+独立验证 stdout 的逐行 flush。逐行 flush 的证据全部来自进程内用例，其可信度建立在
+上面那张变异对照表上，而不是建立在端到端输出上。
 
 ### 4quater.5 本阶段不声称的事
 
