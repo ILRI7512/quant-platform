@@ -151,26 +151,48 @@ try {
     Start-Engine
     Write-Host "authenticated engine pid $($script:engine.Id), log $logFile"
 
-    # gRPC-Web keeps the HTTP status at 200 and reports the outcome in the
-    # grpc-status header, so asserting on the HTTP status here would pass a
+    # gRPC-Web keeps the HTTP status at 200 and reports the outcome in a
+    # `grpc-status` trailer, so asserting on the HTTP status here would pass a
     # server that refused nobody.
+    #
+    # Two traps, both of which cost a debugging round on CI:
+    #
+    #   1. The body must be a real, empty gRPC-Web frame (five zero bytes), not
+    #      an empty body. An empty body never reaches the handler -- the server
+    #      fails while decoding it and answers INTERNAL (13), which a broken
+    #      gate would produce just as readily as a working one.
+    #   2. A refusal carries `grpc-status` in the response *headers*, but a
+    #      success carries it in a trailing frame inside the *body*. Reading
+    #      only the headers reports a successful call as "no status".
+    $emptyFrame = [byte[]]@(0, 0, 0, 0, 0)
+
     function Get-GrpcStatus([string]$method, [string]$token) {
         $headers = @{
             'content-type' = 'application/grpc-web+proto'
             'x-grpc-web'   = '1'
         }
         if ($token) { $headers['x-quant-token'] = $token }
+        $uri = "$engineUrl/quant.v1.system.SystemService/$method"
         try {
-            $response = Invoke-WebRequest -Method Post -Uri "$engineUrl/quant.v1.system.SystemService/$method" `
-                -Headers $headers -Body ([byte[]]@()) -UseBasicParsing
-            return $response.Headers['grpc-status']
+            $response = Invoke-WebRequest -Method Post -Uri $uri -Headers $headers `
+                -Body $emptyFrame -UseBasicParsing
         }
         catch {
-            if ($_.Exception.Response) {
-                return $_.Exception.Response.Headers['grpc-status']
-            }
-            return $null
+            if (-not $_.Exception.Response) { return $null }
+            $response = $_.Exception.Response
         }
+
+        $fromHeader = @($response.Headers['grpc-status']) | Select-Object -First 1
+        if ($fromHeader) { return $fromHeader }
+
+        # The trailer is unframed HTTP/1 header text inside the last frame, so a
+        # byte scan is exact and avoids putting a protobuf decoder in PowerShell.
+        $stream = $response.RawContentStream
+        if (-not $stream) { return $null }
+        $body = [System.Text.Encoding]::Latin1.GetString($stream.ToArray())
+        $match = [regex]::Match($body, 'grpc-status:\s*([0-9]+)')
+        if ($match.Success) { return $match.Groups[1].Value }
+        return $null
     }
 
     $denied = Get-GrpcStatus 'GetHealth' ''
