@@ -163,6 +163,8 @@ export class PushChannel {
   private readonly url: string;
   private readonly clientId: string;
   private channelSet: readonly Channel[];
+  /** Channels the server granted on the last Welcome; echoed as resume_scope. */
+  private grantedChannels: readonly Channel[] = [];
   private readonly socketFactory: (url: string) => SocketLike;
   private readonly scheduler: Scheduler;
   private readonly backoff: BackoffConfig;
@@ -295,6 +297,7 @@ export class PushChannel {
           resumeAfter: this.lastSequence,
           epoch: this.epoch,
           requestId: nextRequestId("hello"),
+          resumeScope: this.grantedChannels,
         }),
       );
       // A server that accepts the socket but never answers is half-open; give
@@ -366,6 +369,7 @@ export class PushChannel {
           this.options.onResync?.(decoded.epoch);
         }
         this.epoch = decoded.epoch;
+        this.grantedChannels = decoded.grantedChannels;
         this.advanceTo(decoded.sequence);
         this.setState("open");
         this.log(
@@ -390,6 +394,18 @@ export class PushChannel {
         this.failCurrent(
           "going away",
           decoded.retryAfterMs > 0 ? decoded.retryAfterMs : undefined,
+        );
+        return;
+      }
+      case "replayComplete": {
+        // The recovery window is closed: everything up to `through` has been
+        // delivered. `containsGap` is the server telling us the window itself
+        // had a hole — no such frame is produced yet, so this is a guard.
+        this.log(
+          "info",
+          `recovery complete through ${decoded.through.toString()} ` +
+            `(${decoded.replayed.toString()} frame(s))` +
+            (decoded.containsGap ? ", window contains a gap" : ""),
         );
         return;
       }

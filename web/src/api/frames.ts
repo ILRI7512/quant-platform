@@ -32,6 +32,13 @@ export function encodeHello(options: {
   readonly resumeAfter: bigint;
   readonly epoch: string;
   readonly requestId: string;
+  /**
+   * Channels granted on the connection being resumed — the previous Welcome's
+   * normalized set, not what this client is asking for now. Omitted by a fresh
+   * session, and by callers that cannot prove the older scope; the server then
+   * reports `history_complete = false` instead of assuming it.
+   */
+  readonly resumeScope?: readonly Channel[];
 }): ClientMessage {
   const hello: Hello = {
     $typeName: "quant.v1.events.Hello",
@@ -43,6 +50,7 @@ export function encodeHello(options: {
     subscribe: [...options.channels],
     resumeAfter: options.resumeAfter,
     epoch: options.epoch,
+    resumeScope: [...(options.resumeScope ?? [])],
   };
   return create(ClientMessageSchema, {
     requestId: options.requestId,
@@ -129,6 +137,12 @@ export type DecodedFrame =
       readonly client: string;
       readonly connectionId: string;
       readonly channels: number;
+      /** Channels actually granted, echoed back as `Hello.resume_scope`. */
+      readonly grantedChannels: readonly Channel[];
+      /** Lowest sequence the server can still replay. */
+      readonly firstAvailableSequence: bigint;
+      /** False when the history in front of the resumed position has a hole. */
+      readonly historyComplete: boolean;
       readonly resyncRequired: boolean;
       readonly epoch: string;
     }
@@ -139,6 +153,16 @@ export type DecodedFrame =
       readonly reason: CloseReason;
       readonly message: string;
       readonly retryAfterMs: number;
+    }
+  | {
+      /**
+       * End of a successful recovery window. Carries `sequence == 0`: it
+       * describes the replay, it does not take a position in the stream.
+       */
+      readonly kind: "replayComplete";
+      readonly through: bigint;
+      readonly replayed: bigint;
+      readonly containsGap: boolean;
     }
   | { readonly kind: "event"; readonly sequence: number; readonly event: PushEvent }
   | { readonly kind: "ignore" };
@@ -155,6 +179,9 @@ export function classify(message: ServerMessage): DecodedFrame {
         client: body.value.client,
         connectionId: body.value.connectionId,
         channels: body.value.channels.length,
+        grantedChannels: body.value.channels.slice(),
+        firstAvailableSequence: body.value.firstAvailableSequence,
+        historyComplete: body.value.historyComplete,
         resyncRequired: body.value.resyncRequired,
         epoch: body.value.epoch,
       };
@@ -213,6 +240,13 @@ export function classify(message: ServerMessage): DecodedFrame {
       // The shapes exist so the contract is stable, but nothing produces them
       // in M0: no market feed, no order path.
       return { kind: "ignore" };
+    case "replayComplete":
+      return {
+        kind: "replayComplete",
+        through: body.value.through,
+        replayed: body.value.replayed,
+        containsGap: body.value.containsGap,
+      };
     default:
       return { kind: "ignore" };
   }

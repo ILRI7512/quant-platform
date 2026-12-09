@@ -159,6 +159,8 @@ export function welcomeFrame(options: {
   readonly channels?: number;
   readonly resyncRequired?: boolean;
   readonly epoch?: string;
+  readonly firstAvailableSequence?: number;
+  readonly historyComplete?: boolean;
 } = {}): ServerMessage {
   return create(ServerMessageSchema, {
     sequence: BigInt(options.sequence ?? 1),
@@ -174,6 +176,8 @@ export function welcomeFrame(options: {
         resyncRequired: options.resyncRequired ?? false,
         replayedFrom: 0n,
         epoch: options.epoch ?? "test-epoch",
+        firstAvailableSequence: BigInt(options.firstAvailableSequence ?? 1),
+        historyComplete: options.historyComplete ?? true,
       },
     },
   });
