@@ -17,17 +17,33 @@
   重放，自身不推进客户端消费位置。**失败路径不发送该帧**——客户端必须把
   "握手成功但没有 `ReplayComplete`" 视为恢复未完成（服务端会以 `GoingAway` 关闭）。
 - **`Hello.resume_scope`（字段 `6`，`repeated Channel`）**
-  客户端声明本次恢复关注哪些通道。`resume_after > 0` 但 `resume_scope` 为空时，
-  服务端无法判断历史是否覆盖这些通道，**保守返回 `history_complete = false`**。
+  客户端声明**上一次**被授予的通道集合。服务端按**集合覆盖**判定：只有本次授予集
+  `G` 是 `resume_scope` 的子集时，才认为历史覆盖成立。`resume_scope` 为空、含服务端
+  不认识的枚举值、或 `G ⊄ resume_scope`，都返回 `history_complete = false`。
+  **注意这是行为收紧**：v3.0 只要求"非空"。
 - **`Welcome.first_available_sequence`（字段 `10`）**
   恒等于 `evicted_before + 1`。`first_available_sequence > last_sequence` 是
   "Journal 当前为空"的唯一判据。
 - **`Welcome.history_complete`（字段 `11`）**
-  本次恢复交付的历史是否完整。`false` 表示保留策略已经丢掉了客户端请求位置之后的
-  部分帧，**但不代表必须重同步**——`resync_required` 仍是独立字段。
+  本次恢复交付的历史是否完整。`false` 表示保留策略或订阅范围变化使客户端请求位置
+  之后的部分帧无法交付。Fresh 客户端可以 `history_complete=false` 而
+  `resync_required=false`（更早的历史没了，但它本来就从零开始）；对
+  `resume_after > 0` 的客户端，`false` 一律伴随 `resync_required=true`。
 - **`CloseReason.CLOSE_REASON_RESYNC_REQUIRED = 5`**
-  恢复期间桥接区间被淘汰时使用。服务端此时发送 `GoingAway`，**不发送
-  `ReplayComplete`**，也不伪造一个"成功"的 `through`。
+  恢复不可用时使用。服务端此时发送 `GoingAway`，**不发送 `ReplayComplete`**，也不
+  伪造一个"成功"的 `through`。
+
+### 变更
+
+- **不可恢复的握手不再"继续恢复"**（`resume_after > 0`）
+  以下四种情形现在都会在 `Welcome` 之后以 `GoingAway(RESYNC_REQUIRED)` 结束会话：
+  ①`resume_after` 超前于服务端 `last_sequence`；②`epoch` 不匹配（位置来自另一个进程）；
+  ③`resume_after` 早于 `evicted_before`（已被环淘汰）；④`resume_scope` 不覆盖本次
+  授予集。此前①②③只置 `resync_required=true` 却仍继续订阅、桥接并发送
+  `ReplayComplete`，等于把一段已知缺失的历史盖在"成功"边界之下。
+  客户端必须把 `resync_required=true` 视为"本次恢复没有发生"，丢弃旧位置并以
+  `resume_after = 0` 重连。**Fresh（`resume_after = 0`）不受影响**：历史残缺时仍
+  正常重放并完成。
 
 ### 变更（行为）
 

@@ -1,12 +1,13 @@
-# D-13-B — `ReplayComplete` 最终设计（v3.1，已实施）
+# D-13-B — `ReplayComplete` 最终设计（v3.2，已实施）
 
 | 项 | 值 |
 |---|---|
-| 状态 | **设计收口（第四轮 · v3.1）→ 已实施**（见 §13） |
+| 状态 | **设计收口（v3.1）→ 已实施 → 阻断修复（v3.2）**（见 §13） |
 | 基线 | `main` @ `0ad0124`（设计要求基线）；实施基线同 |
 | 前序 | ADR-0016（Accepted）、B-2 / D-13-A（已验收）、`docs/JOURNAL_GAP_PROTOCOL.md` v3.1、本文件 v1（`2aafaa8`）、v2（`5ac3ad8`）、v3（`94434ab`） |
 | 本轮任务（v3.1） | ①N1 与初始重放的原子性；②N2 与桥接内容的原子性；③Fresh + 淘汰场景的 N1 定义错误；④订阅顺序在设计文档内部的冲突；⑤测试矩阵统计；⑥与 D-30 的边界（`resume_scope` 只解决收缩，不解决扩张补偿） |
 | 实施状态 | 本文 §2–§10 的服务端契约已按原样落地；§12 的"不声称"是**设计时**的历史陈述，实施结果以 §13 为准 |
+| 本轮任务（v3.2，阻断修复） | ①`ReplayOutcome::Unavailable` 不得进入成功恢复流程（不得订阅、桥接、发 `ReplayComplete`）；②`resume_scope` 必须做**集合覆盖**判定而不是非空判定（§3.8） |
 
 ## 0. 证据标签
 
@@ -120,7 +121,8 @@ through := N2
 | 正常重放 | >`resume_after` | ≥N1 | N2 | Initial+Bridge | 是 |
 | 正常桥接（N2 > N1） | >`resume_after` | >N1 | N2 | Initial+Bridge | 是 |
 | 部分通道订阅 | 同正常 | 同正常 | N2（全局） | 仅过滤后 | 是 |
-| 历史不完整（非 Fresh） | — | — | — | — | **否**（`Unavailable`，见 §5） |
+| 历史不完整（非 Fresh） | — | — | — | — | **否**（`Unavailable` → `GoingAway(ResyncRequired)`，见 §5） |
+| 覆盖失败（范围扩张 / 空或不可读的 `resume_scope`，非 Fresh） | — | — | — | — | **否**（`Welcome.history_complete=false` + `GoingAway(ResyncRequired)`，见 §3.8） |
 | 桥接期间 Lagged（阶段 4 探针） | 已定 | 已定 | 未发 | 部分 | **否**（`GoingAway`） |
 | 桥接发送失败（`send` 返回 `Err`） | 已定 | 已定 | 未发 | 部分 | **否**（连接结束） |
 | Journal 淘汰（桥接读越界） | 已定 | 已定 | 未发 | 部分 | **否**（`GoingAway`） |
@@ -262,14 +264,39 @@ v2 断言"客户端可以把 `resume_after` 推进到全局 `through`，因为�
 |---|---|---|---|---|
 | `O == G` | 范围不变 | 按窗口判定 | 允许推进到 `through` | 无 |
 | `O ⊃ G`（收缩） | 被移除通道客户端已不关心 | 按窗口判定 | 允许推进到 `through` | 无 |
-| `O ⊂ G`（扩张） | 新增通道历史未被覆盖 | **false** | 允许推进（旧通道已覆盖），但同时记录新增通道补偿起点 = `first_available_sequence` | **C**：由 D-30 独立回补 |
-| `O` 与 `G` 交集但不包含 | 部分新增、部分移除 | **false** | 同上 | 仅对 `G \ O` 回补 |
-| `resume_after > 0` 且 `O` **缺失**（字段不在线上） | **无法证明覆盖** | **false** | **拒绝推进**（保守） | 客户端须全量重同步或显式提供 `O` |
+| `O ⊂ G`（扩张） | 新增通道历史未被覆盖 | **false** | **拒绝推进**（v3.2 收紧；v3.1 曾写"允许推进"） | **C**：由 D-30 独立回补，本轮不实现 |
+| `O` 与 `G` 交集但不包含 | 部分新增、部分移除 | **false** | **拒绝推进** | 同上 |
+| `resume_after > 0` 且 `O` **缺失**或**不可读**（空 / 含未知枚举） | **无法证明覆盖** | **false** | **拒绝推进** | 客户端须全量重同步 |
 | `resume_after == 0`（Fresh） | 位置无意义 | 按窗口判定 | 允许（Fresh 从 `first_available` 起） | 无 |
 
-`O` **缺失**且 `resume_after > 0` 时**拒绝推进**，是关掉「静默跳过新增通道历史」的唯一开关；旧客户端因此收到 `history_complete=false`，语义诚实（见 §3.6）。
+覆盖失败（`O` 缺失/不可读、或 `G ⊄ O`）且 `resume_after > 0` 时**拒绝推进**，是关掉「静默跳过新增通道历史」的唯一开关；旧客户端因此收到 `history_complete=false` **并且** `resync_required=true`，语义诚实（见 §3.8、§3.6）。
+
+> **v3.2 修正**：v3.1 只把扩张记成 `history_complete=false` 而仍允许推进到 `through`，等于让客户端越过一段它没收到的历史去发 `ReplayComplete`——那正是本设计要消灭的"成功边界盖在洞上"。既然 `contains_gap` 恒为 `false`（D-13-C 未实施），服务端没有任何诚实的方式表达"我推进了，但中间有洞"，因此只能拒绝恢复。
 
 **「空 `O`」不是一个状态（v3.1 澄清）**：`channels::normalize()` 在结果为空时会回退到 `default_channels()`（[代码] `channels.rs:60-73`），所以线上的 `[]`、`[未知枚举值…]` 与 `[Health, System]` 在服务端**完全等价**，规范化后都是 `{Health, System}`。「空订阅范围」在当前协议下不可表达，本表因此只有「`O` 缺失」与「`O` 规范化后与 `G` 比较」两类情形。指纹的计算基准见 §8.1。
+
+### 3.8 集合覆盖判定（v3.2 新增，[代码] 已实现）
+
+v3.1 把 `resume_scope` 的判定写成"非空即可"，这挡不住最危险的一种输入：客户端**扩张**了订阅范围却回传了一个看起来合法的旧集合。非空判定会认为"范围已知"，于是 `history_complete=true`，客户端随即被推进到 `through`——而它在新增通道上从未收到过任何帧。
+
+**判定规则（[代码] `crates/engine-server/src/ws/session.rs`：`declared_scope` / `scope_proves_coverage`）**
+
+设 `G` = 本次授予集（`channels::normalize` 之后），`P` = 客户端回传的 `resume_scope` 原始值。
+
+| 步骤 | 规则 |
+|---|---|
+| 可读性 | `P` 为空 ⇒ 不可读；`P` 含任何**当前服务端不认识**的枚举值 ⇒ 不可读 |
+| 判定 | 可读时，`G ⊆ P` ⇒ 覆盖成立；否则 `G ⊄ P` ⇒ 覆盖失败 |
+| Fresh | `resume_after == 0` 时**跳过**本判定（没有旧范围可违背） |
+| 失败后果 | `Welcome.history_complete=false` **且** `Welcome.resync_required=true`，随后 `GoingAway(ResyncRequired)`，**不发** `ReplayComplete`、不订阅、不桥接 |
+
+三条设计约束：
+
+1. **必须用规范化之后的服务端集合 `G`**，不能用原始 `subscribe`。`normalize` 会丢弃未知值并在空集时回退默认集（[代码] `channels.rs`），拿原始请求算等于把"客户端发了看不懂的通道"当成"范围没变"。
+2. **不可读 ≠ 覆盖一切**。含未知枚举的 `P` 一律判失败，不静默过滤成子集——否则"新客户端用了本端不认识的通道"会伪造出覆盖证明。
+3. **不做扩张补偿**。本轮只保证"扩张时拒绝恢复"，`G \ P` 的历史回补仍归 D-30（§3.7），本文件不假装已闭环。
+
+**为什么选择拒绝而不是继续**：继续恢复的唯一诚实表达是 `ReplayComplete{contains_gap=true}`，而 `contains_gap` 属于 D-13-C、本轮恒为 `false`。用 `contains_gap=false` 的完成帧去盖一段已知缺失的区间，比直接拒绝更有害——客户端没有别的信号可以识别它。
 
 ### 3.6 与 `through` 的关系、对 D-30 的接口要求、向后兼容
 
@@ -384,7 +411,8 @@ v2 的 `applied <= received <= through` **不能**作为连接生命周期不变
 
 - `resync_required=true` 表示"你的 `resume_after` 没有被采纳，缓存状态视为陈旧"。
 - 它是**结果标志**，载荷是 `Welcome`；与 `ReplayComplete` 互斥（二者不会同时表达成功）。
-- `history_complete` 与 `resync_required` 正交：前者"窗口之前有淘汰，但恢复照做"，后者"恢复根本没做"。
+- `history_complete` 与 `resync_required` **曾经**正交（v3.1）：前者"窗口之前有淘汰，但恢复照做"，后者"恢复根本没做"。
+- **v3.2 起不再正交**：只要 `resume_after > 0` 且本次恢复无法证明完整（`Unavailable` 三种情形，或覆盖失败），服务端就置 `resync_required=true` 并在 `Welcome` 之后发 `GoingAway(ResyncRequired)` 结束会话。`history_complete=false` 只在 **Fresh** 客户端上单独出现（"更早的历史没了，但你本来就从头开始"），此时仍照常重放并完成。
 
 ### 5.5 失败语义全表（v3.1 新增）
 
@@ -639,7 +667,7 @@ P-1…P-4 第二轮已定；P-5 为第三轮解决 §3 新增；**P-6 在 v3.1 �
 | `Welcome.history_complete` | 11 | 恢复后历史是否完整 |
 | `ServerMessage.replay_complete` | 14 | oneof 新分支；13 显式留给 D-13-C 的 `Gap` |
 | `ReplayComplete.through` / `.replayed` / `.contains_gap` | 1 / 2 / 3 | `contains_gap` 当前恒为 `false`（无生产路径，D-13-C） |
-| `CloseReason.RESYNC_REQUIRED` | 5 | 桥接区间已被淘汰时使用 |
+| `CloseReason.RESYNC_REQUIRED` | 5 | 恢复不可用（三种 `Unavailable` 或覆盖失败）时使用；v3.2 起不再只在桥接区间淘汰时出现 |
 
 编号 8（`Welcome` 的 `features`）与 9（被撤回的 `replayed_through`）保持保留，不复用。
 
@@ -653,6 +681,8 @@ P-1…P-4 第二轮已定；P-5 为第三轮解决 §3 新增；**P-6 在 v3.1 �
 | 桥接逐帧补发 + 有界探针 | 同文件 · 恢复段 |
 | R-01 边界过滤 | 同文件 · 实时 `bus.recv()` 分支，`message.sequence <= through` 丢弃 |
 | `resume_scope` / 能力协商 | `crates/engine-server/src/ws/session.rs` · `handshake()`；`Hello` 由 protobuf 解码 |
+| 集合覆盖判定（v3.2） | 同文件 · `declared_scope()` / `scope_proves_coverage()`；空或含未知枚举 ⇒ 不可读 ⇒ 不覆盖 |
+| 恢复不可用即结束（v3.2） | 同文件 · `HandshakeOutcome::{Recovered, Resynchronise}`；`run()` 在 `Resynchronise` 分支只发 `GoingAway(ResyncRequired)` |
 | 客户端字段与 `ReplayComplete` 识别 | `web/src/api/frames.ts`、`web/src/api/pushChannel.ts`（只记日志，不动 `advanceTo`） |
 
 ### 13.3 测试
@@ -661,7 +691,9 @@ P-1…P-4 第二轮已定；P-5 为第三轮解决 §3 新增；**P-6 在 v3.1 �
 | --- | --- |
 | 并发/边界（hub 单测） | `a_snapshot_watermark_is_never_below_the_frames_it_describes` |
 | Rust 集成 | `a_recovery_ends_with_a_sequence_free_replay_complete`、`the_replay_complete_frame_never_enters_the_journal`、`a_resume_without_a_scope_reports_incomplete_history`、`the_recovery_boundary_does_not_duplicate_live_frames` |
-| 回归保持 | S-01…S-05、既有 318 项 |
+| Rust 集成（v3.2 阻断修复） | `a_position_beyond_the_journal_ends_the_session_with_a_resync`、`a_position_from_another_epoch_ends_the_session_with_a_resync`、`a_position_the_ring_has_evicted_ends_the_session_with_a_resync`、`an_equal_resume_scope_keeps_the_history_complete`、`a_narrowed_resume_scope_keeps_the_history_complete`、`a_widened_resume_scope_reports_incomplete_history`、`a_partially_overlapping_resume_scope_reports_incomplete_history`、`an_empty_resume_scope_reports_incomplete_history`、`an_unknown_channel_in_the_resume_scope_reports_incomplete_history`、`a_fresh_client_is_not_bound_by_a_previous_scope` |
+| Web 端到端（v3.2 跟进） | `live.test.ts` 的 `PushProbe` 现在把上一次 `Welcome.channels` 作为 `resume_scope` 回传——真实客户端必须这样做，否则会被判为覆盖失败 |
+| 回归保持 | S-01…S-05、既有 331 项（v3.2 后 Rust 共 341 项） |
 
 矩阵中仍未实现的项（B-3…B-5、NX-05 的一部分、G-07 的负载版、D-30 全部）保持未实现，
 不得据此声称 D-13-B 的测试矩阵已满编。
@@ -672,4 +704,6 @@ P-1…P-4 第二轮已定；P-5 为第三轮解决 §3 新增；**P-6 在 v3.1 �
 - 高并发下重放与实时投递的乱序验证（G-07 的负载版）：**未实现**。
 - 客户端三水位与"收到 `history_complete == false` 后的行为"：**未实现**（D-30）。
 - 桥接探针的独立发送超时：**未实现**，仍复用 `send_timeout`（与 `G-02` 同类）。
+- 范围扩张后的历史回补：**未实现**，本轮只做到"扩张即拒绝恢复"（§3.8 约束 3）。
+- `resume_scope` 的语义是"集合"，不是"指纹"：客户端把奖励集原样回传即可，尚无压缩形式。
 - Windows 之外平台：**未验证**（D-28）。

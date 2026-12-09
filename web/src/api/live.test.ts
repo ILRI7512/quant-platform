@@ -350,7 +350,11 @@ class PushProbe {
   private readonly inbox: Uint8Array[] = [];
   private waiters: ((frame: Uint8Array) => void)[] = [];
 
-  async connect(resumeAfter = 0n, epoch = ""): Promise<void> {
+  async connect(
+    resumeAfter = 0n,
+    epoch = "",
+    resumeScope: Channel[] = [],
+  ): Promise<void> {
     const socket = new WebSocket(PUSH_URL, socketProtocols());
     socket.binaryType = "arraybuffer";
     this.socket = socket;
@@ -389,6 +393,7 @@ class PushProbe {
             subscribe: [Channel.HEALTH, Channel.LOG, Channel.SYSTEM],
             resumeAfter,
             epoch,
+            resumeScope,
           } as never,
         },
       }),
@@ -503,12 +508,14 @@ describeLive("WebSocket reconnect", () => {
     const first = new PushProbe();
     let lastSequence = 0n;
     let epoch = "";
+    let granted: Channel[] = [];
     try {
       await first.connect();
       const welcome = decodeServer(await first.next());
       expect(welcome.body.case).toBe("welcome");
       if (welcome.body.case === "welcome") {
         epoch = welcome.body.value.epoch;
+        granted = welcome.body.value.channels;
       }
       // A position comes from a recorded frame, never from the Welcome.
       lastSequence = (await first.nextSequenced()).sequence;
@@ -521,10 +528,12 @@ describeLive("WebSocket reconnect", () => {
     // immediate reconnect is within the journal window, so the server should
     // not demand a resync. The epoch must travel with the position: a bare
     // sequence number is not comparable across a restart, so the server
-    // deliberately refuses to trust one.
+    // deliberately refuses to trust one. The scope must travel too: a wider
+    // subscription than last time means the server cannot prove the client did
+    // not miss frames on the channels it just added.
     const second = new PushProbe();
     try {
-      await second.connect(lastSequence, epoch);
+      await second.connect(lastSequence, epoch, granted);
       const welcome = decodeServer(await second.next());
       expect(welcome.body.case).toBe("welcome");
       if (welcome.body.case === "welcome") {

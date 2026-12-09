@@ -162,7 +162,8 @@ D-13-B 已落地：**客户端现在能知道"这次恢复的历史是否完整"
 | 桥接水位原子取得 | `SharedJournal::bridge_snapshot(after, keep)`，`through >= replay_snapshot().through` 由并发用例守护 |
 | 桥接区间被淘汰时不静默 | `GoingAway{ResyncRequired}` + `CLOSE_REASON_RESYNC_REQUIRED = 5`，**不发假造的长度** |
 | 重放与实时恰好接续一次 | 订阅在初始重放成功后建立；桥接快照 `(through, frames]` 逐帧补发；`sequence <= through` 的实时帧被丢弃（R-01，代码在 `session.rs` 的 `bus.recv()` 分支） |
-| 历史是否残缺可被表达 | `Welcome.history_complete`（11）与 `Welcome.first_available_sequence`（10）；`Hello.resume_scope`（6）为空且 `resume_after > 0` 时按"更窄的未知范围"返回 `history_complete = false` |
+| 历史是否残缺可被表达 | `Welcome.history_complete`（11）与 `Welcome.first_available_sequence`（10）；`Hello.resume_scope`（6）为**空或含未知枚举**、或**不覆盖本次授予集**时返回 `history_complete = false`（v3.2 起为集合覆盖判定，不再是"非空即可"） |
+| 不可恢复即结束，不伪装成功边界 | v3.2：`ReplayOutcome::Unavailable` 的三种情形与覆盖判定失败都会置 `resync_required`，随后 `GoingAway(ResyncRequired)`；不订阅、不桥接、不发 `ReplayComplete`（`HandshakeOutcome::Resynchronise`） |
 | 序号唯一与稠密 | D-13-A，`SEQUENCE_CONTROL = 0`，保留区间恒为 `evicted_before+1..=last_sequence` |
 
 **未满足、因此仍开放**：
@@ -176,6 +177,8 @@ D-13-B 已落地：**客户端现在能知道"这次恢复的历史是否完整"
    高并发乱序验证。
 3. **D-30**：客户端消费侧的三水位模型未实现；`history_complete == false` 时
    目前只记录日志，不改变消费行为。
+4. **范围扩张补偿**：v3.2 只做到"扩张即拒绝恢复"，`G \ P` 的历史回补仍归 D-30；
+   `resume_scope` 的语义是集合而非指纹，尚无压缩形式。
 4. 桥接探针的发送超时仍依赖 `send_timeout`，不是独立的设计机制（与 `G-02` 同类）。
 
 ### 3ter.3 AUD-15 与 D-19 是同一件事

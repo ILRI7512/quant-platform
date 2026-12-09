@@ -36,6 +36,9 @@ pub enum SessionEnd {
     IdleTimeout,
     /// The client sent something the protocol does not allow.
     ProtocolViolation(String),
+    /// The client's position cannot be served from the retained journal, so
+    /// the session ended after telling it to resynchronise.
+    Resynchronise,
     /// The transport reported an I/O failure.
     TransportError(String),
 }
@@ -49,6 +52,7 @@ impl SessionEnd {
             Self::ServerShutdown => "server_shutdown",
             Self::IdleTimeout => "idle_timeout",
             Self::ProtocolViolation(_) => "protocol_violation",
+            Self::Resynchronise => "resynchronise",
             Self::TransportError(_) => "transport_error",
         }
     }
@@ -125,7 +129,22 @@ pub async fn run(
     };
 
     let handshake = match handshake(&mut socket, &journal, &connection_id, &hello, &config).await {
-        Ok(handshake) => handshake,
+        Ok(HandshakeOutcome::Recovered(handshake)) => handshake,
+        Ok(HandshakeOutcome::Resynchronise(reason)) => {
+            // The Welcome said `resync_required`; nothing may follow it. A
+            // bridge or a ReplayComplete here would describe a recovery that
+            // did not happen, and the client would advance past frames it is
+            // never going to receive.
+            let _ = send_going_away(
+                &mut socket,
+                &app,
+                &connection_id,
+                pb_events::CloseReason::ResyncRequired,
+                reason,
+            )
+            .await;
+            return SessionEnd::Resynchronise;
+        }
         Err(end) => return end,
     };
 
@@ -410,6 +429,54 @@ struct Handshake {
     initial_written: u64,
 }
 
+/// Two outcomes, because "the handshake was answered" is not the same as "the
+/// client can be recovered". `Resynchronise` means the Welcome has already been
+/// written with `resync_required`, and the session must end there.
+enum HandshakeOutcome {
+    Recovered(Handshake),
+    /// The session must end after the `Welcome`. The string is the reason sent
+    /// with `GoingAway`, so an operator reading the log knows which of the two
+    /// ways the recovery fell short.
+    Resynchronise(&'static str),
+}
+
+/// The channel set a resuming client claims it was reading before.
+///
+/// Returns `None` when the claim cannot be trusted: an empty scope names no
+/// channels, and an unknown value means the client is from a build this server
+/// does not understand. Both make the window unprovable, and neither may be
+/// normalised into something that looks like a proof — `channels::normalize`
+/// would happily turn both into the default set.
+fn declared_scope(raw: &[i32]) -> Option<BTreeSet<i32>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let known = channels::all_channels();
+    let mut scope = BTreeSet::new();
+    for value in raw {
+        if !known.contains(value) {
+            return None;
+        }
+        scope.insert(*value);
+    }
+    Some(scope)
+}
+
+/// Whether the channels granted now are covered by the ones the client says it
+/// was reading before.
+///
+/// Replay can only prove what it delivered on the channels it selected. If the
+/// client now reads a channel it did not read before, events published there
+/// while it was away were never in its window, so the window is incomplete even
+/// though the replay itself succeeded. A narrower scope needs no compensation —
+/// dropping a channel cannot lose events for the channels that remain.
+fn scope_proves_coverage(granted: &BTreeSet<i32>, claimed: &[i32]) -> bool {
+    match declared_scope(claimed) {
+        Some(previous) => granted.is_subset(&previous),
+        None => false,
+    }
+}
+
 /// Answers `Hello` with `Welcome`, replaying missed messages when possible.
 async fn handshake(
     socket: &mut WebSocket,
@@ -417,7 +484,7 @@ async fn handshake(
     connection_id: &str,
     hello: &pb_events::Hello,
     config: &SessionConfig,
-) -> Result<Handshake, SessionEnd> {
+) -> Result<HandshakeOutcome, SessionEnd> {
     let client = if hello.client.trim().is_empty() {
         config.default_client.clone()
     } else {
@@ -443,7 +510,7 @@ async fn handshake(
     // from exactly that watermark without a gap or an overlap.
     let snapshot = journal.replay_snapshot(hello.resume_after, &hello.epoch, keep);
 
-    let (resync_required, replayed_from, missed) = match &snapshot.outcome {
+    let (unavailable, replayed_from, missed) = match &snapshot.outcome {
         ReplayOutcome::UpToDate => (false, 0, Vec::new()),
         ReplayOutcome::Messages(messages) => (
             false,
@@ -461,18 +528,28 @@ async fn handshake(
         }
     };
 
-    // A client resuming without naming the channels it was reading is treated
-    // as a narrower scope: it may have missed events published on channels it
-    // has only just subscribed to, so the window in front of its position is
-    // not complete even though the replay itself succeeds.
-    let resume_scope_known = hello.resume_after == 0 || !hello.resume_scope.is_empty();
-    let history_complete = snapshot.history_complete(hello.resume_after) && resume_scope_known;
-    if !resume_scope_known {
+    // A recovery can only claim a complete window when the channels it now
+    // covers were all covered before. `resume_scope` carries the set the
+    // client was granted last time; a scope that shrank is safe, a scope that
+    // grew is not, and a scope that cannot be read at all is not either.
+    let scope_covers =
+        hello.resume_after == 0 || scope_proves_coverage(&granted, &hello.resume_scope);
+    let history_complete = snapshot.history_complete(hello.resume_after) && scope_covers;
+    if hello.resume_after != 0 && !scope_covers {
         debug!(
             requested_after = hello.resume_after,
-            "client resumed without resume_scope; reporting history_complete=false"
+            "the resume scope does not cover the granted channels; reporting history_complete=false"
         );
     }
+
+    // A resume is either provably complete or it is not a resume at all. The
+    // two ways it can fall short are different — the ring no longer holds the
+    // position, or the channels now wanted were not all covered before — but
+    // the consequence is the same: the replay window cannot explain every
+    // frame the client is about to receive, so sending `ReplayComplete` would
+    // hand it a success boundary over a hole. A fresh client (`resume_after ==
+    // 0`) is exempt: it has no prior state to be missing.
+    let resync_required = unavailable || (hello.resume_after != 0 && !history_complete);
 
     let welcome = pb_events::Welcome {
         client: client.clone(),
@@ -523,6 +600,18 @@ async fn handshake(
         ));
     }
 
+    if resync_required {
+        // The Welcome has been written and says so. Stop here: there is no
+        // replay to buffer and no bridge to take, and continuing would leave
+        // the client with a success-shaped recovery it cannot use.
+        let reason = if unavailable {
+            "the requested position is outside the retained journal"
+        } else {
+            "the resumed history is not provably complete for the granted channels"
+        };
+        return Ok(HandshakeOutcome::Resynchronise(reason));
+    }
+
     let mut written = 0u64;
     for missed_message in &missed {
         if send(socket, missed_message, config).await.is_err() {
@@ -533,11 +622,11 @@ async fn handshake(
         written += 1;
     }
 
-    Ok(Handshake {
+    Ok(HandshakeOutcome::Recovered(Handshake {
         granted,
         through: snapshot.through,
         initial_written: written,
-    })
+    }))
 }
 
 /// Handles one decoded client frame. Returns `Some(end)` to stop the session.

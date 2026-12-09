@@ -16,6 +16,7 @@ use std::time::Duration;
 use common::TestEngine;
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
+use quant_engine::config::Config;
 use quant_engine_api::RequestContext;
 use quant_proto::v1::common as pb_common;
 use quant_proto::v1::events as pb_events;
@@ -105,6 +106,37 @@ async fn handshake_resuming_with_scope(
     epoch: &str,
     resume_scope: Vec<pb_events::Channel>,
 ) -> pb_events::Welcome {
+    hello_resuming(
+        socket,
+        subscribe,
+        resume_after,
+        epoch,
+        resume_scope.iter().map(|c| *c as i32).collect(),
+    )
+    .await
+}
+
+/// Same as [`handshake_resuming_with_scope`], but the scope is raw wire values.
+///
+/// Needed to send a channel this server does not know: a newer client may name
+/// one, and the reply must not treat it as proof of anything.
+async fn handshake_resuming_with_raw_scope(
+    socket: &mut Socket,
+    subscribe: Vec<pb_events::Channel>,
+    resume_after: u64,
+    epoch: &str,
+    resume_scope: Vec<i32>,
+) -> pb_events::Welcome {
+    hello_resuming(socket, subscribe, resume_after, epoch, resume_scope).await
+}
+
+async fn hello_resuming(
+    socket: &mut Socket,
+    subscribe: Vec<pb_events::Channel>,
+    resume_after: u64,
+    epoch: &str,
+    resume_scope: Vec<i32>,
+) -> pb_events::Welcome {
     send(
         socket,
         pb_events::ClientMessage {
@@ -115,7 +147,7 @@ async fn handshake_resuming_with_scope(
                 subscribe: subscribe.iter().map(|c| *c as i32).collect(),
                 resume_after,
                 epoch: epoch.to_owned(),
-                resume_scope: resume_scope.iter().map(|c| *c as i32).collect(),
+                resume_scope,
             })),
         },
     )
@@ -1218,5 +1250,353 @@ async fn the_recovery_boundary_does_not_duplicate_live_frames() {
     assert_eq!(
         sequences, sorted,
         "the recovery boundary must not duplicate or reorder frames"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Recovery rejection and scope coverage (D-13-B blockers)
+// ---------------------------------------------------------------------------
+
+/// Starts an engine whose journal already holds `at_least` events.
+///
+/// A resume needs a position that actually exists: `resume_after = 1` is only
+/// meaningful once sequence 1 was issued, and the pump applies events
+/// asynchronously, so the fixture polls instead of assuming a sleep sufficed.
+async fn engine_with_journal(at_least: u64) -> TestEngine {
+    let engine = TestEngine::start().await;
+    for index in 0..at_least {
+        engine.app.events().log(
+            &context(),
+            "info",
+            "integration-test",
+            &format!("resume-probe-{index}"),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if engine.journal_handle().last_sequence() >= at_least {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        engine.journal_handle().last_sequence() >= at_least,
+        "the fixture must publish the position it is about to resume from"
+    );
+    assert_eq!(
+        engine.journal_handle().evicted_before(),
+        0,
+        "this fixture must not evict, or the resume would be refused for an unrelated reason"
+    );
+    engine
+}
+
+/// Starts an engine whose ring has evicted at least two events.
+///
+/// A small capacity is the only way to reach the eviction branch: retention is
+/// a ring behaviour, not something a caller can request in a handshake.
+async fn engine_with_evicted_journal() -> TestEngine {
+    let mut config =
+        Config::from_toml_str(include_str!("../../../config/test.toml")).expect("test config");
+    config.websocket.journal_capacity = 3;
+    let engine = TestEngine::start_with(config).await;
+
+    for index in 0..8 {
+        engine.app.events().log(
+            &context(),
+            "info",
+            "integration-test",
+            &format!("evict-probe-{index}"),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if engine.journal_handle().evicted_before() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        engine.journal_handle().evicted_before() >= 2,
+        "the fixture must evict before it can ask for an evicted position"
+    );
+    engine
+}
+
+/// Reads frames until the session ends and fails unless the ending is a
+/// resync request with no success boundary.
+///
+/// This is the half the `Welcome` cannot prove. A server that says
+/// `resync_required` and then goes on to bridge and complete looks correct to
+/// a client that only inspected the flag, while it has in fact told the client
+/// to refetch and then advanced it anyway.
+async fn expect_resync_close(socket: &mut Socket) {
+    for _ in 0..12 {
+        match next_binary(socket).await {
+            Some(message) => match message.body {
+                Some(pb_events::server_message::Body::ReplayComplete(_)) => panic!(
+                    "an unavailable recovery must never report completion: the client would treat \
+                     a position it never reached as a resynchronised one"
+                ),
+                Some(pb_events::server_message::Body::GoingAway(away)) => {
+                    assert_eq!(
+                        away.reason,
+                        pb_events::CloseReason::ResyncRequired as i32,
+                        "the session must end asking for a resync, not with code {}",
+                        away.reason
+                    );
+                    return;
+                }
+                _ => continue,
+            },
+            None => break,
+        }
+    }
+    panic!("the session must end with GoingAway(ResyncRequired) and no ReplayComplete");
+}
+
+#[tokio::test]
+async fn a_position_beyond_the_journal_ends_the_session_with_a_resync() {
+    // `resume_after` ahead of the server means the client is talking to a
+    // process that never issued that number. Replaying nothing and then
+    // bridging would hand it a stream it believes continues its old one.
+    let engine = TestEngine::start().await;
+    let epoch = engine.journal_handle().epoch();
+    let mut socket = connect(&engine).await;
+
+    let welcome = handshake_resuming(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        1_000_000,
+        &epoch,
+    )
+    .await;
+    assert!(
+        welcome.resync_required,
+        "the Welcome must say the recovery failed"
+    );
+    assert_eq!(welcome.replayed_from, 0, "nothing may be replayed");
+
+    expect_resync_close(&mut socket).await;
+}
+
+#[tokio::test]
+async fn a_position_from_another_epoch_ends_the_session_with_a_resync() {
+    // The epoch is the only thing that distinguishes "same position, new
+    // process" from "same position". Sequence numbers restart at 1, so a stale
+    // position can fall inside the new range and look perfectly resumable.
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+
+    let welcome = handshake_resuming(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        1,
+        "an-epoch-from-a-previous-process",
+    )
+    .await;
+    assert!(
+        welcome.resync_required,
+        "a foreign epoch is never resumable"
+    );
+    assert_eq!(welcome.replayed_from, 0, "nothing may be replayed");
+
+    expect_resync_close(&mut socket).await;
+}
+
+#[tokio::test]
+async fn a_position_the_ring_has_evicted_ends_the_session_with_a_resync() {
+    // Retention is the third way a recovery fails, and the one that grows more
+    // likely the longer a client stays away.
+    let engine = engine_with_evicted_journal().await;
+    let epoch = engine.journal_handle().epoch();
+    let mut socket = connect(&engine).await;
+
+    let welcome = handshake_resuming(&mut socket, vec![pb_events::Channel::Log], 1, &epoch).await;
+    assert!(
+        welcome.resync_required,
+        "a position the ring no longer holds cannot be replayed"
+    );
+    assert_eq!(
+        welcome.first_available_sequence,
+        engine.journal_handle().evicted_before() + 1,
+        "the Welcome must tell the client where the retained window begins"
+    );
+
+    expect_resync_close(&mut socket).await;
+}
+
+#[tokio::test]
+async fn an_equal_resume_scope_keeps_the_history_complete() {
+    let engine = engine_with_journal(2).await;
+    let epoch = engine.journal_handle().epoch();
+    let mut socket = connect(&engine).await;
+
+    let welcome = handshake_resuming_with_scope(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        1,
+        &epoch,
+        vec![pb_events::Channel::Log],
+    )
+    .await;
+    assert!(
+        !welcome.resync_required,
+        "an unchanged scope proves nothing was missed"
+    );
+    assert!(
+        welcome.history_complete,
+        "an unchanged scope must report a complete history"
+    );
+}
+
+#[tokio::test]
+async fn a_narrowed_resume_scope_keeps_the_history_complete() {
+    // Fewer channels than last time can only lose coverage the client chose to
+    // drop, so the retained window still explains every frame being replayed.
+    let engine = engine_with_journal(2).await;
+    let epoch = engine.journal_handle().epoch();
+    let mut socket = connect(&engine).await;
+
+    let welcome = handshake_resuming_with_scope(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        1,
+        &epoch,
+        vec![pb_events::Channel::Log, pb_events::Channel::Health],
+    )
+    .await;
+    assert!(
+        !welcome.resync_required,
+        "a scope that only shrank must still be resumable"
+    );
+    assert!(
+        welcome.history_complete,
+        "the replay window covers the channels being consumed"
+    );
+}
+
+#[tokio::test]
+async fn a_widened_resume_scope_reports_incomplete_history() {
+    // This is the silent-loss case: the client now wants Market frames but did
+    // not want them before, so nothing in the journal can tell it what it
+    // missed while it was not subscribed.
+    let engine = engine_with_journal(2).await;
+    let epoch = engine.journal_handle().epoch();
+    let mut socket = connect(&engine).await;
+
+    let welcome = handshake_resuming_with_scope(
+        &mut socket,
+        vec![pb_events::Channel::Log, pb_events::Channel::Market],
+        1,
+        &epoch,
+        vec![pb_events::Channel::Log],
+    )
+    .await;
+    assert!(
+        !welcome.history_complete,
+        "a widened scope cannot claim completeness"
+    );
+    assert!(
+        welcome.resync_required,
+        "and it must ask for a refetch rather than resume silently"
+    );
+
+    expect_resync_close(&mut socket).await;
+}
+
+#[tokio::test]
+async fn a_partially_overlapping_resume_scope_reports_incomplete_history() {
+    // Neither set contains the other: the old scope had Health, the new one
+    // wants Market, so the previous grant proves nothing about either.
+    let engine = engine_with_journal(2).await;
+    let epoch = engine.journal_handle().epoch();
+    let mut socket = connect(&engine).await;
+
+    let welcome = handshake_resuming_with_scope(
+        &mut socket,
+        vec![pb_events::Channel::Log, pb_events::Channel::Market],
+        1,
+        &epoch,
+        vec![pb_events::Channel::Log, pb_events::Channel::Health],
+    )
+    .await;
+    assert!(
+        !welcome.history_complete,
+        "overlap is not coverage: every granted channel must have been covered"
+    );
+
+    expect_resync_close(&mut socket).await;
+}
+
+#[tokio::test]
+async fn an_empty_resume_scope_reports_incomplete_history() {
+    // A client that cannot remember what it was granted must not be treated as
+    // having been granted everything.
+    let engine = engine_with_journal(2).await;
+    let epoch = engine.journal_handle().epoch();
+    let mut socket = connect(&engine).await;
+
+    let welcome = handshake_resuming_with_scope(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        1,
+        &epoch,
+        Vec::new(),
+    )
+    .await;
+    assert!(
+        !welcome.history_complete,
+        "an absent scope is not a complete scope"
+    );
+
+    expect_resync_close(&mut socket).await;
+}
+
+#[tokio::test]
+async fn an_unknown_channel_in_the_resume_scope_reports_incomplete_history() {
+    // A newer client may name a channel this server does not know. Silently
+    // filtering it would turn an unreadable set into a readable one and
+    // manufacture a proof of coverage.
+    let engine = engine_with_journal(2).await;
+    let epoch = engine.journal_handle().epoch();
+    let mut socket = connect(&engine).await;
+
+    let welcome = handshake_resuming_with_raw_scope(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        1,
+        &epoch,
+        vec![pb_events::Channel::Log as i32, 99],
+    )
+    .await;
+    assert!(
+        !welcome.history_complete,
+        "a scope this server cannot read must not be treated as covering everything"
+    );
+
+    expect_resync_close(&mut socket).await;
+}
+
+#[tokio::test]
+async fn a_fresh_client_is_not_bound_by_a_previous_scope() {
+    // `resume_after == 0` means "nothing to prove": the client is starting
+    // over, so it may subscribe to whatever it likes.
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+
+    let welcome = handshake_resuming_with_scope(
+        &mut socket,
+        vec![pb_events::Channel::Log, pb_events::Channel::Market],
+        0,
+        "",
+        Vec::new(),
+    )
+    .await;
+    assert!(
+        !welcome.resync_required,
+        "a fresh client has no previous scope to violate"
     );
 }
