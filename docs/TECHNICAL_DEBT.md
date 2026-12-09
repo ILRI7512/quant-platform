@@ -37,7 +37,7 @@
 | D-10 | Web ESLint 规则集极简 | S3 | P2 | open | 任意 | 引入 type-aware 规则 |
 | D-11 | 拆解路径上的错误吞噬 | S3 | P2 | open（评审规则） | 持续 | 每个 `let _ =` 保留理由注释 |
 | D-12 | 真实进程测试的端口竞态 | S3 | P2 | open | M3 | 改为父进程传入已绑定 fd，或 worker 侧 stdio 化 |
-| D-13 | 落后 pump 让断线客户端误以为已同步 | S2 | **P1** | open | M3，**任何 worker 运行前** | 见 R-10 |
+| D-13 | 落后 pump 让断线客户端误以为已同步 | S2 | **P1** | open（A、B 已落地；C/D/E 未做） | M3，**任何 worker 运行前** | 见 R-10、§3ter.5 |
 | D-14 | `EngineEvent` 是封闭枚举，无边界表示 | S3 | P2 | open | M4 | 依赖 ADR-0008 实施 |
 | D-15 | 没有可注入时钟 | S3 | P2 | open | M3（ADR-0012 待批） | ADR-0012 被接受 |
 | D-16 | 生命周期事件没有组件身份 | S3 | P2 | open | M5 | 加 `component` 字段（增量） |
@@ -145,10 +145,38 @@ D-13-A（序号模型）已落地，但它**只解开 D-13 的一半**，D-13 �
 
 **解除条件中仍未满足的部分**（因此不得关闭）：
 
-1. `history_complete` 还没有到达客户端 —— 需要 D-13-B 的 `ReplayComplete` 及配套字段；
-2. `Gap` 仍不存在，`Lagged` 依旧只写 `warn!` 并静默漏帧（D-13-B/C）；
+1. ~~`history_complete` 还没有到达客户端~~ —— **已解除**，见 §3ter.5；
+2. `Gap` 仍不存在，`Lagged` 依旧只写 `warn!` 并静默漏帧（D-13-C）；
 3. 竞态 B（§3ter.1 末段）未验证，G-07 未实现；
 4. AUD-18 的客户端消费侧（收到 `history_complete == false` 时做什么）属 D-30-A，未实现。
+
+### 3ter.5 D-13-B 已完成的部分（ReplayComplete 与恢复边界）
+
+D-13-B 已落地：**客户端现在能知道"这次恢复的历史是否完整"**，并且恢复期的
+"重放 / 实时"边界由服务端排序。D-13 仍为 `open`，因为 Gap 与 `Lagged` 塌缩未处理。
+
+| 已满足 | 证据 |
+| --- | --- |
+| 恢复终点有显式信号 | `ReplayComplete{through, replayed, contains_gap}`（`ServerMessage` oneof 14），`sequence == 0`，不进 Journal、不参与重放、不推进消费位置 |
+| 重放水位原子取得 | `SharedJournal::replay_snapshot()` 在**一把锁**内完成水位读取、淘汰判定与帧复制（§3ter.1 的 D-13-B 约束） |
+| 桥接水位原子取得 | `SharedJournal::bridge_snapshot(after, keep)`，`through >= replay_snapshot().through` 由并发用例守护 |
+| 桥接区间被淘汰时不静默 | `GoingAway{ResyncRequired}` + `CLOSE_REASON_RESYNC_REQUIRED = 5`，**不发假造的长度** |
+| 重放与实时恰好接续一次 | 订阅在初始重放成功后建立；桥接快照 `(through, frames]` 逐帧补发；`sequence <= through` 的实时帧被丢弃（R-01，代码在 `session.rs` 的 `bus.recv()` 分支） |
+| 历史是否残缺可被表达 | `Welcome.history_complete`（11）与 `Welcome.first_available_sequence`（10）；`Hello.resume_scope`（6）为空且 `resume_after > 0` 时按"更窄的未知范围"返回 `history_complete = false` |
+| 序号唯一与稠密 | D-13-A，`SEQUENCE_CONTROL = 0`，保留区间恒为 `evicted_before+1..=last_sequence` |
+
+**未满足、因此仍开放**：
+
+1. **D-13-C**：`Gap` 帧不存在；`broadcast` 的 `Lagged` 仍只 `warn!` 后静默跳过，
+   `contains_gap` 恒为 `false`（当前没有合法路径把它置为 `true`）。总线塌缩丢帧
+   不会再被误报为"历史完整"——`ReplayComplete` 只声明**重放阶段**的完整性，
+   这一点已写入字段注释——但**实时阶段的漏帧仍然不可见**，这正是 D-13-C 要解决的。
+2. **G-07**：重放与实时投递的竞态只做了结构保证与一个边界用例
+   （`the_recovery_boundary_does_not_duplicate_live_frames`），未做负载下的
+   高并发乱序验证。
+3. **D-30**：客户端消费侧的三水位模型未实现；`history_complete == false` 时
+   目前只记录日志，不改变消费行为。
+4. 桥接探针的发送超时仍依赖 `send_timeout`，不是独立的设计机制（与 `G-02` 同类）。
 
 ### 3ter.3 AUD-15 与 D-19 是同一件事
 

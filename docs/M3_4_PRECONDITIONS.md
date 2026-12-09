@@ -9,7 +9,7 @@
 
 ## 0. 结论
 
-**当前不可开工。** 有 6 项 BLOCKER 未满足，其中 2 项（D-28、D-13-B 的竞态 B）在本轮之前甚至没有登记。
+**当前仍不可开工。** 有 **4 项 BLOCKER 未满足**（B-4 / B-5 / B-6 / B-7），其中 D-13-B 的服务端部分已于 2026-12-09 落地（B-3 为 🟡，未 ✅）。
 
 | 类别 | 数量 |
 | --- | --- |
@@ -51,7 +51,7 @@
 | 设计期发现（v3） | ①`through` 取值定案为 **N2**（桥接快照水位），`through=N1` 会使桥接帧全部 `> through`、R-01 无法去重；②`replayed = initial + bridge`，只计 `send()` 返回 `Ok`；③**订阅必须推迟到初始重放之后**（现 `session.rs:106` 订阅早于 `read_hello`，重放期间零轮询必然积满环）；④新增协议前提 `Hello.resume_scope`（字段 6，`features` 让位到 7），用于解决"订阅范围变化后仍推进全局水位"的不安全假设；⑤`ReplayComplete` 语义定为"恢复事务成功"，失败路径**不发**终止帧（推翻 v1 的"总是发送"）；⑥v2 的前置 I-8 由「订阅后置 + 阶段 4 溢出探针 + 终止帧仅成功路径」取代 |
 | 设计期发现（v3.1） | ①**N1 与初始重放不同源**：`last_sequence()` 与 `replay_after()` 各自 `lock()`，两次锁之间可 `push()` → 禁止该拼装，改为单锁 `replay_snapshot()`（设计 §2.5，前置 P-6）；②**N2 与桥接内容不同源**：同理，`bridge_snapshot()` 必须单锁返回 `{through, frames, complete}`；③**Fresh + 淘汰的 N1 定义错误**：v3 写 `N1 = first_available-1`，会让桥接区间把初始重放已发的消息再发一遍，改为 `N1 = 快照末号`；④**文档内部订阅顺序冲突**：§6.1 要求后移、§6.2 却写"保留现状"，v3.1 全文统一；⑤测试矩阵统计笔误（`I` 类 38 → 42），v3.1 改为脚本机械重算并附可执行校验 |
 | 新增前置（v3.1） | **P-6 `SharedJournal::replay_snapshot()` / `bridge_snapshot()`**：单锁返回水位+判定+消息；临界区内禁止 `send()`/`await`/`try_recv()`。v3 的"调用方可自行采样 `last_sequence()`"已作废——该路径必然产生竞态 |
-| 状态 | ❌ **未实现**（设计完成不等于可勾选） |
+| 状态 | 🟡 **服务端契约已实现**（2026-12-09，D-13-B 实施轮）：`replay_snapshot()` / `bridge_snapshot()` 单锁、订阅后置、桥接补发、R-01 过滤、`ReplayComplete`、`resume_scope`、`first_available_sequence`、`history_complete` 全部落地，Rust 331 项 / Python 111 项 / Web 49 项 / 端到端全绿。**仍未 ✅**：`contains_gap=true` 无生产路径（阻塞于 B-4）、G-07 的负载级乱序验证未做、`RB-08` 未执行。 |
 
 **B-3 的依赖与阻塞**：
 
@@ -59,8 +59,8 @@
 | --- | --- |
 | 依赖 | B-2（D-13-A）已 ✅ |
 | 阻塞 B-3 内部一项验收 | `contains_gap=true` 的真实路径需要 `Gap` 帧，**属 D-13-C**；矩阵 `RB-08` 标「阻塞」，D-13-B 内不构造假绿 |
-| R-01 裁决 | **本轮裁定：纳入 D-13-B**（过滤点 `session.rs:199` 之后、`message_in` 之前；`sequence==0` 与 Health 快照豁免；`Lagged` 不受过滤影响）。仍待人工确认后实施 |
-| 结构改造（待授权） | 「订阅后置 + 单次 Journal 桥接」：把 `frames.subscribe()` 从 `session.rs:106` 移到初始重放成功之后，`handshake` 需交出 `bus` 与 `G`；两次快照各自单锁。**需单独授权**。v3/v3.1 均判定**不需要 ADR-0017**——不改变 ADR-0016 的任何决定 |
+| R-01 裁决 | **已裁定并实施**（过滤点：`bus.recv()` 的 `Ok(message)` 分支、`message_in()` 之前；`sequence==0` 豁免；`Lagged` 不受过滤影响） |
+| 结构改造（已实施） | 「订阅后置 + 单次 Journal 桥接」：`frames.subscribe()` 已从 `run()` 开头移到初始重放成功之后，`Handshake` 交出 `granted/through/initial_written`；两次快照各自单锁。**未引入 ADR-0017**——未改变 ADR-0016 的任何决定 |
 | 测试设施缺口 | 确定性触发 `Lagged` 需可注入的容量/发送延迟钩子；`TestEngine::start_with(Config)` 可设小 `event_buffer`，但无法稳定拉长重放窗口。矩阵中 23 条需新建设施（v3.1 重算） |
 | 被 B-3 阻塞 | B-4（`Gap` 需要 `contains_gap` 与 `through` 边界）、B-6（客户端三水位需要去重上界） |
 
@@ -107,11 +107,11 @@
 ```text
 B-1 (ADR Accepted) ✅
    │
-   ├── B-2 (D-13-A) ──┬── B-3 (D-13-B) ──┐
-   │                  ├── B-4 (C/D/E)  ──┤
-   │                  │                  ├── B-6 (D-30-B/C) ── M3.4
-   │                  └──────────────────┤
-   └── B-5 (D-30-A) ── B-6 ──────────────┘
+   ├── B-2 (D-13-A) ✅ ──┬── B-3 (D-13-B) 🟡 ──┐
+   │                     ├── B-4 (C/D/E)  ❌ ──┤
+   │                     │                     ├── B-6 (D-30-B/C) ── M3.4
+   │                     └─────────────────────┤
+   └── B-5 (D-30-A) ❌ ── B-6 ─────────────────┘
 
 B-7 (D-28) 建议与 B-2 并行
 ```
@@ -145,7 +145,7 @@ D-13-A 已实现并有测试，但**只覆盖 `S-01`…`S-05` 这五项**；矩�
 | S-01 | `s01_consecutive_pushes_never_leave_a_hole` | 同上 | ✅ |
 | S-01 | `s01_an_empty_journal_reports_first_available_after_last` | 同上 | ✅ |
 | S-01 | `s01_control_frames_are_outside_the_sequence_space` | 同上 | ✅ |
-| S-02 | `s02_control_frames_carry_no_stream_position`、`s02b_an_incompatible_protocol_ends_with_a_sequence_free_error` | `crates/engine-server/tests/push_channel.rs` | ✅ **五类**（`Welcome`/`Ack`/`Pong`/`GoingAway`/`Error`）；`ReplayComplete` 属 D-13-B，未声称 |
+| S-02 | `s02_control_frames_carry_no_stream_position`、`s02b_an_incompatible_protocol_ends_with_a_sequence_free_error` | `crates/engine-server/tests/push_channel.rs` | ✅ **五类**（`Welcome`/`Ack`/`Pong`/`GoingAway`/`Error`）；`ReplayComplete` 的 `sequence == 0` 已由 D-13-B 实施并覆盖（`a_recovery_ends_with_a_sequence_free_replay_complete`） |
 | S-03 | `does not advance its position for connection-private control frames`、`does not advance its position for an Error frame` | `web/src/api/pushChannel.test.ts` | ✅ |
 | S-04 | `s04_concurrent_pushes_never_repeat_or_regress` | `crates/engine-server/src/ws/hub.rs` | ✅ |
 | S-05 | 删除 `reserve()`/`record()` 后调用点编译失败（E0599） | 编译器 | ✅（已实测后恢复删除状态） |
@@ -158,17 +158,17 @@ D-13-A 已实现并有测试，但**只覆盖 `S-01`…`S-05` 这五项**；矩�
 > [`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md) §9.7.0。S-02/S-03 的断言以"有无 Journal 位置"
 > 为判据，因此对 ② 同样成立。
 
-**这 5 项之外仍然没有运行任何测试。** 其余 35 项在协议文档里是设计矩阵，没有实现。
+**这 5 项之外仍然没有运行任何测试。** 其余 45 项在协议文档里是设计矩阵，没有实现。
 
 ---
 
 ## 5. 本清单不声称的事
 
-- **不声称任何代码已实现或已修复。** B-2…B-6 全部是 ❌。
-- **不声称 §4 的 40 项测试存在。** 除 S-01…S-05（D-13-A 已实现并通过）外，其余 35 项仍只有设计条目。
-- **不声称 B-1 让 D-13 前进了一步。** ADR 被接受只确定规则，不产生代码。
+- ~~**不声称任何代码已实现或已修复。** B-2…B-6 全部是 ❌。~~ **已过期**：B-2 ✅、B-3 🟡（服务端契约落地，G-07/RB-08 未做）、B-5/B-6 仍 ❌、B-4 ❌。
+- **不声称 §4 的 53 项测试存在。** 除 S-01…S-05（D-13-A）与本轮新增的 4 项 D-13-B 集成用例、1 项并发用例、2 项 hub 快照用例之外，其余仍只有设计条目。
+- ~~**不声称 B-1 让 D-13 前进了一步。**~~ 已过期：B-1 后经 B-2、B-3 两轮实施，D-13 的服务端部分已落地。
 - **不声称竞态 B 已复现。** 它是从代码推导的 `suspected`，需要负载测试。
-- **不声称 D-13 / D-30 可以关闭。** 两者均为 `open`。
+- **不声称 D-13 / D-30 可以关闭。** 两者均为 `open`：D-13 的 `Gap`（D-13-C）与客户端消费侧（D-30）未做。
 
 ---
 

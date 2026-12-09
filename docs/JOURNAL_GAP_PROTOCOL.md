@@ -5,7 +5,8 @@
 - **关联 ADR**：[`adr/0016-journal-sequence-model.md`](adr/0016-journal-sequence-model.md)（方案 D，**Accepted**）
 - **关联问题**：D-13、D-30、AUD-12、AUD-15、AUD-16、AUD-17、AUD-18、AUD-19、AUD-20、AUD-21
 - **实施检查清单**：[`M3_4_PRECONDITIONS.md`](M3_4_PRECONDITIONS.md)
-- **本文性质**：规范。每一条结论带证据标签（§12）。**没有任何一条是实现或测试结果。**
+- **实施状态（2026-12-09）**：**D-13-A 与 D-13-B 的服务端契约已落地**——§4 序号模型、§4.3.1 Fresh 短路、§5 `ReplayComplete`、§5.4 订阅后置、§6 恢复边界、§6.1 R-01、§7 `resume_scope`、§8 桥接快照均已实现并有测试；**§9 `Gap` 未实现**（D-13-C），§10 矩阵中相应条目仍未执行。协议变更对外统一记入 [`CHANGELOG.md`](../CHANGELOG.md)。
+- **本文性质**：规范。每一条结论带证据标签（§12）。**"实施状态"一行是唯一会随实施推进而更新的地方；正文仍按设计时点陈述。**
 
 ---
 

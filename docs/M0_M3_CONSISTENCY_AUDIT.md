@@ -27,6 +27,7 @@
 | 1.5 | 2026-12-09 | `bea58fe` | `3b5149c`（未变） | 无新增 AUD；AUD-12 补 §5.6.3 竞态 B；AUD-15 明确**不阻塞** D-13 | 第六轮：J-1…J-5 裁决落实为文档，ADR-0016 转 Accepted，新增 M3.4 前置清单 |
 | 1.6 | 2026-12-09 | `be7cfb5` | `be7cfb5`（未变） | 无新增 AUD；回填 AUD-18 的代码侧状态（D-13-A 已实现序号模型）；条目总数不变 | 第七轮：D-13-A 实施后回填审计记录 |
 | 1.7 | 2026-12-09 | `1c151f7` | `1c151f7`（未变） | 无新增 AUD；S-02 覆盖到第五类控制帧 `Error`；`sequence = 0` 的语义从「控制帧」收窄为「不携带 Journal 序号」，并分出非 Journal 数据帧 | B-2 收尾：补 `Error` 用例、明确三类帧分类 |
+| 1.8 | 2026-12-09 | `0ad0124` | `0ad0124`（未变） | 无新增 AUD；回填 **AUD-18（服务端闭合）、AUD-19（闭合）、AUD-20（闭合）、AUD-21（闭合）** 的实施状态；D-13-B 落地 | D-13-B 实施后回填审计记录 |
 
 ### 0.1.1 v1.2 复核的方式与边界
 
@@ -366,7 +367,7 @@ Rust 分项（便于复核，均为实测）：
 - **为什么现有测试没抓到**：`push_channel.rs:196` 的 `assert!(!welcome.resync_required, "a fresh session needs no resync")` 只在**空** Journal 上验证；它守住了"空环不误报"，但没守住"淘汰后不误报"。
 - **修复建议**：`resume_after == 0` 必须**先于**淘汰判定短路为 `Fresh`，并另用 `history_complete` 表达"你拿到的历史因保留策略而残缺"。见 `JOURNAL_GAP_PROTOCOL.md` §4.3.1–4.3.4。
 - **关联**：`JOURNAL_GAP_PROTOCOL.md` §4.3.2、测试矩阵第 2 项
-- **状态（2026-12-09，D-13-A）**：**代码已修**。`hub.rs` 的 `replay_after` 现在先算 `fresh = resume_after == SEQUENCE_CONTROL`，Fresh 直接跳过淘汰判定；`history_complete` 作为 `Replay::Messages` 的字段返回。回归测试 `f02_eviction_does_not_resync_a_fresh_client` 在 `evicted_before > 0` 的环上断言 Fresh 得到 `Messages { history_complete: false }` 而非 `Unavailable`。**注意**：这只消除了活锁的一半，AUD-18 在"客户端如何消费 `history_complete`"这一侧仍未闭合，归属 D-13-B/D-30，故 D-13 不因此关闭。
+- **状态（2026-12-09，D-13-B）**：**服务端已闭合**。`history_complete` 现在到达客户端两条路径：`Welcome.history_complete`（11）与 `ReplayComplete`（`ServerMessage` oneof 14）。回归测试 `a_resume_without_a_scope_reports_incomplete_history`。客户端"收到 `false` 后做什么"仍未实现，属 D-30，因此 AUD-18 在消费侧保持 `open`，但不阻塞 D-13 的服务端解除条件。
 
 ### AUD-19 · S2 · confirmed · 重复投递
 
@@ -374,7 +375,8 @@ Rust 分项（便于复核，均为实测）：
 - **实际实现**：会话在读 `Hello` **之前**就 `frames.subscribe()`（`:106`），随后 `read_hello()`（可能因网络延迟任意长）与 `handshake()`（内部才快照 `replay_after`）。
 - **判断**：该窗口内被 pump 发布的帧既在重放快照里，也已经在会话的总线缓冲中——**同一帧被投递两次**。客户端 `case "event"` 对 `decoded.sequence` 不做去重就调用 `onEvent`，因此业务消费者会看到重复事件。`advanceTo` 只保护恢复位置，不保护消费者。
 - **后果范围**：重复应用（幂等事件无害，非幂等事件有害）。当前事件类型都是状态快照类（Health/Log），观察不到伤害；但这不能作为"所以没关系"的理由——它是由实现顺序决定的契约缺口。
-- **修复建议**：`Welcome` 增加 `replayed_through`（AUD-17 的字段），客户端在重放阶段丢弃 `sequence <= replayed_through` 的实时帧。见 `JOURNAL_GAP_PROTOCOL.md` §6.1。
+- **修复建议**：~~`Welcome` 增加 `replayed_through`~~ —— 该方案在第五轮被撤回（它无法区分"重放为空"与"重放末尾恰为最后一帧"）。**实际采用**：订阅延后 + 桥接快照 + `ReplayComplete` 边界，见 `JOURNAL_GAP_PROTOCOL.md` §6.1。
+- **状态（2026-12-09，D-13-B）**：**已闭合**。`session.rs` 不再在读 `Hello` 之前订阅：初始重放成功后才 `frames.subscribe()`，随后按 `bridge_snapshot(through, keep)` 逐帧补发 `(through, ...]`，实时分支再以 `sequence <= through` 丢弃重复（R-01）。回归测试 `the_recovery_boundary_does_not_duplicate_live_frames`。
 - **关联**：`JOURNAL_GAP_PROTOCOL.md` §1.3 P-6、测试矩阵第 12 项
 
 ### AUD-20 · S2 · confirmed（机制）/ suspected（可达性）· 单连接内序号与投递顺序不一致
@@ -384,6 +386,7 @@ Rust 分项（便于复核，均为实测）：
 - **判断**：当 `Ping` 分支先被选中时，会话立即 `reserve()` 并发送 `Pong(seq N+1)`；此时总线里可能存有序号更小的 `Event(seq N)` 尚未被取出。客户端 `advanceTo` 只前进不后退，`lastSequence` 会停在 `N+1`；若此刻断线，`resume_after = N+1`，而 `replay_after` 的过滤条件是 `sequence > resume_after`——**序号 N 的帧永远不会被重放**。这是与 D-13 同类的静默丢帧，但成因是投递乱序而非入队溢出。
 - **可达性**：`suspected`。需要一个 `Ping`/`Subscribe` 恰好落在 `push` 与 `publish` 之间，当前无任何测试覆盖，也没有人为复现。但代码中**不存在任何阻止它发生的机制**（没有连接级发送队列、没有序号排序、没有单调屏障）。
 - **修复建议**：根除 `reserve()`——控制帧 `sequence = 0`，`advanceTo(0)` 已是 no-op。这是 `JOURNAL_GAP_PROTOCOL.md` 的**方案 D**。若拒绝方案 D，则必须新增连接级发送顺序屏障与 `gap_watermark` 双保险。
+- **状态（2026-12-09，D-13-A/B）**：**已闭合**。`reserve()` 与 `record()` 均已删除，控制帧 `sequence = 0`；`Welcome.sequence` 不再冒充位置，`resume_after` 只索引 Journal。`events.proto:76-77` 的注释已改写为"正号只由 Journal 分配，控制帧为 0"。
 - **关联**：`JOURNAL_GAP_PROTOCOL.md` §1.3 P-5、§4.5、测试矩阵第 7、22 项
 
 ---
@@ -395,6 +398,7 @@ Rust 分项（便于复核，均为实测）：
 - **判断**：这是一个字段同时被当作两个空间的坐标。`Welcome.sequence`（连接私有）被客户端当作 `resume_after`（全局）回传，等于用一条连接的私有偏移去索引一个全局数组。当前不产生错误，只因 `replay_after` 用 `>` 而非 `==`，且环为空时 `UpToDate` 分支恰好吸收了这个值——**正确性来自比较运算符的宽松性，不是设计**。
 - **为什么不是 AUD-20 的重复**：AUD-20 是**运行时**的投递乱序后果；AUD-21 是**契约**层面的语义错配。即使侥幸不发生乱序，字段注释仍然在误导实现者。
 - **修复建议**：方案 D 直接消除它（`Welcome.sequence = 0`，`advanceTo(0)` 是 no-op）。同时修正 `events.proto:76-77` 的注释，明确"正号只由 Journal 分配，控制帧为 0"。
+- **状态（2026-12-09，D-13-A）**：**已闭合**。`welcome.sequence` 恒为 `SEQUENCE_CONTROL = 0`；`ServerMessage.sequence` 的注释与 `Hello.resume_after` 的注释现在都指向同一个全局 Journal。
 - **关联**：`JOURNAL_GAP_PROTOCOL.md` §1.4、§9.6、ADR-0016 §3
 
 ---

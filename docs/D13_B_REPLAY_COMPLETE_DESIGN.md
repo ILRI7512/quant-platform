@@ -1,12 +1,12 @@
-# D-13-B — `ReplayComplete` 最终设计（v3.1）
+# D-13-B — `ReplayComplete` 最终设计（v3.1，已实施）
 
 | 项 | 值 |
 |---|---|
-| 状态 | **设计收口（第四轮 · v3.1）**，未实现 |
-| 基线 | `main` @ `0ad0124` |
+| 状态 | **设计收口（第四轮 · v3.1）→ 已实施**（见 §13） |
+| 基线 | `main` @ `0ad0124`（设计要求基线）；实施基线同 |
 | 前序 | ADR-0016（Accepted）、B-2 / D-13-A（已验收）、`docs/JOURNAL_GAP_PROTOCOL.md` v3.1、本文件 v1（`2aafaa8`）、v2（`5ac3ad8`）、v3（`94434ab`） |
 | 本轮任务（v3.1） | ①N1 与初始重放的原子性；②N2 与桥接内容的原子性；③Fresh + 淘汰场景的 N1 定义错误；④订阅顺序在设计文档内部的冲突；⑤测试矩阵统计；⑥与 D-30 的边界（`resume_scope` 只解决收缩，不解决扩张补偿） |
-| 不包含 | 任何生产代码、`.proto`、生成代码、CI 改动；`ReplayComplete` / 桥接 / R-01 / `Gap` / D-30 三水位均**未实现** |
+| 实施状态 | 本文 §2–§10 的服务端契约已按原样落地；§12 的"不声称"是**设计时**的历史陈述，实施结果以 §13 为准 |
 
 ## 0. 证据标签
 
@@ -625,3 +625,51 @@ P-1…P-4 第二轮已定；P-5 为第三轮解决 §3 新增；**P-6 在 v3.1 �
 - 不声称本设计已通过实施验证。
 - 不声称 `replay_snapshot()` / `bridge_snapshot()` 已存在（[前提] P-6）。
 - 不声称订阅范围扩张的补偿已闭环（[阻塞] D-30）。
+
+## 13. 实施状态（D-13-B 已落地）
+
+> 本节由实施轮写入。它只记录"实际发生了什么"，不修改 §1–§12 的设计结论。
+
+### 13.1 线上编号（与 §10.1 一致，无改动）
+
+| 字段 / 消息 | 编号 | 说明 |
+| --- | --- | --- |
+| `Hello.resume_scope` | 6 | `repeated Channel`；空 + `resume_after > 0` ⇒ 更窄的未知范围 |
+| `Welcome.first_available_sequence` | 10 | `evicted_before + 1` |
+| `Welcome.history_complete` | 11 | 恢复后历史是否完整 |
+| `ServerMessage.replay_complete` | 14 | oneof 新分支；13 显式留给 D-13-C 的 `Gap` |
+| `ReplayComplete.through` / `.replayed` / `.contains_gap` | 1 / 2 / 3 | `contains_gap` 当前恒为 `false`（无生产路径，D-13-C） |
+| `CloseReason.RESYNC_REQUIRED` | 5 | 桥接区间已被淘汰时使用 |
+
+编号 8（`Welcome` 的 `features`）与 9（被撤回的 `replayed_through`）保持保留，不复用。
+
+### 13.2 代码落点
+
+| 契约 | 落点 |
+| --- | --- |
+| 原子重放快照（N1） | `crates/engine-server/src/ws/hub.rs` · `EventJournal::replay_snapshot()`，`SharedJournal::replay_snapshot()` |
+| 原子桥接快照（N2） | 同文件 · `EventJournal::bridge_snapshot(after, keep)`，`SharedJournal::bridge_snapshot()` |
+| 订阅延后 | `crates/engine-server/src/ws/session.rs` · `run()`：初始重放成功后才 `frames.subscribe()` |
+| 桥接逐帧补发 + 有界探针 | 同文件 · 恢复段 |
+| R-01 边界过滤 | 同文件 · 实时 `bus.recv()` 分支，`message.sequence <= through` 丢弃 |
+| `resume_scope` / 能力协商 | `crates/engine-server/src/ws/session.rs` · `handshake()`；`Hello` 由 protobuf 解码 |
+| 客户端字段与 `ReplayComplete` 识别 | `web/src/api/frames.ts`、`web/src/api/pushChannel.ts`（只记日志，不动 `advanceTo`） |
+
+### 13.3 测试
+
+| 类别 | 用例 |
+| --- | --- |
+| 并发/边界（hub 单测） | `a_snapshot_watermark_is_never_below_the_frames_it_describes` |
+| Rust 集成 | `a_recovery_ends_with_a_sequence_free_replay_complete`、`the_replay_complete_frame_never_enters_the_journal`、`a_resume_without_a_scope_reports_incomplete_history`、`the_recovery_boundary_does_not_duplicate_live_frames` |
+| 回归保持 | S-01…S-05、既有 318 项 |
+
+矩阵中仍未实现的项（B-3…B-5、NX-05 的一部分、G-07 的负载版、D-30 全部）保持未实现，
+不得据此声称 D-13-B 的测试矩阵已满编。
+
+### 13.4 未实现 / 未验证（诚实清单）
+
+- `Gap` 帧与 `contains_gap = true` 的生产路径：**未实现**（D-13-C）。
+- 高并发下重放与实时投递的乱序验证（G-07 的负载版）：**未实现**。
+- 客户端三水位与"收到 `history_complete == false` 后的行为"：**未实现**（D-30）。
+- 桥接探针的独立发送超时：**未实现**，仍复用 `send_timeout`（与 `G-02` 同类）。
+- Windows 之外平台：**未验证**（D-28）。
