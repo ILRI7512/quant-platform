@@ -1,11 +1,11 @@
-# D-13-B — `ReplayComplete` 最终设计（v3）
+# D-13-B — `ReplayComplete` 最终设计（v3.1）
 
 | 项 | 值 |
 |---|---|
-| 状态 | **设计收口（第三轮）**，未实现 |
-| 基线 | `main` @ `3128b3f` |
-| 前序 | ADR-0016（Accepted）、B-2 / D-13-A（已验收）、`docs/JOURNAL_GAP_PROTOCOL.md` v3.1、本文件 v1（`2aafaa8`）、v2（`5ac3ad8`） |
-| 本轮任务 | 统一 N1/N2/`through`/`replayed`；解决订阅范围与全局水位；阶段性不变量；`Unavailable` 与 `ReplayComplete` 的关系；桥接伪代码与有界终止性；R-01 重新锚定；矩阵扩充 |
+| 状态 | **设计收口（第四轮 · v3.1）**，未实现 |
+| 基线 | `main` @ `0ad0124` |
+| 前序 | ADR-0016（Accepted）、B-2 / D-13-A（已验收）、`docs/JOURNAL_GAP_PROTOCOL.md` v3.1、本文件 v1（`2aafaa8`）、v2（`5ac3ad8`）、v3（`94434ab`） |
+| 本轮任务（v3.1） | ①N1 与初始重放的原子性；②N2 与桥接内容的原子性；③Fresh + 淘汰场景的 N1 定义错误；④订阅顺序在设计文档内部的冲突；⑤测试矩阵统计；⑥与 D-30 的边界（`resume_scope` 只解决收缩，不解决扩张补偿） |
 | 不包含 | 任何生产代码、`.proto`、生成代码、CI 改动；`ReplayComplete` / 桥接 / R-01 / `Gap` / D-30 三水位均**未实现** |
 
 ## 0. 证据标签
@@ -56,19 +56,27 @@ v2 的错误做法是把 [设计] 伪代码写成 [代码] 行为。本轮逐条
 
 ## 2. N1 / N2 / `through` / `replayed`
 
-### 2.1 定义
+### 2.1 定义（v3.1：水位只能来自原子快照）
 
 ```
-T1  初始重放开始时刻：读取全局 last_sequence = N1
+T1  replay_snapshot(resume_after, epoch, keep) —— 在**一次** Journal lock 内完成：
+      ① 读 last_sequence → N1
+      ② 判 epoch 不匹配 / 位置超前 / 淘汰边界 / Fresh 短路
+      ③ 复制 (resume_after, N1] 中 keep 接受的消息
     初始重放集合 = (resume_after, N1]
-T2  接收端建立时刻：`frames.subscribe()`（v3 要求从 :106 推迟到此处）
-T3  桥接快照时刻：读取全局 last_sequence = N2
+T2  frames.subscribe()
+T3  bridge_snapshot(N1, keep) —— 在**一次** Journal lock 内完成：
+      ① 读 last_sequence → N2
+      ② 判 N1 >= evicted_before（即 (N1, N2] 是否仍完整保留）
+      ③ 复制 (N1, N2] 中 keep 接受的消息
     桥接集合 = (N1, N2]
 through := N2
 ```
 
-- **N1**——初始重放水位，[设计]。当前 `Replay::Messages` 不返回水位（[代码]，`hub.rs:239-283`），N1 必须由调用方在 `replay_after` 前自行采样 `hub.clock()`（或由 `hub` 一并返回，见 §8 前提 P-1）。
-- **N2**——最终恢复水位，[设计]。桥接快照读到的 `last_sequence`。
+- **N1**——`replay_snapshot()` 返回的 `through`，[设计]。
+  **禁止** `N1 = hub.last_sequence()` 之后再单独调用 `replay_after()`：两次 `lock()` 之间可以发生 `push()`，于是 N1 与重放内容来自不同时刻（v3 的缺陷，见 §2.5）。
+- **N2**——`bridge_snapshot(N1)` 返回的 `through`，[设计]。
+  **禁止** `N2 = hub.last_sequence()` 之后再单独调用 `journal.after()`：两次 `lock()` 之间可以发生淘汰，返回的帧可能已缺前段（v3 的缺陷，见 §2.5）。
 - **`through` = N2**，**唯一关系**。`through = N1` 被否决，理由见 §2.3。
 - **`replayed` = `initial_replay_written + bridge_written`**，[设计]。
   - 只统计**服务端 WebSocket 发送通道 `send()` 返回 `Ok`** 的 Journal 事件帧（层级①）。
@@ -89,6 +97,8 @@ through := N2
 | Q-8 | `replayed != through - resume_after`，任何时刻都不得用差值推导计数 | 通道过滤 |
 | Q-9 | `through` 是**全局**水位，与客户端实收无关；`replayed` 是**过滤后**计数 | 部分通道订阅 |
 | Q-10 | `through` 一旦定值，本次连接生命周期内不再变化 | §4 实时阶段 |
+| Q-11 | **N1、N2 必须由原子快照产生**，不得用「读 `last_sequence()` + 另调 `replay_after()` / `after()`」拼装 | §2.5（v3.1 新增） |
+| Q-12 | 快照交给调用方的消息与其返回水位，必须来自**同一次锁** | §2.5（v3.1 新增） |
 
 ### 2.3 为什么 `through = N2` 而不是 `N1`
 
@@ -105,7 +115,7 @@ through := N2
 |---|---|---|---|---|---|
 | Fresh，Journal 空 | 0 | 0 | 0 | 0 | 是 |
 | Fresh，有历史且完整 | N1=末号 | ≥N1 | N2 | InitialWritten+BridgeWritten | 是 |
-| Fresh，历史已被淘汰 | =`first_available-1` | ≥N1 | N2 | 同上 | 是（`contains_gap=false`；`history_complete=false` 已在 Welcome） |
+| Fresh，历史已被淘汰 | **快照末号**（**≠ `first_available-1`**） | ≥N1 | N2 | 同上 | 是（`contains_gap=false`；`history_complete=false` 在 Welcome；初始重放只含保留区间） |
 | 空重放（`resume_after == last_sequence`） | =`resume_after` | ≥N1 | N2 | 0+BridgeWritten | 是 |
 | 正常重放 | >`resume_after` | ≥N1 | N2 | Initial+Bridge | 是 |
 | 正常桥接（N2 > N1） | >`resume_after` | >N1 | N2 | Initial+Bridge | 是 |
@@ -115,6 +125,86 @@ through := N2
 | 桥接发送失败（`send` 返回 `Err`） | 已定 | 已定 | 未发 | 部分 | **否**（连接结束） |
 | Journal 淘汰（桥接读越界） | 已定 | 已定 | 未发 | 部分 | **否**（`GoingAway`） |
 | 客户端断线 | 任意 | 任意 | 未发或已发 | 视时点 | 视时点（§5.3） |
+
+### 2.5 原子快照接口（v3.1 新增）
+
+`SharedJournal` 现在每个方法各自 `lock()`（[代码] `hub.rs:369-458`），所以 `last_sequence()` 与 `replay_after()` 之间**不是同一个时间点**。v3.1 要求把"读水位 + 判定 + 复制"合并成**单锁**操作。
+
+**接口（[前提] P-6，未实现）**
+
+```rust
+/// 一次 `lock()` 内得到：水位、判定、以及该水位所描述的消息。
+pub struct ReplaySnapshot {
+    pub through: u64,            // N1
+    pub evicted_before: u64,
+    pub outcome: ReplayOutcome,
+}
+
+pub enum ReplayOutcome {
+    UpToDate,                       // 无可发送消息；through = last_sequence
+    Messages(Vec<ServerMessage>),   // (resume_after, through] ∩ keep
+    Unavailable { oldest: u64 },    // epoch 不匹配 / 位置超前 / 非 Fresh 且历史不完整
+}
+
+pub struct BridgeSnapshot {
+    pub through: u64,               // N2
+    pub frames: Vec<ServerMessage>, // (after, through] ∩ keep
+    pub complete: bool,             // (after, through] 在快照时刻是否完整保留
+}
+```
+
+```rust
+impl SharedJournal {
+    pub fn replay_snapshot(
+        &self,
+        resume_after: u64,
+        epoch: &str,
+        keep: impl Fn(&pb_events::ServerMessage) -> bool,
+    ) -> ReplaySnapshot;
+
+    pub fn bridge_snapshot(
+        &self,
+        after: u64,
+        keep: impl Fn(&pb_events::ServerMessage) -> bool,
+    ) -> BridgeSnapshot;
+}
+```
+
+**锁定边界**：两个方法体内各自只有**一次** `self.inner.lock()`。水位读取、判定、消息复制全部在这一个临界区内完成；退出前按值把结果拷出。临界区内**不得**调用 `send()`、`await`、`try_recv()` 或任何可能阻塞的操作——否则 `push()` 会被整段重放卡住。
+
+**为什么是单锁，而不是"读水位 + 事后校验"**：乐观做法（先读 N1，再在发送前校验 `last_sequence` 仍是 N1）在环满时会反复自旋，而且校验通过也不代表两份数据同源。单锁把窗口**消掉**，而不是缩小它。
+
+**代价**：临界区内最多克隆 `capacity = 512` 条 `ServerMessage`。可接受——每次恢复只做两次，且这些消息本来就要逐条编码发送。若要继续降低，可把环内元素改为 `Arc<ServerMessage>`，属实施选项，不改变本契约。
+
+**并发写入下的正确性**
+
+1. 设 `replay_snapshot()` 在锁内读到 `last_sequence = N1`，并复制集合 `S`。
+2. `push()` 在**同一把锁**内完成取号与入环（[代码] `hub.rs:143-160`），因此任何在快照之后写入的事件序号都 `> N1`；`S` 中既不可能混入快照后的消息，也不可能漏掉快照前已在环内的消息。
+3. 于是"水位与内容同源"成立：`S` 中每条序号 `<= N1`，且 `(resume_after, N1] ∩ keep` 在快照时刻的内容就是 `S`。
+4. 桥接同理：`bridge_snapshot(N1)` 在同一次锁内同时得到 `N2`、`(N1, N2]` 的复制件、以及 `N1 >= evicted_before` 的真值——三者不可能错位。
+
+**数字示例（Fresh + 历史已淘汰；v3 的错误正落在这一格）**
+
+```
+first_available = evicted_before + 1 = 400
+初始重放快照：N1 = 512，复制 400..=512
+桥接快照：    N2 = 520，复制 513..=520
+through = 520
+```
+
+- 初始重放发 400…512，桥接只发 513…520：**区间不重叠**。
+- 若按 v3 的 `N1 = first_available - 1 = 399`，桥接区间变成 `(399, 520]`，会把 400…512 **再发一遍**。v3.1 修正为 `N1 = 快照末号`。
+- Fresh 客户端不会因为更早历史被淘汰而被要求 resync：`history_complete=false` 只表示"400 之前已经没了"。
+
+**边界**
+
+| 场景 | `replay_snapshot` | `bridge_snapshot` |
+|---|---|---|
+| Journal 空（`last_sequence = 0`） | `UpToDate`，N1 = 0 | `complete=true`，N2 = 0，空帧 |
+| 只有一条记录（seq 1） | Fresh → `Messages([1])`，N1 = 1 | N2 = 1，空帧，`complete=true` |
+| Fresh，环已满（512 条） | `Messages(400..=512)`，N1 = 512 | 空帧，`complete=true` |
+| 初始重放期间发生淘汰 | 不影响本次快照（已复制） | `N1 < evicted_before` → `complete=false` |
+| 桥接区间被淘汰 | 不受影响 | `complete=false`，**不得发送终止帧** |
 
 ## 3. 订阅范围与全局恢复水位（第二轮结论的修正）
 
@@ -174,10 +264,12 @@ v2 断言"客户端可以把 `resume_after` 推进到全局 `through`，因为�
 | `O ⊃ G`（收缩） | 被移除通道客户端已不关心 | 按窗口判定 | 允许推进到 `through` | 无 |
 | `O ⊂ G`（扩张） | 新增通道历史未被覆盖 | **false** | 允许推进（旧通道已覆盖），但同时记录新增通道补偿起点 = `first_available_sequence` | **C**：由 D-30 独立回补 |
 | `O` 与 `G` 交集但不包含 | 部分新增、部分移除 | **false** | 同上 | 仅对 `G \ O` 回补 |
-| `resume_after > 0` 且 `O` 为空 | **无法证明覆盖** | **false** | **拒绝推进**（保守） | 客户端须全量重同步或显式提供 `O` |
+| `resume_after > 0` 且 `O` **缺失**（字段不在线上） | **无法证明覆盖** | **false** | **拒绝推进**（保守） | 客户端须全量重同步或显式提供 `O` |
 | `resume_after == 0`（Fresh） | 位置无意义 | 按窗口判定 | 允许（Fresh 从 `first_available` 起） | 无 |
 
-`O` 为空且 `resume_after > 0` 时**拒绝推进**，是关掉"静默跳过新增通道历史"的唯一开关；旧客户端因此收到 `history_complete=false`，语义诚实（见 §3.6）。
+`O` **缺失**且 `resume_after > 0` 时**拒绝推进**，是关掉「静默跳过新增通道历史」的唯一开关；旧客户端因此收到 `history_complete=false`，语义诚实（见 §3.6）。
+
+**「空 `O`」不是一个状态（v3.1 澄清）**：`channels::normalize()` 在结果为空时会回退到 `default_channels()`（[代码] `channels.rs:60-73`），所以线上的 `[]`、`[未知枚举值…]` 与 `[Health, System]` 在服务端**完全等价**，规范化后都是 `{Health, System}`。「空订阅范围」在当前协议下不可表达，本表因此只有「`O` 缺失」与「`O` 规范化后与 `G` 比较」两类情形。指纹的计算基准见 §8.1。
 
 ### 3.6 与 `through` 的关系、对 D-30 的接口要求、向后兼容
 
@@ -275,79 +367,104 @@ v2 的 `applied <= received <= through` **不能**作为连接生命周期不变
 - 它是**结果标志**，载荷是 `Welcome`；与 `ReplayComplete` 互斥（二者不会同时表达成功）。
 - `history_complete` 与 `resync_required` 正交：前者"窗口之前有淘汰，但恢复照做"，后者"恢复根本没做"。
 
+### 5.5 失败语义全表（v3.1 新增）
+
+列义固定：**发 RC** = 服务端是否发 `ReplayComplete`；**发 UA** = 是否发 `Unavailable`；**可推进** = 客户端是否被**许可**把位置推进到 `through`；**重连起点** = 下次 `Hello.resume_after`；**重复/漏** = 该场景下**是否可能出现**；**全量 resync** = 是否必须丢掉本地位置。
+
+| # | 场景 | 发 RC | 发 UA | 可推进 | 重连起点 | 重复 | 漏 | 全量 resync |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 初始重放发送失败 | 否 | 否 | 否 | 旧 `resume_after` | 可能（重连重放未应用尾段） | 否 | 否 |
+| 2 | 初始重放期间 Journal 淘汰 | 否 | 是（`Unavailable{oldest}`） | 否 | `oldest` | 视客户端 | 可能（被淘汰段） | 是（`oldest` 之前无来源） |
+| 3 | `bridge_snapshot` 返回 `complete=false` | 否 | 建议（`GoingAway(ResyncRequired)`） | 否 | 旧 `resume_after` 或全量 | 视客户端 | 可能（缺口段） | 是 |
+| 4 | 桥接发送失败 | 否 | 否 | 否 | 旧 `resume_after` | 可能（重放段重发） | 否 | 否 |
+| 5 | 探针 `try_recv` 返回 `Lagged` | 否 | 否（`GoingAway(SubscriberOverflow)`） | 否 | 旧 `resume_after` | 可能 | 可能（丢弃的实时帧仍可从 Journal 补） | 视丢弃范围 |
+| 6 | 终止帧发送失败 | **否**（未写出） | 否 | 否 | 旧 `resume_after` | 可能 | 否 | 否 |
+| 7 | 终止帧写出后立即 `Lagged` | 是（已发） | 否（`GoingAway`） | **是**（`through` 已可信） | `through` | 可能（重连会重放 `>through` 段的一部分） | 否 | 否 |
+| 8 | 实时阶段客户端断线 | 已发 | 否 | 是 | 最后**应用**的位置 | 可能 | 否 | 否 |
+| 9 | 收到 RC 但恢复位置未持久化 | 已发 | 否 | 服务端视角"已许可"，客户端**未落地** | 崩溃前持久化的位置 | 可能（重放已应用段） | 否 | 否 |
+| 10 | 业务状态已应用但恢复位置未持久化 | 已发 | 否 | 同上 | 同上 | 可能 | 否 | 否 |
+
+三条硬约束：
+
+- **`send()` 返回 `Ok` 既不等于客户端收到，也不等于客户端应用。** 表中"可推进"只是**许可**；第 9、10 行正是"许可已给、客户端未落地"的两个崩溃点，必须由 D-30 的原子提交消除。
+- 第 5 行与第 7 行的区别：第 7 行的 `through` 已经可信、客户端能从 `through` 重连；第 5 行的 `through` **从未发出**，客户端只能从旧位置重来。
+- 表中任何"可能重复"由 D-30 的按序号幂等吸收。D-13-B 只承诺**服务端不重复发送**，不承诺客户端侧去重。
+
 ## 6. 桥接算法（最终伪代码）
 
-### 6.1 时序
+### 6.1 时序（v3.1 统一，全文唯一版本）
 
 ```
 serve(conn):
   (现有) disabled? interrupt.recv -> 0
 
   Welcome = read_hello() ................... :110 现状
-  scope G = channels::normalize(Hello.subscribe)     [代码]
-  resume = Hello.resume_after ; O = Hello.resume_scope (新)   [前提 P-5]
+  G = channels::normalize(Hello.subscribe) . [代码] channels.rs:60
+  resume = Hello.resume_after ; O = Hello.resume_scope   [前提 P-5]
   scope_ok = 见 §3.5
-  send Welcome{resync_required, channels=G, first_available_sequence, history_complete}   [前提 P-1/P-2]
+  send Welcome{resync_required, channels=G, first_available_sequence, history_complete}
 
-  # ---- 阶段 1：初始重放（此时还没有接收端，环不会累积）----
-  N1 = hub.clock()                                     [设计]
-  match replay_after(resume, N1):                      [代码 hub.rs:239-283]
-    UpToDate           -> initial_written = 0
-    Messages{msgs, hc} -> for m in msgs: send(m)?; initial_written += 1
-    Unavailable        -> send GoingAway(ResyncRequired); return       §5.3
+  # ---- 阶段 1：初始重放快照（单锁；此刻还没有接收端）----
+  snap = hub.replay_snapshot(resume, Hello.epoch, G)      [前提 P-6]
+  N1 = snap.through
+  match snap.outcome:
+    Unavailable      -> send GoingAway(ResyncRequired); return          §5.3
+    UpToDate         -> initial_written = 0
+    Messages(msgs)   -> for m in msgs: send(m)?; initial_written += 1
 
-  # ---- 阶段 2：订阅（关键次序）----
-  bus = frames.subscribe()          # 推迟到初始重放之后，见 §6.3
-  N2 = hub.clock()                                     [设计]
-  through = N2
+  # ---- 阶段 2：订阅（必须在初始重放成功之后，理由见 §6.6）----
+  bus = frames.subscribe()
 
-  # ---- 阶段 3：桥接（单次快照，不循环）----
-  bridge = journal.after(N1, N2)   # 若 N1..N2 已被淘汰 -> 失败，不发终止帧
-  for m in bridge:
-     if m.sequence > N2: break        # 防御：快照后被写入
-     if !channels::accepts(G, m): continue
-     if m.sequence == SEQUENCE_CONTROL: continue
-     send(m)?; bridge_written += 1
+  # ---- 阶段 3：桥接快照（单锁；水位与帧同源）----
+  bridge = hub.bridge_snapshot(N1, G)                     [前提 P-6]
+  if !bridge.complete:
+      send GoingAway(ResyncRequired); return              # (N1,N2] 已被淘汰，不发终止帧
+  N2 = bridge.through ; through = N2
+  for m in bridge.frames:
+      if m.sequence == SEQUENCE_CONTROL: continue
+      if !channels::accepts(G, m): continue
+      send(m)?; bridge_written += 1
 
   # ---- 阶段 4：终止前溢出探针（有界，最多清一遍环）----
   pending = None
   loop:
     match bus.try_recv():
-      Err(Lagged) -> send GoingAway(SubscriberOverflow); return   # 不发终止帧
+      Err(Lagged) -> send GoingAway(SubscriberOverflow); return       # 不发终止帧
       Err(Empty)  -> break
-      Ok(f) if f.sequence != SEQUENCE_CONTROL && f.sequence <= through -> continue  # T2..T3 窗口内的帧，已被桥接覆盖
+      Ok(f) if f.sequence != SEQUENCE_CONTROL && f.sequence <= through -> continue  # 已被桥接覆盖
       Ok(f)       -> { pending = Some(f); break }   # 必为 > through 的实时帧，暂存一帧
 
   # ---- 阶段 5：终止帧（仅成功路径）----
-  send ReplayComplete{through, replayed=initial+bridge, contains_gap=false}
+  send ReplayComplete{through, replayed=initial_written+bridge_written, contains_gap=false}
   if let Some(f) = pending: send(f)?
 
   # ---- 阶段 6：实时 ----
   loop:
     match bus.recv().await:
-      Err(Lagged) -> send GoingAway(SubscriberOverflow); return    :209 现状
-      Ok(f) if f.sequence != SEQUENCE_CONTROL && f.sequence <= through -> continue   # R-01
+      Err(Lagged) -> send GoingAway(SubscriberOverflow); return        :209 现状
+      Ok(f) if f.sequence != SEQUENCE_CONTROL && f.sequence <= through -> continue  # R-01
       Ok(f) -> send(f)?
 ```
 
-### 6.2 14 项要求对应
+### 6.2 14 项要求对应（v3.1 修正）
 
-| 要求 | 落点 |
-|---|---|
-| 1. 初始订阅/快照顺序 | `:106` 订阅早于 `read_hello`（现状，**保留**） |
-| 2. 初始水位 N1 固定 | 阶段 1 起点 `hub.clock()` [设计] |
-| 3. 初始重放 | `replay_after(resume, N1)` |
-| 4. 桥接订阅建立 | **必须把 `:106` 的 `frames.subscribe()` 推迟到初始重放之后**（阶段 2），否则接收端在整个初始重放期间无人读取，环必然积累到溢出，`Lagged` 会紧跟在终止帧之后出现 |
-| 5. 桥接补拉 | `journal.after(N1, N2)`，单次快照 [设计] |
-| 6. 实时广播消费 | 阶段 6 `bus.recv()` |
-| 7. Lagged 检测 | `Err(Lagged)` → `GoingAway`（现状 `:209`）；阶段 4 的探针与阶段 6 的循环各检一次 |
-| 8. Journal 淘汰检测 | `journal.after` 返回缺口 → 失败，不发终止帧 |
-| 9. 重复事件过滤 | R-01 `sequence <= through`（阶段 6） |
-| 10. 通道过滤 | `channels::accepts(G, m)`——阶段 1 与 2 都必须过滤（`replay_after` 现状已过滤，[代码]） |
-| 11. `replayed` 累加 | 两个计数器，只在 `send() == Ok` 后 `+= 1` |
-| 12. N2 固定 | 阶段 2 订阅后一次采样，写入 `through` |
-| 13. `ReplayComplete` 发送 | 阶段 5，仅成功路径 |
-| 14. 进入实时循环 | 阶段 6 |
+| # | 要求 | 落点 |
+|---|---|---|
+| 1 | 初始订阅/快照顺序 | `:106` 的订阅**必须后移**到阶段 2；读取 Hello 与初始重放期间**不得**持有订阅者（v3 此处误写"保留现状"，v3.1 修正） |
+| 2 | 初始水位 N1 固定 | 阶段 1 `replay_snapshot().through`（单锁），**不得**由 `last_sequence()` 拼装 |
+| 3 | 初始重放 | `replay_snapshot()` 的三态输出 |
+| 4 | 桥接订阅建立 | 阶段 2，且**必须早于**桥接快照：否则快照之后、订阅之前写入的事件（序号 `> N2`）既不在任何快照里，也没有订阅者接住，会**永久丢失**。见 §6.6 第 5 问 |
+| 5 | 桥接补拉 | `bridge_snapshot(N1)`，单锁，返回 `complete` |
+| 6 | 实时广播消费 | 阶段 6 `bus.recv()` |
+| 7 | Lagged 检测 | 阶段 4 探针 + 阶段 6 循环，各一次 |
+| 8 | Journal 淘汰检测 | `bridge_snapshot().complete == false` → 失败，不发终止帧 |
+| 9 | 重复事件过滤 | R-01 `sequence <= through`（阶段 6） |
+| 10 | 通道过滤 | 两个快照的 `keep` 参数 + 阶段 6 的 `channels::accepts` |
+| 11 | `replayed` 累加 | 两个计数器，只在 `send() == Ok` 之后 `+= 1` |
+| 12 | N2 固定 | 阶段 3 `bridge_snapshot().through`（单锁） |
+| 13 | `ReplayComplete` 发送 | 阶段 5，仅成功路径 |
+| 14 | 进入实时循环 | 阶段 6 |
+| 15 | `> N2` 的事件不丢 | 订阅在 N2 之前已建立，故 `(N2, ∞)` 全部落在 `bus` 上，由实时路径送达 |
 
 ### 6.3 有界终止性
 
@@ -355,14 +472,14 @@ serve(conn):
 
 论证：
 
-1. 阶段 3 只做 **一次** `journal.after(N1, N2)` 快照，遍历长度 `N2 - N1`，上界为环容量 `journal_capacity = 512`（[代码] `config/mod.rs:182`）。
+1. 阶段 3 只做 **一次** `bridge_snapshot(N1)`（单锁）快照，遍历长度 `N2 - N1`，上界为环容量 `journal_capacity = 512`（[代码] `config/mod.rs:182`）。
 2. 快照之后新写入的事件序号 `> N2 = through`，由阶段 6 的实时循环接收，不需要在桥接里追平。**不存在"追不断移动的目标"的问题**——这是把 `through` 定为 N2 的直接收益。
 3. 因此桥接阶段的总工作量上界 `journal_capacity`，发送次数上界 `journal_capacity`。
 4. **订阅推迟到阶段 2 是关键**：接收端在初始重放期间不存在，环不会累积；从订阅到第一次读取之间只隔着阶段 3 的桥接发送，窗口长度上界 `journal_capacity` 次发送。
 
 **探针的界**：阶段 4 的 `try_recv` 循环最多清空一个环（`event_buffer = 256`），命中 `Err(Empty)` 或第一帧 `> through` 即退出，因此是有界的。
 
-**不需要重试机制**：`journal.after` 要么成功，要么返回缺口（淘汰）→ 失败。`Lagged` 在阶段 4 被检出则失败、在阶段 6 被检出则 `GoingAway`。
+**不需要重试机制**：`bridge_snapshot` 要么 `complete=true`，要么 `complete=false`（区间已被淘汰）→ 失败。`Lagged` 在阶段 4 被检出则失败、在阶段 6 被检出则 `GoingAway`。
 
 若实施时出于其他原因引入重试（例如桥接期间被淘汰后可从不早于 `first_available` 处重取），则必须同时给出：
 
@@ -374,13 +491,23 @@ serve(conn):
 
 ### 6.4 终止帧之后不会发现本次恢复区间的缺口
 
-- 阶段 3 的缺口检测（`journal.after` 返回淘汰）发生在终止帧**之前**。
+- 阶段 3 的缺口检测（`bridge_snapshot().complete == false`）发生在终止帧**之前**。
 - 阶段 4 的溢出探针发生在终止帧**之前**。
 - 阶段 6 的 `Lagged` 发生在终止帧**之后**，用 `GoingAway` 表达，**不修改** `through`，也不追加第二个终止帧。
 
 因此"本次恢复区间 `(resume_after, N2]` 内存在未被投递的事件"在结构上不可能：该区间在阶段 3 已完整遍历，阶段 4 又确认接收端未落后。
 
 残留窗口只有"探针之后、终止帧写出之前"这一瞬：此时若发布速率超过消费速率，环可能在终止帧被写出后才表现出 `Lagged`。该情形**可恢复**：客户端从 `through` 重连，`(through, 新水位]` 仍在 Journal 保留区内，重放即可补齐；若已超出保留区，客户端收到 `resync_required` 并全量重同步。见 §11 R-7。
+
+### 6.6 订阅顺序七问（v3.1 新增）
+
+1. **为什么不能在读 Hello 之前订阅？** 订阅集合来自 `Hello.subscribe`；在读到它之前建立订阅，等于为一个未知集合缓冲。更直接的问题是现状（[代码] `session.rs:106`）：`frames.subscribe()` 早于 `read_hello`，于是**整个初始重放期间没有消费者**，环（`event_buffer = 256`）必然填满——这正是 AUD-18 之后仍存在的活锁来源。
+2. **为什么重放期间不需要持有订阅者？** 重放内容来自 Journal 快照，不来自广播。持有只会把"快照已覆盖的帧"再缓冲一份，换来溢出风险。
+3. **为什么订阅后必须补拉 `(N1, N2]`？** 订阅建立之前的发布不会进 `bus`，只存在于 Journal；不补拉就是永久空洞。
+4. **为什么 N2 之后由实时接收端处理？** `bridge_snapshot` 之后写入的事件序号 `> N2`，不属于任何快照，只可能经 `bus` 到达。
+5. **`subscribe` 与 N2 快照之间的事件为什么不会丢？** 该窗口内的事件 `e` 有两种命运：`e.seq <= N2` → 被桥接快照复制并按 R-01/探针在 `bus` 侧被当重复丢弃；`e.seq > N2` → 不在桥接范围内，但已在 `bus` 上，由阶段 4 的 `pending` 或阶段 6 送达。两条路必居其一，不存在无主区间。
+6. **终止帧前已积压如何探测？** 阶段 4 的有界 `try_recv`：`Lagged` 直接失败，`> through` 的帧暂存一帧，其余丢弃。
+7. **`Lagged` 为什么必须直接失败、不能当普通重复帧过滤？** `Lagged` 表示环**已经丢弃了不知道哪些**帧。把它当重复滤掉，等于宣布"丢的都不重要"；而客户端位置是连续的——一旦真丢了 `<= through` 的帧，`replayed` 与客户端实收就永久不一致，而终止帧会被误读成"这段已经完整"。失败是唯一诚实的处理。
 
 ## 7. R-01 最终契约
 
@@ -416,13 +543,27 @@ if frame.sequence != SEQUENCE_CONTROL && frame.sequence <= through {
 | P-3 | `ServerMessage.replay_complete = 14` | 终止帧（13 留给 D-13-C 的 `Gap`） | [前提] 未实现 |
 | P-4 | `ReplayComplete{through=1, replayed=2, contains_gap=3}` | 承载 §2 定义 | [前提] 未实现 |
 | P-5 | `Hello.resume_scope = 6` | 上次授予集，`repeated Channel`；`features` 让位到 7 | [前提] **本轮新增** |
-| P-6 | `Replay::Messages` 返回 `last_sequence` | 让调用方拿到 N1 而不必二次采样 | [前提] 未实现（或调用方自行采样，二选一） |
+| P-6 | `SharedJournal::replay_snapshot()` / `bridge_snapshot()` | **单锁**返回「水位 + 判定 + 该水位描述的消息」，见 §2.5；取代「调用方自行采样 `last_sequence()`」 | [前提] **v3.1 新增** |
 
-P-1…P-4 第二轮已定；**P-5 是本轮为解决 §3 新增**；P-6 是为消除 N1 采样竞态的可选前提。
+P-1…P-4 第二轮已定；P-5 为第三轮解决 §3 新增；**P-6 在 v3.1 从「可选」升级为必需**——v3 允许调用方自行采样 `last_sequence()`，那是一条必然产生竞态的路径，v3.1 已禁止（§2.1、§2.5）。
 
 **跨文档一致性待办**：`docs/JOURNAL_GAP_PROTOCOL.md` §9 目前把 `Hello.features` 编在 6。P-5 占用 6 之后，该处必须改为 7。本轮按任务边界**未修改**协议文档，只在此登记。
 
-`resume_scope` 为空且 `resume_after > 0` → `history_complete = false`（§3.5）。
+`resume_scope` **缺失**（字段不在线上）且 `resume_after > 0` → `history_complete = false` 且拒绝推进（§3.5）。线上的空列表不是「空范围」，规范化后等于默认集合（§8.1）。
+
+### 8.1 指纹的计算基准与「空范围」（v3.1 新增）
+
+`channels::normalize()` 的两个行为必须被设计正面处理（[代码] `channels.rs:60-73`）：
+
+1. **丢弃未知枚举值**，而不是拒绝连接——为的是让「更新过的客户端」仍能连上旧服务端。
+2. **结果为空时回退到 `default_channels()`** = `{Health, System}`。
+
+由此确定：
+
+- **指纹基于规范化之后的集合**（丢弃未知 + 空集回退之后），因为那才是服务端实际执行的订阅范围。若基于原始请求集合，两个有效范围相同的客户端会得到不同指纹，而一个「新客户端用了本服务端不认识的通道」会被误判成范围变化。
+- **「空订阅范围」不可表达**：`[]`、`[未知值…]`、`[Health, System]` 三者规范化后等价。设计不得把空集合当作「客户端不要任何事件」，也不得为它单独定义指纹。
+- **`O` 缺失 ≠ `O` 为空**：前者是「旧客户端没有这个字段」，按 §3.5 保守拒绝推进；后者规范化后是默认集合，是正常的有效范围。
+- 未知通道被 `normalize` 丢弃时，指纹**按规范化后集合计算**——即「客户端请求了服务端不认识的通道」不构成范围变化。
 
 ## 9. 与 ADR-0016 的一致性
 
@@ -434,12 +575,13 @@ P-1…P-4 第二轮已定；**P-5 是本轮为解决 §3 新增**；P-6 是为�
 
 ## 10. 测试矩阵
 
-见 `docs/D13_B_TEST_MATRIX.md` v3：**50 项**（保留 v2 的 31 项，其中 4 项修订、无一删除；新增 19 项）。
+见 `docs/D13_B_TEST_MATRIX.md` v3.1：**53 项**（v2 的 31 项全部保留，其中 4 项修订；v3 新增 19 项；v3.1 新增 3 项——覆盖 §2.5 的原子快照接口）。
 
-- 状态：`now` 3 / `impl` 42 / `blk-C` 1 / `blk-30` 4 = 50。
-- 层级：`U` 2 / `I` 39 / `W` 7 / `P` 1 / `E` 1 = 50。
-- **D-13-B 语境下已执行 0 项**；`now` 的 3 项只验证当前行为，不是本设计的实现。
-- 任务书的 22 条要求在 §3 映射表中 22/22 有落点，其中 4 条通过修订既有用例落点。
+- 状态：`now` 3 / `impl` 45 / `blk-C` 1 / `blk-30` 4 = 53。
+- 层级：`U` 2 / `I` 42 / `W` 7 / `P` 1 / `E` 1 = 53。
+- **D-13-B 语境下已执行 0 项**；`now` 的 3 项只验证**当前**行为，不是本设计的实现。
+- 任务书 22 条要求在 §3 映射表中 22/22 有落点，其中 4 条通过修订既有用例落点。
+- 两套统计（状态、层级）由脚本从矩阵表格机械重算，结果见矩阵文件 §6。
 
 ## 11. 未解决问题与风险
 
@@ -447,11 +589,13 @@ P-1…P-4 第二轮已定；**P-5 是本轮为解决 §3 新增**；P-6 是为�
 |---|---|---|---|
 | R-1 | `Replay::Messages` 不返回 N1，采样点若不在 `replay_after` 内会引入竞态 | 中 | P-6 待定 |
 | R-2 | `Hello.resume_scope` 是**协议变更**，需客户端同步升级；旧客户端退化为 `history_complete=false` | 高 | 需协议评审 |
-| R-3 | 桥接期"单次快照"依赖 `journal.after` 能返回缺口；若实现只返回 `Messages` 则可能静默漏 | 高 | 实施时校验 |
+| R-3 | 桥接期「单次快照」依赖 `bridge_snapshot()` 如实返回 `complete`；若实现只返回帧集而不报缺口，则会静默漏 | 高 | 实施时校验（NX-05 守护） |
 | R-4 | 订阅范围扩张的补偿（C）依赖 D-30，D-13-B 自身不闭环 | 中 | [阻塞] D-30 |
 | R-5 | `contains_gap` 在 D-13-B 恒为 false，真路径要到 D-13-C | 中 | [阻塞] D-13-C |
 | R-6 | 通道数量增长后 `resume_scope` 字段大小 | 低 | 未来可换指纹 |
-| R-7 | 终止帧写出后立即 `Lagged`：探针与写终止帧之间存在瞬时窗口 | 中 | 语义可恢复（客户端从 `through` 重连，靠 Journal 补齐；超出保留区则 `resync_required`）；**不是**"成功帧 + 断开"的定义矛盾 |
+| R-7 | 终止帧写出后立即 `Lagged`：探针与写终止帧之间存在瞬时窗口 | 中 | 语义可恢复（客户端从 `through` 重连，靠 Journal 补齐；超出保留区则 `resync_required`）；**不是**「成功帧 + 断开」的定义矛盾 |
+| R-8 | 原子快照在锁内克隆至多 512 条消息，会短暂阻塞 `push()` | 中 | 一次恢复两次，量级可接受；可用 `Arc<ServerMessage>` 降低，属实施选项 |
+| R-9 | `resume_scope` 指纹若基于原始请求集合，会因 `normalize` 丢未知值而误判范围变化 | 中 | §8.1 已规定按规范化后集合计算；实施时必须遵守 |
 
 ## 12. 明确不声称
 
@@ -460,3 +604,5 @@ P-1…P-4 第二轮已定；**P-5 是本轮为解决 §3 新增**；P-6 是为�
 - 不声称 `contains_gap` 有生产路径。
 - 不声称客户端三水位已实现（D-30）。
 - 不声称本设计已通过实施验证。
+- 不声称 `replay_snapshot()` / `bridge_snapshot()` 已存在（[前提] P-6）。
+- 不声称订阅范围扩张的补偿已闭环（[阻塞] D-30）。

@@ -1,11 +1,11 @@
-# D-13-B — `ReplayComplete` 测试矩阵 v3
+# D-13-B — `ReplayComplete` 测试矩阵 v3.1
 
 | 项 | 值 |
 |---|---|
-| 版本 | v3（第三轮协议收口） |
-| 基线 | `main` @ `3128b3f` |
-| 设计依据 | `docs/D13_B_REPLAY_COMPLETE_DESIGN.md` v3 |
-| 条目数 | **50**（保留 v2 的 31 项，其中 4 项修订；新增 19 项） |
+| 版本 | v3.1（第四轮：原子快照与统计修正） |
+| 基线 | `main` @ `0ad0124` |
+| 设计依据 | `docs/D13_B_REPLAY_COMPLETE_DESIGN.md` v3.1 |
+| 条目数 | **53**（v2 的 31 项全部保留，其中 4 项修订；v3 新增 19 项；v3.1 新增 3 项） |
 | 执行数 | **0**——本轮为纯设计，未运行任何一条本节测试 |
 
 > **首要口径**：本矩阵是**设计测试清单**，不是执行结果。D-13-B 尚未实现，除"现在可执行"两行外，所有条目都不可运行。任何把本矩阵计入测试通过数的报告都是错误的。
@@ -39,13 +39,15 @@
 | RB-07 | `contains_gap_is_false_in_d13b` | I | 正常恢复 | 读取终止帧 | `contains_gap == false` | impl | D13B | - |
 | RB-08 | `contains_gap_true_path` | I | 构造 `(resume_after, N2]` 内部缺口 | 读取终止帧 | `contains_gap == true` | blk-C | D13C | 缺口注入 |
 
-### NX — N1/N2/`through`/`replayed` 一致性（3 项，新增）
+### NX — N1/N2/`through`/`replayed` 一致性与原子快照（5 项：新增 3 项 + v3.1 新增 2 项）
 
 | 编号 | 测试名 | 层 | 前置 | 操作 | 预期 | 状态 | 依赖 | 设施 |
 |---|---|---|---|---|---|---|---|---|
 | NX-01 | `n1_and_n2_can_differ` | I | 重放期间持续发布，使桥接快照 > 初始快照 | 读取终止帧与两次水位 | `N2 > N1`；初始重放止于 `N1`，桥接覆盖 `(N1, N2]` | impl | D13B | 发布节流 |
 | NX-02 | `through_is_fixed_when_the_bridge_snapshot_is_taken` | I | 终止帧发出后继续发布 | 比较终止帧前后 `through` | 后续实时事件序号 `> through`，`through` 不变 | impl | D13B | - |
 | NX-03 | `replayed_sums_initial_and_bridge_writes` | I | 使两段都有可投递帧 | 读取终止帧 | `replayed == initial + bridge`，且 `replayed != through - resume_after` | impl | D13B | - |
+| NX-04 | `the_replay_snapshot_carries_the_watermark_of_what_it_copied` | I | 快照取走后再 `push()` 一条 | 比较快照水位与内容 | 副本中最大序号 `<= through`；快照后写入的消息**不在**副本中；`through == 快照时刻的 last_sequence` | impl | D13B | - |
+| NX-05 | `the_bridge_snapshot_refuses_an_interval_it_no_longer_holds` | I | 小环，使 `(N1, N2]` 在快照时已被淘汰 | 取桥接快照 | `complete == false`，且**不返回**被截断的帧集；据此不发送终止帧 | impl | D13B | 小环容量 |
 
 ### PS — 位置语义（7 项：保留 4 项 + 新增 3 项）
 
@@ -97,7 +99,7 @@
 
 > **LB-03 的修订理由**：v2 假设"桥接 Lagged 后从 Journal 恢复"，但 v3 的桥接是单次 Journal 快照（设计 §6.3），不靠重试恢复。v3 中接收端在桥接**之前**建立（`frames.subscribe()` 推迟到初始重放之后），所以桥接发送期间确实可能积累溢出；该溢出必须在终止帧**之前**被阶段 4 的探针检出，否则会退化成"成功终止帧 + `GoingAway`"。本用例断言的正是这条次序。
 
-### BR — 桥接终止性（4 项，新增）
+### BR — 桥接终止性（5 项：新增 4 项 + v3.1 新增 1 项）
 
 | 编号 | 测试名 | 层 | 前置 | 操作 | 预期 | 状态 | 依赖 | 设施 |
 |---|---|---|---|---|---|---|---|---|
@@ -105,6 +107,7 @@
 | BR-02 | `the_bridge_is_bounded_by_the_journal_capacity` | P | 任意发布速率 | 统计桥接投递帧数 | `bridge_written <= journal_capacity` | impl | D13B | 属性测试 |
 | BR-03 | `an_eviction_during_the_bridge_sends_no_terminator` | I | 桥接快照后 `(N1, N2]` 被淘汰 | 恢复 | 失败，不发终止帧 | impl | D13B | 小环容量 |
 | BR-04 | `a_frame_held_by_the_probe_is_sent_after_the_terminator` | I | 阶段 4 探针取到一帧 `> through` | 恢复 | 该帧在终止帧**之后**按序投递，不丢不重 | impl | D13B | 发布节流 |
+| BR-05 | `an_event_written_after_the_bridge_watermark_reaches_the_live_path` | I | 桥接快照取完后立即 `push()` | 恢复并观察投递 | 该帧**只**经实时路径送达一次（不经桥接、不丢） | impl | D13B | 发布节流 |
 
 ### FR — 过滤豁免（4 项保留）
 
@@ -181,35 +184,80 @@
 | 新增 | BR-01…04 | 桥接有界终止与探针暂存 | §6.3 / §6.4 |
 | 未删 | 全部 31 项 | 无一删除 | — |
 
-## 5. 汇总（互斥且合计自洽）
+## 5. 汇总（v3.1 机械重算）
 
 **按可执行状态**（四值互斥）：
 
 | 状态 | 数量 | 条目 |
 |---|---|---|
 | `now` | **3** | FR-03、FL-04、W-02 |
-| `impl` | **42** | 其余 42 条 |
+| `impl` | **45** | 其余 45 条 |
 | `blk-C` | **1** | RB-08 |
 | `blk-30` | **4** | PH-01…04 |
-| **合计** | **50** | |
+| **合计** | **53** | |
 
-校验：`3 + 42 + 1 + 4 = 50`。
+校验：`3 + 45 + 1 + 4 = 53`。
 
 **按层级**：
 
-| 层级 | 数量 |
-|---|---|
-| `U` | 2（FR-03、FL-04） |
-| `I` | 39 |
-| `W` | 7（RB-04、PH-01…04、W-01、W-02） |
-| `P` | 1（BR-02） |
-| `E` | 1（E2E-01） |
-| **合计** | **49** |
+| 层级 | 数量 | 条目 |
+|---|---|---|
+| `U` | 2 | FR-03、FL-04 |
+| `I` | 42 | 其余 |
+| `W` | 7 | RB-04、PH-01…04、W-01、W-02 |
+| `P` | 1 | BR-02 |
+| `E` | 1 | E2E-01 |
+| **合计** | **53** | |
 
-校验：`2 + 38 + 7 + 1 + 1 = 49`。
+校验：`2 + 42 + 7 + 1 + 1 = 53`。
 
-**按依赖阶段**：`D13B` 45 / `D13C` 1 / `D30` 4 → 50。
+> v3 的这一行误写成 `2 + 38 + 7 + 1 + 1 = 49`：`I` 类实为 42，`38` 是笔误，且合计因此与上表的 50 不一致。v3.1 由 §6 的脚本从表格本身重算，不再手写。
 
-**按测试设施**（独立维度）：需**新建**设施的 21 条（RB-08、NX-01、PS-05、PS-07、SC-04、SC-05、PH-01…04、LB-01、LB-02、LB-03、LB-08、BR-01、BR-02、BR-03、BR-04、FR-04、FL-01、FL-03），其余 29 条用现有设施。
+**按依赖阶段**：`D13B` 41 / `D13B+D30` 4 / `D30` 4 / `D13C` 1 / 无依赖 3 → 53。
 
-**本矩阵没有"已执行"项**：`now` 的 3 条验证的是**当前**行为（`FR-03` 的 Journal 行为、`FL-04` 的截断拒绝、`W-02` 的未知 oneof 容忍），不是 D-13-B 的实现。D-13-B 语境下执行数 **0**。
+**按测试设施**（独立维度，不与状态混算）：需**新建**设施的 23 条，其余 30 条用现有设施（含 `E2E-01` 的「现有 e2e」）→ 53。
+
+**本矩阵没有「已执行」项**：`now` 的 3 条验证的是**当前**行为（`FR-03` 的 Journal 行为、`FL-04` 的截断拒绝、`W-02` 的未知 oneof 容忍），不是 D-13-B 的实现。D-13-B 语境下执行数 **0**。
+
+## 6. 机械校验（v3.1 新增）
+
+本矩阵的每一行都是一个 `| 编号 | 测试名 | 层 | 前置 | 操作 | 预期 | 状态 | 依赖 | 设施 |` 表格行。下面的脚本直接解析本文件，不依赖任何手工维护的汇总数字：
+
+```python
+import io, re, collections
+rows = [l.rstrip("\n") for l in io.open("docs/D13_B_TEST_MATRIX.md", encoding="utf-8")]
+ID = re.compile(r"(?:[A-Z0-9]{2,4}|W)-\d{2}")
+ids, layers, status = [], collections.Counter(), collections.Counter()
+for l in rows:
+    if not l.startswith("|"):
+        continue
+    c = [x.strip() for x in l.strip().strip("|").split("|")]
+    if len(c) < 7 or not ID.fullmatch(c[0]):
+        continue
+    ids.append(c[0]); layers[c[2]] += 1; status[c[6]] += 1
+assert len(ids) == len(set(ids)), "duplicate test ids"
+assert set(layers) <= set("UIWPE"), layers
+assert set(status) <= {"now", "impl", "blk-C", "blk-30"}, status
+print("total", len(ids))
+print("layers", {k: layers[k] for k in "UIWPE"}, sum(layers.values()))
+print("status", {k: status[k] for k in ("now", "impl", "blk-C", "blk-30")}, sum(status.values()))
+assert sum(layers.values()) == len(ids)
+assert sum(status.values()) == len(ids)
+```
+
+实际输出（本文件 v3.1，2026-12-09）：
+
+```
+total 53
+layers {'U': 2, 'I': 42, 'W': 7, 'P': 1, 'E': 1} 53
+status {'now': 3, 'impl': 45, 'blk-C': 1, 'blk-30': 4} 53
+```
+
+两条不变量由 `assert` 保证，任一不成立脚本即失败：**总数 = 各状态之和 = 各层级之和**。
+
+### 6.1 v2 → v3.1 的保留与新增核对
+
+- v2 的 31 项：**全部保留**，编号不变；其中 4 项内容修订（RB-05、RB-06、LB-03、FL-01）。
+- v3 新增 19 项：NX-01…03、PS-05…07、SC-01…05、PH-01…04、BR-01…04。
+- v3.1 新增 3 项：**NX-04、NX-05**（原子快照 §2.5）、**BR-05**（`> N2` 走实时路径）。
+- 迁移等式：`31 + 19 + 3 = 53`。
