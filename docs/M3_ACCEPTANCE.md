@@ -331,7 +331,7 @@ CRLF present: False
 
 这次端到端的**能力边界**必须写清楚。它在子进程退出后一次性读走全部输出，因此只能
 证明「没有丢行、没有 CRLF、退出码正确」，**不能证明逐行 flush**——一个把输出全部攒到
-进程退出才刷的 worker，会给出完全相同的输出。逐行 flush 由 4quater.4ter 的两个用例在
+进程退出才刷的 worker，会给出完全相同的输出。逐行 flush 由 4quater.4ter 的五个用例在
 进程内证明：那里用的是真正块缓冲的管道，以及能区分 `write` 与 `flush` 的 sink。
 
 ### 4quater.3 实施中发现并修复的缺陷
@@ -417,7 +417,7 @@ buffered its output would never wake a waiter」。两者相反。后果是删�
 （写入会让运行在门控从未满足的情况下变绿），并把失败记录到 `_failure`，由
 `__exit__` 在测试线程上抛成 `AssertionError`。
 
-### 4quater.4ter 验收复核：flush 契约（2026-12-09）
+### 4quater.4ter 验收复核：flush 契约（2026-12-09，提交 `eb2e0bd`）
 
 验收方指出 4quater.4bis 的 `RecordingSink` 使 flush 保证事实上未被测试。
 **结论：成立，已修正。**
