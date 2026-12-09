@@ -8,6 +8,13 @@ Usage::
 
     python -m quant_runtime --target 127.0.0.1:50051 check
     python -m quant_runtime --target 127.0.0.1:50051 stream --max-events 3
+    python -m quant_runtime worker --heartbeat-interval-ms 1000
+
+The ``worker`` subcommand is dispatched **before** any transport import, at the
+top of :func:`main`. It has to be: the worker's contract is that it does not
+import ``grpc`` (ADR-0015 section 4), and importing the client module pulls in
+the whole transport stack. Dispatching early is what makes the contract true
+rather than aspirational.
 """
 
 from __future__ import annotations
@@ -16,9 +23,7 @@ import argparse
 import json
 import sys
 
-from quant_runtime.client import PROTOCOL_VERSION, SystemClient
-from quant_runtime.errors import EngineError
-from quant_runtime.transport import ChannelConfig, EngineChannel
+WORKER_SUBCOMMAND = "worker"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -46,6 +51,14 @@ def _build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="version, handshake and health in one shot")
     commands.add_parser("version", help="print the engine's identity")
+    commands.add_parser(
+        "worker",
+        help="run as a supervised worker speaking JSONL over stdin/stdout",
+        description=(
+            "Run as a supervised worker. Speaks the JSONL stdio protocol from "
+            "ADR-0015 section 4 and does not connect to the engine (that is M4)."
+        ),
+    )
 
     stream = commands.add_parser("stream", help="stream health frames")
     stream.add_argument(
@@ -65,6 +78,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _cmd_check(client: SystemClient, as_json: bool) -> int:
     """Runs the full readiness probe a supervisor would use."""
+    from quant_runtime.client import PROTOCOL_VERSION
+
     info = client.get_version()
     handshake = client.negotiate()
     health = client.get_health()
@@ -151,8 +166,27 @@ def _cmd_stream(client: SystemClient, max_events: int, interval_ms: int, as_json
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Parses arguments, runs one command, returns a process exit code."""
-    args = _build_parser().parse_args(argv)
+    """Parses arguments, runs one command, returns a process exit code.
+
+    The worker branch runs first and returns before any transport module is
+    imported, so ``python -m quant_runtime worker`` never loads ``grpc``.
+    """
+    raw = list(sys.argv[1:] if argv is None else argv)
+
+    # Dispatched on the *first* argument only. A membership test would also fire
+    # on `--target worker`, which is a legitimate value for the client parser.
+    if raw and raw[0] == WORKER_SUBCOMMAND:
+        from quant_runtime import worker as worker_module
+
+        # argparse handles --help itself by raising SystemExit; nothing to do
+        # here but hand it the untouched tail.
+        return worker_module.main(raw[1:])
+
+    from quant_runtime.client import SystemClient
+    from quant_runtime.errors import EngineError
+    from quant_runtime.transport import ChannelConfig, EngineChannel
+
+    args = _build_parser().parse_args(raw)
     config = ChannelConfig(target=args.target, timeout=args.timeout)
 
     try:

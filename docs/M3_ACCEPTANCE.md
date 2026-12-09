@@ -2,7 +2,7 @@
 
 - 版本：1.0
 - 日期：2026-12-08
-- 状态：**标准已定，验收未开始。M3.1 阶段门已交付（§4bis），M3.2 已通过人工验收（§4ter、§4ter.5）。M3.3 任务书待批准（见 `docs/M3.3_TASK_BRIEF.md`）**
+- 状态：**标准已定，验收未开始。M3.1 阶段门已交付（§4bis）；M3.2 已通过人工验收（§4ter、§4ter.5）；M3.3 已实现并交付阶段门（§4quater），等待人工验收**
 - 对应计划：`docs/M3_IMPLEMENTATION_PLAN.md`
 - 上位决策：[ADR-0015](adr/0015-worker-supervision.md)（Accepted）
 
@@ -287,6 +287,85 @@ supervisor 还无法处置的违规。已记入 ADR-0015 §M3.1 implementation r
 - **D-27 保持开放**，直到 M3.4 实际验证 Windows `.cmd`/`.bat` 启动行为。
 - 不提前实现 M3.4–M3.8 的功能。
 - 进入 M3.3 需人工批准；批准前只提交任务范围与设计，不写实现代码。
+
+---
+
+## 4quater. M3.3 阶段门记录（2026-12-09）
+
+### 4quater.1 交付范围
+
+| 文件 | 状态 | 内容 |
+| --- | --- | --- |
+| `python/quant_runtime/src/quant_runtime/protocol.py` | 新增 | 行构造与解析，无 I/O、无时钟、无线程 |
+| `python/quant_runtime/src/quant_runtime/worker.py` | 新增 | `LineReader`（有界读取）、读线程、心跳循环、两条关停路径 |
+| `python/quant_runtime/src/quant_runtime/__init__.py` | 修改 | 改为 PEP 562 惰性导出，使包导入不再拉入 `grpc` |
+| `python/quant_runtime/src/quant_runtime/__main__.py` | 修改 | `worker` 子命令在**任何传输导入之前**分发 |
+| `python/quant_runtime/tests/test_worker.py` | 新增 | 22 项：主路径、容错、协议线、退出路径、契约 |
+| `python/quant_runtime/tests/test_worker_bounds.py` | 新增 | 25 项：`MAX_LINE_BYTES` 边界与重同步 |
+| `python/quant_runtime/tests/test_worker_contract.py` | 新增 | 13 项：golden lines，逐字节固定协议 |
+| `docs/M3.3_TASK_BRIEF.md` | 修改 | v1.0 → v1.1；§6 歧义修正；新增 §2.8 输入边界 |
+
+零 Rust 改动、零 proto 改动、零新依赖。
+
+### 4quater.2 现场重跑证据
+
+| 命令 | 结果 |
+| --- | --- |
+| `cd python/quant_runtime && python -m pytest tests -q` | **107 passed, 10 skipped** |
+| `cargo test --workspace` | **307 passed, 0 failed**（与 M3.2 基线一致） |
+| `cargo fmt --all -- --check` | 干净 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 零告警 |
+
+端到端（真实子进程，`python -m quant_runtime worker --heartbeat-interval-ms 80`，
+向 stdin 写入 `{"type":"stop"}`）：
+
+```
+rc = 0
+   {'type': 'hello', 'protocol': 1, 'worker': 'python-runtime', 'version': '0.1.0', 'pid': 16740}
+   {'type': 'heartbeat', 'seq': 1, 'at': '2026-12-09T02:10:04Z', 'status': 'serving', 'detail': ''}
+   {'type': 'heartbeat', 'seq': 2, 'at': '2026-12-09T02:10:04Z', 'status': 'serving', 'detail': ''}
+   {'type': 'bye', 'reason': 'shutdown requested'}
+stderr: <empty>
+CRLF present: False
+```
+
+### 4quater.3 实施中发现并修复的缺陷
+
+1. **超长行判断顺序错误（真实缺陷，被测试抓住）。** 首版 `LineReader` 先查换行、
+   再查长度，于是一次 `read(4096)` 若恰好带回整条超长行，`find(b"\n")` 会先命中，
+   整行被原样返回，长度上限**从未生效**。四个边界测试同时失败暴露了它。修正为
+   **先判长度、再找换行**，并区分两种超限：缓冲已超限（进入排空态）与换行已到达
+   但行长超限（直接返回 `OVERSIZE`）。
+2. **包导入急切加载 `grpc`（阻断已批准约束）。** `quant_runtime/__init__.py`
+   原先在导入时 `from quant_runtime.client import SystemClient`，而
+   `python -m quant_runtime worker` 必然先执行包 `__init__` —— 因此"不 import
+   grpc"在结构上不可能成立。改为 PEP 562 惰性导出后，`import quant_runtime`
+   不再加载 grpc（有回归测试守护），`from quant_runtime import SystemClient` 行为不变。
+3. **worker `--help` 文本含非 ASCII 字符。** 本机 stdout 编码为 `gbk`，help 文本
+   中的 `§` 被渲染成 `��`。改为纯 ASCII 文本，并加测试断言 help 输出可被
+   `decode("ascii")`。
+4. **入口分派误匹配。** 首版用 `"worker" in argv` 判断，会把合法的
+   `--target worker version` 误当成 worker 子命令。改为只在 `argv[0]` 上判断，
+   并加测试固定该行为。
+
+### 4quater.4 边界核查
+
+| 检查 | 方法 | 结果 |
+| --- | --- | --- |
+| 不 import grpc | 子进程 `import quant_runtime.worker` 后查 `sys.modules` | `False` |
+| 不启动子进程 | AST 扫描 `worker.py` 的 import，禁用 `subprocess`/`multiprocessing` | 通过 |
+| 协议线纯 ASCII | `out.getvalue().decode("ascii")` | 通过 |
+| 行尾为裸 `\n` | 断言 `b"\r\n" not in raw` | 通过 |
+| 超过 8192 字节被丢弃且可恢复 | `test_worker_bounds.py` 25 项 | 通过 |
+| 超长行之后的 `stop` 仍生效 | `test_a_stop_after_an_oversized_line_still_works` | 通过 |
+| `stop` 不等待下一个节拍 | 5000ms 节拍下实测 < 2s | 通过 |
+
+### 4quater.5 本阶段不声称的事
+
+- 不声称 supervisor 能拉起 worker —— **spawn 是 M3.4**。
+- 不声称心跳被真正判定 —— **判定逻辑是 M3.5**，本阶段只保证"发得出来"。
+- 不声称 worker 连接引擎 —— **那是 M4**。
+- 不声称 Windows `.cmd`/`.bat` 的启动行为已验证 —— **D-27 保持开放至 M3.4**。
 
 ---
 
