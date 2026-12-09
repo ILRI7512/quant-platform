@@ -6,6 +6,7 @@ members = [
     "crates/engine-api",
     "crates/engine-server",
     "crates/bench-harness",
+    "crates/worker-supervisor",
 ]
 
 [workspace.package]
@@ -18,6 +19,7 @@ license = "Proprietary"
 quant-proto = { path = "crates/proto-gen" }
 quant-engine = { path = "crates/engine" }
 quant-engine-api = { path = "crates/engine-api" }
+quant-worker-supervisor = { path = "crates/worker-supervisor" }
 
 # Protocol / transport
 tonic = "0.14"
