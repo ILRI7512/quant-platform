@@ -45,8 +45,9 @@
 | 位置 | `proto/quant/v1/events.proto`、`session.rs`、`hub.rs` |
 | 验收 | R-01…R-06 全绿；**G-07**（重放期间广播溢出，本轮新增，矩阵尚无） |
 | 风险 | 若 `through` 与快照不同锁，会静默丢一帧 → 见 `TECHNICAL_DEBT.md` §3ter.1 |
-| 设计 | ✅ **设计完成**（2026-12-09，基线 `c087c34`）→ [`D13_B_REPLAY_COMPLETE_DESIGN.md`](D13_B_REPLAY_COMPLETE_DESIGN.md)；测试清单 → [`D13_B_TEST_MATRIX.md`](D13_B_TEST_MATRIX.md)（16 项，**0 项已执行**） |
-| 设计期发现 | `Replay` 三出口均不携带 `through`，`handshake` 只返回 `granted`——实施第 2 步必须先扩返回结构，否则只能二次读水位（漂移） |
+| 设计 | ✅ **设计完成**（2026-12-09，v2 修订，基线 `2aafaa8`）→ [`D13_B_REPLAY_COMPLETE_DESIGN.md`](D13_B_REPLAY_COMPLETE_DESIGN.md)；测试清单 → [`D13_B_TEST_MATRIX.md`](D13_B_TEST_MATRIX.md)（**31 项，0 项已执行**，2 项仅验证现状行为） |
+| 设计期发现（v1） | `Replay` 三出口均不携带 `through`，`handshake` 只返回 `granted`——实施第 2 步必须先扩返回结构，否则只能二次读水位（漂移） |
+| 设计期发现（v2） | ①v1 不变量 `through <= 客户端位置` **错误**：`through` 是全局水位，部分通道订阅下可大于客户端实收序号；②「订阅早于快照 ⇒ 不会丢帧」**只证次序、不证容量**——重放期间接收端零轮询，环容量 `event_buffer`(256) < 重放上限 `journal_capacity`(512)，且 `send` 无超时，长重放可构造 `Lagged`；③因此终止帧发送需新增前置 I-8（重放+桥接追平且无 `Lagged`），否则会出现「成功终止帧 + `GoingAway`」背靠背 |
 | 状态 | ❌ **未实现**（设计完成不等于可勾选） |
 
 **B-3 的依赖与阻塞**：
@@ -54,8 +55,10 @@
 | 方向 | 内容 |
 | --- | --- |
 | 依赖 | B-2（D-13-A）已 ✅ |
-| 阻塞 B-3 内部一项验收 | `R-04`（重放含 `Gap` → 不转 complete）需要 `Gap` 帧存在，**属 D-13-C**；矩阵 `RB-12` 标 🚫，D-13-B 内不构造假绿 |
-| 待裁决 | 是否允许服务端在实时循环丢弃 `sequence <= through`（设计 §4 Q9 / §7 R-01）。批准 → AUD-19 在 B-3 内关闭；不批准 → 保持 open 至 D-30，矩阵 `RB-09` 断言二选一 |
+| 阻塞 B-3 内部一项验收 | `contains_gap=true` 的真实路径需要 `Gap` 帧，**属 D-13-C**；矩阵 `RB-08` 标「阻塞」，D-13-B 内不构造假绿 |
+| R-01 裁决 | **本轮裁定：纳入 D-13-B**（过滤点 `session.rs:199` 之后、`message_in` 之前；`sequence==0` 与 Health 快照豁免；`Lagged` 不受过滤影响）。仍待人工确认后实施 |
+| 结构改造（待授权） | 推荐「订阅后置 + Journal 桥接」（方案 D）消除重放期溢出窗口；会改 `handshake` 结构与返回签名，**需单独授权**，可能触发 ADR-0017 |
+| 测试设施缺口 | 确定性触发 `Lagged` 需可注入的容量/发送延迟钩子；`TestEngine::start_with(Config)` 可设小 `event_buffer`，但无法稳定拉长重放窗口。矩阵 `LB-02/03/04/08`、`FR-04` 标「设施」 |
 | 被 B-3 阻塞 | B-4（`Gap` 需要 `contains_gap` 与 `through` 边界）、B-6（客户端三水位需要去重上界） |
 
 ### B-4 · D-13-C / D-13-D / D-13-E：Gap 写入、能力协商、控制帧谓词
