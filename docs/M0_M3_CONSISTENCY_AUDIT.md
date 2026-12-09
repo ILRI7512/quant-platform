@@ -21,6 +21,13 @@
 | --- | --- | --- | --- | --- | --- |
 | 1.0 | 2026-12-09 11:31 | —（初次成文） | `3b5149c` | AUD-01…AUD-14 | 初次审计 |
 | 1.1 | 2026-12-09 | `27ac80a` | `3b5149c`（未变） | AUD-02、AUD-03、AUD-05、AUD-11、**AUD-13（撤回）**、AUD-12（新增 §3 完整设计） | 修正统计与引用错误、撤回误报、补协议级设计 |
+| 1.2 | 2026-12-09 | `ead330c` | `3b5149c`（未变） | **AUD-15、AUD-16、AUD-17（新增）**；AUD-12 §3.2 范围语义与 §3.3 判定顺序被推翻，改写为 §6 摘要并外链新文档 | 第三轮协议复核：推翻初稿两处结论、补三项新发现 |
+
+### 0.1.1 v1.2 复核的方式与边界
+
+第三轮复核的产物是**独立的协议规范文档** [`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md)：它承载 Proto 字段级新增、四象限兼容矩阵、客户端六态机、20 项测试矩阵与任务拆分，属"待批准规范"而非"审计发现"。审计文档只保留问题登记与本轮推翻/新增的结论摘要，二者不再混写。
+
+v1.2 **没有**改动任何生产代码、测试、Proto、CI，**没有**关闭 D-13 / D-30，**没有**批准 M3.4。全部结论为设计推演，零运行验证。
 
 **本轮（v1.1）各项修改的证据性质：**
 
@@ -119,6 +126,8 @@ Rust 分项（便于复核，均为实测）：
 **没有任何一条发现会推翻某个阶段的验收结论。** M0–M3 的既有批准在各自的证据范围内成立。但有一条必须在 M3.4 之前处理：**AUD-12 / D-13**（见 §3 与 F 节）。
 
 **v1.1 的自我修正**：上一版把一条测试代码里的 `.expect(...)` 当成生产 panic 路径（AUD-13），本轮核实后**撤回**；AUD-03 与 AUD-11 的引用范围有误，本轮收窄。
+
+**v1.2 的修订**：第三轮协议复核**推翻了自己初稿的两处结论**（AUD-12 的 Gap 范围语义与"编号连续"论证），并新增三条发现——AUD-15（WS 与 gRPC 版本规则不一致）、AUD-16（控制帧被业务频道过滤）、AUD-17（`Welcome` 缺重放边界）。有效发现由 13 条增至 **16** 条。推翻的原因不是判断漂移：初稿没有先描述"序号是怎么分配的"，而 `reserve()` 让控制帧共享计数器却不入环这一事实，直接使"用序号连续性判断丢失"不成立。详见 §6 与 [`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md)。
 
 ---
 
@@ -294,9 +303,45 @@ Rust 分项（便于复核，均为实测）：
 
 ---
 
+### AUD-15 · S2 · confirmed · M3 协议协商
+
+- **文件**：[`error.rs:126-138`](../crates/engine/src/error.rs)、[`session.rs:318`](../crates/engine-server/src/ws/session.rs)
+- **实际实现**：gRPC 的 `ProtocolRevision::check` 要求 `client.major == self.major && client.minor <= self.minor`（`error.rs:132`），即**拒绝比自己更新的 minor**；WebSocket 握手只用 `revision.major == ProtocolRevision::CURRENT.major`（`session.rs:318`），**完全忽略 minor**。
+- **判断**：同一个二进制在两条入口上执行两套不同的相容规则。`crates/engine-server/tests/protocol_compat.rs:110` 的 `a_newer_client_minor_is_refused_rather_than_mis_handled` 只守护 gRPC 一侧，WS 侧没有等价断言。后果不是理论性的：若将来用 minor 表达任何能力（例如 Gap 支持），WS 客户端会绕过该门槛，gRPC 客户端却被拒绝。
+- **修复建议**：让 `session.rs` 显式调用 `ProtocolRevision::CURRENT.check(revision)`，或（本轮推荐）**不把能力绑定到 minor**，改用 `Hello.features` 显式声明（见 `JOURNAL_GAP_PROTOCOL.md` §5.3）。无论选哪条，都必须为 WS 侧补一条与 `protocol_compat.rs:110` 对称的测试。
+- **关联**：`JOURNAL_GAP_PROTOCOL.md` §5.2、§12 风险 4
+
+### AUD-16 · S3 · confirmed · M3 频道过滤
+
+- **文件**：[`session.rs:549-570`](../crates/engine-server/src/ws/session.rs)、[`channels.rs:41-55`](../crates/engine-server/src/ws/channels.rs)
+- **实际实现**：`message_channel()` 把 `Welcome` / `Error` / `Pong` / `Ack` / `GoingAway` 一律映射到 `Channel::System`；实时路径 `message_in()`（`:568-570`）与重放闭包（`:322-324`）都按订阅集合过滤。`channels::normalize()`（`:41-55`）只保留请求的频道，只有请求为空时才回落到 `{HEALTH, SYSTEM}`。
+- **判断**：**订阅了非 `SYSTEM` 频道的客户端收不到控制帧**。具体地，`Hello.subscribe = [CHANNEL_LOG]` 的客户端不会收到 `Pong`、`Ack`、`GoingAway` 与 `Error`——心跳应答被静默丢弃，客户端只能靠超时判死。这是"控制帧被当业务帧过滤"的既有缺陷；Gap 若照抄该映射，会以同样方式消失。
+- **未暴露的原因**：仓库当前唯一的 Web 客户端订阅 `{HEALTH, LOG, SYSTEM}`（[`usePlatformConnection.ts:98`](../web/src/hooks/usePlatformConnection.ts)），恰好包含 `SYSTEM`，因此从未触发。这是"配置恰好掩盖缺陷"，不是"缺陷不存在"。
+- **修复建议**：引入 `is_control()` 谓词，控制帧不受业务频道过滤；重放与实时两条路径共用同一谓词，避免再次分叉。见 `JOURNAL_GAP_PROTOCOL.md` §3.3。
+- **关联**：`JOURNAL_GAP_PROTOCOL.md` §3.1–3.3、测试矩阵第 12 项
+
+### AUD-17 · S3 · confirmed · M3 协议缺口
+
+- **文件**：[`events.proto:168-186`](../proto/quant/v1/events.proto)、[`session.rs:395-407`](../crates/engine-server/src/ws/session.rs)
+- **实际实现**：`Welcome` 只有 `replayed_from`（"本次重放的第一帧"），**没有"重放的最后一帧"**。而重放帧是在握手阶段逐条写出（`session.rs:395-407`），之后才进入主循环接收实时帧。
+- **判断**：客户端无法判断"重放何时结束、实时何时开始"。两个直接后果：(1) 客户端状态机无法定义 `replay_pending → live` 的转换点；(2) 若客户端在重放途中把 `resume_after` 推进到某条重放帧，而该帧之后紧接实时帧，客户端无法确认自己是否已经越过重放边界。当前实现"能工作"仅因为客户端把重放帧和实时帧按同一方式处理（`pushChannel.ts:396-402` 对两者一视同仁地 `advanceTo`），但这使"重放阶段"在客户端不可观测。
+- **修复建议**：`Welcome` 增加 `uint64 replayed_through = 9`，服务端以握手时的 `last_sequence` 取值；客户端在 `sequence >= replayed_through` 后进入 `live`。见 `JOURNAL_GAP_PROTOCOL.md` §6.1。
+- **关联**：`JOURNAL_GAP_PROTOCOL.md` §6.1、§6.3
+
+---
+
 ## 3. AUD-12 协议级修复设计
 
-> 本节全部为设计建议。**不含任何实现**，本轮不修改代码、proto 或测试。
+> **⚠ v1.2 修订说明：本节已被第三轮复核部分推翻，保留作历史记录。**
+>
+> 被推翻的两处结论：
+>
+> 1. **§3.2 方案 B 的范围语义错误。** 初稿写"Gap 帧落在最后一个丢失序号上，`from = last + 1`、`to = last`"。但 `pump.rs:44-49` 的 `Lagged` 分支不调用 `push`，**丢失的事件从未获得任何序号**，因此不存在"最后一个丢失序号"。正确语义是以"已记录位置"锚定的 `after_sequence` + `lost_count`，见 `JOURNAL_GAP_PROTOCOL.md` §4.2。
+> 2. **§3.2 论证理由错误。** 初稿称方案 B 的好处是"编号保持连续、不破坏既有契约"。但 `reserve()`（`hub.rs:130-133`）让控制帧共享同一计数器却不入环，**编号本来就从不连续**（`Welcome`/`Pong`/`Ack`/`GoingAway` 各自占号）。用连续性作为判据必然误报，见 `JOURNAL_GAP_PROTOCOL.md` §1.3 P-2/P-3。
+>
+> 仍然成立的部分：§3.1 的现状缺陷描述、§3.4 的客户端"四条带偏"分析、§3.5 单写者原则。
+>
+> 修订后的完整设计见 [`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md)，冲突处以该文档为准。本节不再更新。
 
 ### 3.1 问题模型
 
@@ -567,6 +612,56 @@ Rust 分项（便于复核，均为实测）：
 
 ---
 
+## 6. 第三轮复核结论摘要（v1.2）
+
+> 完整规范见 [`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md)。本节只记录**推翻了什么、新增了什么**。
+
+### 6.1 序号分配模型的三个新事实（本轮首次系统描述）
+
+复核发现初稿的多数错误源于**没有先描述序号是怎么分配的**。代码证实：
+
+| 编号 | 事实 | 证据 |
+| --- | --- | --- |
+| P-1 | 一个计数器，`push()` 与 `reserve()` 共享；前者入环可重放，后者不入环不可重放 | `hub.rs:104-133`；`reserve()` 的 8 个调用点见 `JOURNAL_GAP_PROTOCOL.md` §1.2 |
+| P-2 | 环内序号是**稀疏子序列**（控制帧占号留空洞） | 同上 |
+| P-3 | **编号连续性不是完整性信号**，基于它的丢失检测必然误报 | 由 P-2 直接推出 |
+| P-4 | 丢失的事件**不消耗序号**，计数器上完全无痕 | `pump.rs:44-49` 无 `push` 调用 |
+
+P-3 判定了方案 A 不可用，P-4 判定初稿的 `from`/`to` 范围语义是范畴错误——两者都在 §3 的修订说明中登记。
+
+### 6.2 推翻的两条结论
+
+1. **范围语义**：Gap 不携带"丢失事件的序号区间"，因为没有这样的区间。改为 `after_sequence`（一个**真实存在**的已记录位置）+ `lost_count`。
+2. **连续性理由**：初稿以"编号保持连续"论证方案 B。编号从不连续，该论证撤回。方案 B 的成立理由改为：它不依赖连续性、能报告丢失量、能与 `gap_watermark` 配合把"是否越过空洞"化简为一次标量比较。
+
+### 6.3 方案 B 与 C 的关系修正
+
+初稿把 C（连续性水位）降级为"可选只读摘要"。修正为：**B 内含 C**——`gap_watermark` 就是 C 的机制，B 只是在 C 之上增加了一条可观测的帧。C 单独不可用（无法报告丢失量、无法让在线客户端立即得知），A 双重不可用（违反 P-3 与 P-4）。
+
+### 6.4 三条新增发现
+
+- **AUD-15**（S2）：WS 与 gRPC 的版本相容规则不一致，WS 忽略 minor。
+- **AUD-16**（S3）：控制帧被业务频道过滤，单频道订阅者收不到 `Pong`/`Ack`/`Error`/`GoingAway`。
+- **AUD-17**（S3）：`Welcome` 缺 `replayed_through`，客户端无法观测重放边界。
+
+### 6.5 对用户四个问题的直接回答
+
+| 问题 | 结论 | 标签 |
+| --- | --- | --- |
+| 一、Gap 是否绕过频道过滤 | **必须绕过**。Gap 是传输控制消息，不属于任何业务频道；`is_control()` 谓词须同时接入重放与实时两条路径。任何订阅组合下 Gap 都不得被过滤 | `design recommendation`（缺陷部分 `confirmed`：AUD-16） |
+| 二、序号与范围语义 | 不得使用序号区间。用 `after_sequence` 锚定已记录位置 + `lost_count`；判定用水位而非批次内容；**不得预设 `from = resume+1`**，时间线 B 已证伪该公式（`gap2.after_sequence = 4`，不是 `3`） | `design recommendation` |
+| 三、新旧客户端兼容 | 现存兼容性是**假的**：未知 oneof 分支 → `frames.ts` 的 `default` → `ignore` → 不推进位置 → 空洞永久不可见。必须用 `Hello.features` 显式声明能力，缺席即不支持；不支持的客户端在首个 Gap 时升级为 `GoingAway` 关连接 | `confirmed`（故障链）+ `design recommendation`（方案） |
+| 四、重同步与无快照 | 六态机 `connected → replay_pending → resync_required → state_incomplete → (awaiting_snapshot) → live`；`resync_required → live` **不存在**直接迁移；无快照时 `state_incomplete` 是终态，不得声称已恢复；`resume_after == 0` 必须豁免重同步，否则死循环 | `design recommendation` |
+
+### 6.6 本轮没有做的事
+
+- 没有修改任何生产代码、测试、Proto、CI。
+- 没有关闭 D-13 / D-30，没有开始 M3.4。
+- 没有运行任何新测试——§9 的 20 项矩阵全部是待实现用例。
+- 没有在 `README.md` 文档索引中登记新文档（超出本轮允许的改动范围，批准后补齐）。
+
+---
+
 ## D. 关键链路追踪表
 
 | 链路 | 实现位置 | 测试位置 | 有效性判断 |
@@ -574,7 +669,7 @@ Rust 分项（便于复核，均为实测）：
 | 请求与响应 | proto `SystemService` 6 RPC → `engine-server/src/grpc/service.rs` → `engine-api` usecases → `engine` | `engine-server/tests/*.rs`（66 个集成测试） | **有效**。真实 socket，不是 mock |
 | 身份认证 | `engine-api/src/auth.rs`；gRPC tower layer；WS 走 `Sec-WebSocket-Protocol` | `auth_enforcement.rs` 枚举全部 RPC；`debug_never_prints_the_token` | **有效且防回归**。加 RPC 不保护会双测同时失败 |
 | WebSocket 推送 | `ws/hub.rs`（事件日志）+ `ws/mod.rs:74` `FrameBus` | `push_channel.rs`（17 例，含 1200ms 冻结标签页模拟） | **有效**，但背压空洞见 AUD-12 |
-| 事件 Journal | `ws/pump.rs` 单写者；`hub.rs:104-123` `push` / `:130-133` `reserve` | `journal_contract.rs`（8 例） | **部分有效**——`:160` 的 20ms 是时序假设；且无用例覆盖 `Lagged` |
+| 事件 Journal | `ws/pump.rs` 单写者；`hub.rs:104-127` `push` / `:130-133` `reserve` | `journal_contract.rs`（8 例） | **部分有效**——`:160` 的 20ms 是时序假设；且无用例覆盖 `Lagged` |
 | HealthSnapshot | `engine` 值对象；`HealthProbe` 在 `engine-api/src/usecases/mod.rs:55`；`CoreOnlyProbe` 是唯一生产实现（`usecases/mod.rs:133`） | `app.rs:77` 内 `Degraded` 测试替身 | **有效但只覆盖核心引擎**。worker 上报不存在（M3.8） |
 | Python Runtime | `quant_runtime/client.py`（7 处 metadata 注入）；`worker.py` 行读取 | `test_auth.py`、`test_transport.py`、`test_worker.py` | **有效**。`test_worker.py` 的门控超时会在 `__exit__` 抛错，不静默通过 |
 | Worker 生命周期 | `worker-supervisor/src/state.rs`（8 变体状态机 + `report()`） | 16 个 lib 测试（纯映射） | **只到状态机**。spawn/握手/心跳/停止全未实现，且 crate 无依赖者 |
@@ -593,6 +688,9 @@ Rust 分项（便于复核，均为实测）：
 - **D-30（S2，新，v1.1 发现）· 服务端 `resync_required` 未被客户端响应**：`web/src/api/pushChannel.ts:375` 只把它拼进日志，`:357-367` 的清缓存逻辑只对 epoch 变化生效。即使服务端判定"必须重同步"，客户端仍沿用旧 `lastSequence` 继续应用增量。这是与 D-13 同源但**独立**的缺陷，须单独立项。
 - **E-3（S2，系统性）· 文档计数无自动守护**：M2 已在 [`API_SPEC.md`](API_SPEC.md) 错误表上吃过一次同类亏（停在 8 项），M3 又重复（规则数六/七、测试总数 487/501）。建议加 grep 级 CI 校验：`RULE_*` 常量个数 ↔ 文档"七条"；测试总数由输出解析后 ↔ README。成本极低。
 - **E-4（S3）· 阶段验收报告状态位无收口流程**：[`M0_ACCEPTANCE.md`](M0_ACCEPTANCE.md) 至今停在「待人工验收」而 M1 已引用它「已通过」。
+- **E-5（S2，v1.2 发现）· 控制帧受业务频道过滤**：见 AUD-16。`session.rs` 的过滤谓词把 `Pong`/`Ack`/`Error`/`GoingAway` 当 `SYSTEM` 频道业务帧处理，非 `SYSTEM` 订阅者收不到。当前被"Web 客户端恰好订阅了 SYSTEM"掩盖。与 D-13-D 同一处代码，必须合并修。
+- **E-6（S3，v1.2 发现）· WS 与 gRPC 版本规则不一致**：见 AUD-15。`session.rs:318` 忽略 minor，`error.rs:132` 拒绝更新的 minor。任一方改动版本语义前必须对齐。
+- **E-7（S3，v1.2 发现）· 重放边界不可观测**：见 AUD-17。`Welcome` 只有 `replayed_from`，没有 `replayed_through`，客户端状态机无法定义 `replay_pending → live`。
 
 **不建议新增**：`journal_contract.rs:160` 的 20 ms（AUD-11，未证伪，且已在本报告登记为 suspected）。
 
@@ -604,9 +702,10 @@ Rust 分项（便于复核，均为实测）：
 
 ### 必须修复（M3.4 之前）
 
-1. **AUD-12 / D-13** — pump lag 导致内容空洞且不可检测，「Gap 后无新事件」时还会错误返回 `UpToDate`。R-10 已硬性要求。设计方案见 §3。
+1. **AUD-12 / D-13** — pump lag 导致内容空洞且不可检测，「Gap 后无新事件」时还会错误返回 `UpToDate`。R-10 已硬性要求。设计见 [`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md)（§3 的 v1.1 版本已部分推翻）。
 2. **D-30（v1.1 新增）** — 客户端不响应 `resyncRequired`，与 D-13 同源、独立存在。若只修服务端，客户端仍会静默漏数据。
 3. **AUD-02 / D-28** — CI 平台覆盖。按 §4 恢复一个 Linux job，或在 M3.4 任务书里显式接受"unix 路径无 CI 证据"并说明补测方式。
+4. **AUD-16（v1.2 新增）** — 控制帧被业务频道过滤。**与 D-13 同一处代码**（`session.rs` 的过滤谓词），必须与 D-13-D 一并修，否则 Gap 会被同一过滤器吞掉。
 
 ### 建议修复（成本都在分钟级）
 
@@ -616,18 +715,20 @@ Rust 分项（便于复核，均为实测）：
 7. **AUD-06** — 关闭 D-21。
 8. **AUD-07** — 轮换任务的归属二选一。
 9. **AUD-08** — 把"新增 `quant-engine-api` 依赖边"写进 M3.8 任务书。
+10. **AUD-15（v1.2 新增）** — WS 侧改调 `ProtocolRevision::check`，或明确决定"能力不进 minor"并补一条与 `protocol_compat.rs:110` 对称的 WS 测试。
+11. **AUD-17（v1.2 新增）** — `Welcome` 增加 `replayed_through`，否则客户端状态机无法观测重放边界。与 D-30-C 同一批完成。
 
 ### 接受风险（记录即可）
 
-10. AUD-09（计划条款未兑现，历史文档——建议加更正注记而非删改）
-11. AUD-11（`:160` 的 20 ms，未证伪）
-12. AUD-14（DATA_SCHEMA 阶段标签）
+12. AUD-09（计划条款未兑现，历史文档——建议加更正注记而非删改）
+13. AUD-11（`:160` 的 20 ms，未证伪）
+14. AUD-14（DATA_SCHEMA 阶段标签）
 
 ### 后续阶段处理
 
-13. AUD-08 的依赖边 → M3.8
-14. AUD-07 若选"推后" → M4
-15. §3.4 的快照同步 RPC → 需单独立项（当前不存在，不属本轮）
+15. AUD-08 的依赖边 → M3.8
+16. AUD-07 若选"推后" → M4
+17. 快照同步 RPC → 需单独立项（当前不存在），边界见 `JOURNAL_GAP_PROTOCOL.md` §11
 
 ### 已撤回
 
@@ -646,7 +747,7 @@ Rust 分项（便于复核，均为实测）：
 5. **Unix 行为无法证伪。** CI 只有 Windows，本地也只有 Windows。AUD-02 说的是"无证据"，不是"必然出错"。
 6. **`docs/backtest/` 与 `docs/strategy/` 的规划一致性无法审计**——两者都只规划未实现，没有代码可对照。
 7. **`bash scripts/integration.sh` 本轮未执行**，故 AUD-10 中该条命令的当前通过状态无本轮证据（CI 的 end-to-end job 用的是等价的 `integration.ps1`，但那是另一个脚本）。
-8. **§3 的 Gap 设计未经验证。** 它是纸面设计：没有实现、没有测试、没有性能测量。其"编号保持连续"的推论基于当前 `push()` 语义（`hub.rs:104-123`），若未来有人改变序号分配方式，该推论需重新论证。
+8. **§3 的 Gap 设计未经验证。** 它是纸面设计：没有实现、没有测试、没有性能测量。其"编号保持连续"的推论基于当前 `push()` 语义（`hub.rs:104-127`），若未来有人改变序号分配方式，该推论需重新论证。
 9. **客户端缺陷 D-30 只在 TypeScript 一侧核实。** 未检查是否存在其他消费者（例如未来的桌面端）也忽略 `resyncRequired`。
 
 ---
