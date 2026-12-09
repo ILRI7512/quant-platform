@@ -24,7 +24,10 @@ pub mod pump;
 pub mod session;
 
 pub use codec::CodecError;
-pub use hub::{DEFAULT_JOURNAL_CAPACITY, EventJournal, FrameBus, Replay, SharedJournal};
+pub use hub::{
+    BridgeSnapshot, DEFAULT_JOURNAL_CAPACITY, EventJournal, FrameBus, Replay, ReplayOutcome,
+    ReplaySnapshot, SharedJournal,
+};
 pub use session::{SessionConfig, SessionEnd};
 
 use std::sync::Arc;
