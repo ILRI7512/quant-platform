@@ -360,7 +360,7 @@ CRLF present: False
 | 超长行之后的 `stop` 仍生效 | `test_a_stop_after_an_oversized_line_still_works` | 通过 |
 | `stop` 不等待下一个节拍 | 5000ms 节拍下实测 < 2s | 通过 |
 
-### 4quater.4bis 验收复核：测试时序（2026-12-09，提交 `TBD_COMMIT`）
+### 4quater.4bis 验收复核：测试时序（2026-12-09，提交 `dc97ae3`）
 
 验收方指出 `test_worker.py` 的 `PipeFeeder._run()` 以 `time.sleep(delay)` 驱动输入，
 并对照 §3.3「不得用 sleep 代替同步原语（超过 100 ms 的固定 sleep 视为不合格）」
