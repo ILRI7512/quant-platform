@@ -387,7 +387,7 @@ M3.8 HealthProbe 集成 + 基线 + 验收报告
 | M3.1 | `WorkerConfig` + `RestartConfig` + 校验规则 | `crates/engine/src/config.rs` 扩展、配置测试 ≥ 12 例 | 六条校验规则各有正反用例；`deny_unknown_fields` 生效 |
 | M3.2 | `worker-supervisor` 骨架、`WorkerState`、`report()` | crate + 状态映射单测 ≥ 8 例 | 8 个状态全覆盖；`Disabled` 返回 `None`；映射函数无 I/O |
 | M3.3 | Python `worker.py` + `worker` 子命令 | `worker.py`、`test_worker.py` ≥ 10 例 | hello 必为首行；heartbeat 按间隔；`stop` 后 `bye` + 退出码 0；未知输入不崩溃 |
-| M3.4 | spawn、首行握手、启动超时 | `spawn.rs`、集成测试 ≥ 5 例 | 真实 Python 进程握手成功；无 hello 时按 `start_timeout_ms` 判失败 |
+| M3.4 | spawn、首行握手、启动超时 | `spawn.rs`、集成测试 ≥ 5 例 | 真实 Python 进程握手成功；无 hello 时按 `start_timeout_ms` 判失败；`.cmd`/`.bat` 的实际启动正反用例（关闭 D-27） |
 | M3.5 | 心跳到达时间判定与 `Stale` | 集成测试 ≥ 4 例 | 假 worker（不发言）在 `heartbeat_timeout_ms` 后变 `Degraded`；恢复发言回 `Serving` |
 | M3.6 | 退出检测、退避、预算、crash loop | `crash.rs` ≥ 6 例 | kill 后自动重启；连续失败进 `CrashLoop` 且不再重启；稳定 60 s 后计数归零 |
 | M3.7 | 优雅停止、四阶段关停、`main.rs` 接线 | 关停测试 ≥ 4 例 | 顺序正确；超时走 SIGKILL；进程退出后无存活直接子进程 |

@@ -56,10 +56,27 @@
 | D-24 | worker 端 `detail` 是 200 字节的损失性摘要，没有 `GetWorkerLogs` | S4 | P3 | 需要 UI 时 | 出现第一个"要看 worker 日志"的界面/接口需求 |
 | D-25 | 崩溃循环检测是启发式：每 6 分钟失败一次的 worker 永远看起来健康 | S3 | P2 | M3 | 预算窗口与"连续 Serving 60 s 才重置"的实测覆盖；长周期故障由监控/审计补充 |
 | D-26 | `restart.max_delay_ms >= restart.base_delay_ms` 未在配置层校验 | S4 | P3 | M3.6 | 退避代码落地时一并加入该校验与正反用例 |
+| D-27 | Windows 上 `.exe`/`.bat`/`.cmd` 的**实际启动**行为未验证 | S4 | P3 | M3.4 | 首个真实 spawn 落地时补 `.cmd`、`.bat` 正反用例 |
 
 D-22 取代 D-02 的延后条款；D-23…D-26 是 ADR-0015 自身承认的边界，写在这里是
 为了不让它们在实现时被当成新发现。D-26 由 M3.1 自己记账：六条配置规则里唯一
 没落地的那条，必须在 M3.6 关闭。
+
+D-27 是 M3.1 审查（`m10425`）第 3 条要求的记录，**必须读作"未验证"，不是
+"已验证"**。当前环境**是** Windows，所以这不是环境缺失；原因是 M3.1 的阶段约
+束明确禁止启动任何子进程，因此无法执行真实 `.bat`/`.cmd` 来观察结果。于是：
+
+- 已实现的只有**解析**侧：`in_directory` 在 Windows 上按 `PATHEXT` 顺序尝试
+  `exe`/`cmd`/`bat`/`com`，这一点有 `#[cfg(windows)]` 单测覆盖（在本机实跑通过）。
+- **未**实现也**未**声称的：`Command::new` 能否把 `.cmd`/`.bat` 直接拉起。已知
+  风险是 `.bat`/`.cmd` 由 `cmd.exe` 解释执行，`std::process::Command` 不经
+  shell 时不能直接运行它们；这属于 spawn 语义，M3.4 落地时必须实测而不是推断。
+- 校验只查 `is_file()`，从不声称"可执行"。见 `docs/SECURITY.md`
+  「Working directory and relative commands」：把 `is_file()` 当成"能跑"是
+  校验给不出的承诺。
+
+关闭条件写明为"首个真实 spawn 落地时补 `.cmd`、`.bat` 正反用例"，避免后续
+把"解析通过"误读为"启动通过"。
 
 ## 3bis. M3.1 交付记（2026-12-08）
 
