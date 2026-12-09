@@ -23,12 +23,15 @@
 | 1.1 | 2026-12-09 | `27ac80a` | `3b5149c`（未变） | AUD-02、AUD-03、AUD-05、AUD-11、**AUD-13（撤回）**、AUD-12（新增 §3 完整设计） | 修正统计与引用错误、撤回误报、补协议级设计 |
 | 1.2 | 2026-12-09 | `ead330c` | `3b5149c`（未变） | **AUD-15、AUD-16、AUD-17（新增）**；AUD-12 §3.2 范围语义与 §3.3 判定顺序被推翻，改写为 §6 摘要并外链新文档 | 第三轮协议复核：推翻初稿两处结论、补三项新发现 |
 | 1.3 | 2026-12-09 | `b27dd09` | `3b5149c`（未变） | **AUD-18、AUD-19、AUD-20（新增）**；§6.5 问题四的六态机被三维状态机取代；`reserve()` 调用点 8→7 更正 | 第四轮协议复核：读码取证，发现活锁、重复投递、连接内乱序三个新缺陷 |
+| 1.4 | 2026-12-09 | `0b8169a` | `3b5149c`（未变） | **AUD-21（新增）**；方案 D 升格为 ADR-0016；协议文档升到 3.0；撤回 `Welcome.replayed_through`，改用 `ReplayComplete`；测试矩阵 24→34 | 第五轮定稿：方案 D 的 ADR 化、统一序号模型、ReplayComplete 设计 |
 
 ### 0.1.1 v1.2 复核的方式与边界
 
-第三轮复核的产物是**独立的协议规范文档** [`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md)：它承载 Proto 字段级新增、四象限兼容矩阵、客户端三维状态机、24 项测试矩阵与任务拆分，属"待批准规范"而非"审计发现"。审计文档只保留问题登记与本轮推翻/新增的结论摘要，二者不再混写。
+第三轮复核的产物是**独立的协议规范文档** [`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md)：它承载 Proto 字段级新增、四象限兼容矩阵、客户端三维状态机、测试矩阵与任务拆分，属"待批准规范"而非"审计发现"。审计文档只保留问题登记与本轮推翻/新增的结论摘要，二者不再混写。
 
 v1.3 把同一文档升级到 **2.0**：它新增"方案 D（根除 `reserve()`）"作为推荐路径，并据此删除了 v1.0 中 `gap_watermark` 的核心地位（降级为"若 D 被拒则必需"的补偿项）。验收标准没有变化——变化的是**达到该标准所需的机制**。
+
+v1.4 把同一文档升级到 **3.0**，并新增 [`adr/0016-journal-sequence-model.md`](adr/0016-journal-sequence-model.md)（状态 Proposed）。三处实质变更：①方案 D 从"建议"升格为**需人工批准的 ADR**，因为 `Welcome.sequence` 由正整数变 0 是线上可见的行为变更；②撤回 `Welcome.replayed_through`，改用独立的 `ReplayComplete` 控制帧——因为"等一个更大的序号"在重放为空或重放末尾恰好是最后一帧时**无法终止**；③新增 AUD-21，指出 `Welcome.sequence` 的字段注释与 `Hello.resume_after` 的实际用途分属两个序号空间。
 
 v1.2 **没有**改动任何生产代码、测试、Proto、CI，**没有**关闭 D-13 / D-30，**没有**批准 M3.4。全部结论为设计推演，零运行验证。
 
@@ -141,13 +144,15 @@ Rust 分项（便于复核，均为实测）：
 | M0 | 工程基础设施 | 2（AUD-04、AUD-14） | S3 | 交付完整，两处文档状态位停在 M0 |
 | M1 | 架构验收与稳定化 | 0 | — | 无发现；`M1_ACCEPTANCE.md` 状态位正确 |
 | M2 | 传输安全、身份、性能基线 | 2（AUD-05、AUD-06） | S3 | 实现与 ADR-0008/0013/0014 一致；遗留两处文档滞后 |
-| M3（M3.1–M3.3） | 配置校验、状态模型、Python worker | 10（AUD-01/03/07/08/09/10/12/18/19/20） | **S1** | 代码质量高；文档计数、分层声明与验收证据三处未跟上；`reserve()` 是协议层结构性缺陷源 |
+| M3（M3.1–M3.3） | 配置校验、状态模型、Python worker | 11（AUD-01/03/07/08/09/10/12/18/19/20/21） | **S1** | 代码质量高；文档计数、分层声明与验收证据三处未跟上；`reserve()` 是协议层结构性缺陷源 |
 
 跨阶段：M1→M2 无遗留丢失；M2→M3 的技术债接收完整（D-13/D-19/D-21/D-26 均在 [`TECHNICAL_DEBT.md`](TECHNICAL_DEBT.md) 有归属）；**M2 承诺给 M3 的两项（证书轮换、密钥轮换）在 M3 计划里没有对应任务**（AUD-07）。
 
-发现总数（v1.3）：**19 条有效**（AUD-01…AUD-12、AUD-14…AUD-20）＋ **1 条已撤回**（AUD-13）。等级分布：**S1 一条**（AUD-18）、S2 七条、S3 十一条。
+发现总数（v1.4）：**20 条有效**（AUD-01…AUD-12、AUD-14…AUD-21）＋ **1 条已撤回**（AUD-13）。等级分布：**S1 一条**（AUD-18）、S2 七条、S3 十二条。
 
 **v1.3 的修订**：第四轮复核以读码方式补三条发现，并把协议文档升到 2.0。三条新发现指向同一个根因——`reserve()` 让控制帧占用共享计数器却不入环、也不经过 `broadcast`。它造成 AUD-20（单连接内序号与投递顺序不一致）、AUD-18（`last_sequence` 可超过环内最大序号，使 `resume_after == 0` 的淘汰判定失效）、AUD-19（订阅早于重放快照）。因此 v2.0 的核心建议从"补字段"变为"**删掉 `reserve()`**"（`JOURNAL_GAP_PROTOCOL.md` §4.5 方案 D），并据此把 `gap_watermark` 从核心降级为"若方案 D 被拒则必需"的补偿项。
+
+**v1.4 的修订**：第五轮把方案 D 写成独立 ADR（[`adr/0016-journal-sequence-model.md`](adr/0016-journal-sequence-model.md)，Proposed），并新增 AUD-21——它是 AUD-20 的**文档面**：`events.proto:76-77` 承诺 `sequence` 是"per connection stream"的严格递增位置，而 `Hello.resume_after` 实际拿去索引的是**全局** Journal。当前不出错，是因为 `replay_after` 用 `>` 而非 `==`，且环为空时的 `UpToDate` 分支恰好吸收了这个值——这是靠比较运算符的宽松性意外成立的正确性，不是设计。另外 v3.0 撤回了 v2.0 的 `Welcome.replayed_through`：它无法在"重放为空"与"重放末尾恰为最后一帧"两种情形下给客户端一个终止信号，故由 `ReplayComplete` 取代。
 
 ---
 
@@ -359,6 +364,17 @@ Rust 分项（便于复核，均为实测）：
 - **可达性**：`suspected`。需要一个 `Ping`/`Subscribe` 恰好落在 `push` 与 `publish` 之间，当前无任何测试覆盖，也没有人为复现。但代码中**不存在任何阻止它发生的机制**（没有连接级发送队列、没有序号排序、没有单调屏障）。
 - **修复建议**：根除 `reserve()`——控制帧 `sequence = 0`，`advanceTo(0)` 已是 no-op。这是 `JOURNAL_GAP_PROTOCOL.md` 的**方案 D**。若拒绝方案 D，则必须新增连接级发送顺序屏障与 `gap_watermark` 双保险。
 - **关联**：`JOURNAL_GAP_PROTOCOL.md` §1.3 P-5、§4.5、测试矩阵第 7、22 项
+
+---
+
+### AUD-21 · S3 · confirmed · M3
+
+- **文件**：[`events.proto:76-77`](../proto/quant/v1/events.proto)、[`events.proto:107`](../proto/quant/v1/events.proto)、[`session.rs:359`](../crates/engine-server/src/ws/session.rs)、[`hub.rs:223-232`](../crates/engine-server/src/ws/hub.rs)
+- **实际实现**：`ServerMessage.sequence` 的字段注释写的是 "Stream position, 1-based and strictly increasing per connection stream. Reconnecting clients send the last value they processed in `Hello.resume_after`。"，而 `Welcome.sequence` 由 `reserve()` 按连接分配、与全局 Journal 无关；`Hello.resume_after` 却被 `replay_after` 拿去和**全局** `last_sequence` / `evicted_before` 比较。
+- **判断**：这是一个字段同时被当作两个空间的坐标。`Welcome.sequence`（连接私有）被客户端当作 `resume_after`（全局）回传，等于用一条连接的私有偏移去索引一个全局数组。当前不产生错误，只因 `replay_after` 用 `>` 而非 `==`，且环为空时 `UpToDate` 分支恰好吸收了这个值——**正确性来自比较运算符的宽松性，不是设计**。
+- **为什么不是 AUD-20 的重复**：AUD-20 是**运行时**的投递乱序后果；AUD-21 是**契约**层面的语义错配。即使侥幸不发生乱序，字段注释仍然在误导实现者。
+- **修复建议**：方案 D 直接消除它（`Welcome.sequence = 0`，`advanceTo(0)` 是 no-op）。同时修正 `events.proto:76-77` 的注释，明确"正号只由 Journal 分配，控制帧为 0"。
+- **关联**：`JOURNAL_GAP_PROTOCOL.md` §1.4、§9.6、ADR-0016 §3
 
 ---
 
@@ -670,14 +686,15 @@ P-3 判定了方案 A 不可用，P-4 判定初稿的 `from`/`to` 范围语义�
 
 初稿把 C（连续性水位）降级为"可选只读摘要"。修正为：**B 内含 C**——`gap_watermark` 就是 C 的机制，B 只是在 C 之上增加了一条可观测的帧。C 单独不可用（无法报告丢失量、无法让在线客户端立即得知），A 双重不可用（违反 P-3 与 P-4）。
 
-### 6.4 六条新增发现
+### 6.4 七条新增发现
 
 - **AUD-15**（S2）：WS 与 gRPC 的版本相容规则不一致，WS 忽略 minor。
 - **AUD-16**（S3）：控制帧被业务频道过滤，单频道订阅者收不到 `Pong`/`Ack`/`Error`/`GoingAway`。
-- **AUD-17**（S3）：`Welcome` 缺 `replayed_through`，客户端无法观测重放边界。
+- **AUD-17**（S3）：`Welcome` 缺 `replayed_through`，客户端无法观测重放边界。**v1.4 修正**：v3.0 撤回该方案，改由 `ReplayComplete` 承担——因为"等一个更大的序号"在重放为空或末尾恰为最后一帧时无法终止。AUD-17 的问题成立，v2.0 的修法不成立。
 - **AUD-18**（S1，v1.3）：`resume_after == 0` 未豁免淘汰判定，全新客户端在 Journal 淘汰过条目后被告知必须重同步，清零重连后再次被告知——活锁。
 - **AUD-19**（S2，v1.3）：会话先 `subscribe()` 后快照重放，窗口内发布的帧被投递两次；客户端不去重。
 - **AUD-20**（S2，v1.3）：`reserve()` 占号但不 publish，会话 `select!` 两分支竞争可让控制帧越过序号更小的业务帧，客户端恢复位置随之前进，导致该业务帧永不再重放。
+- **AUD-21**（S3，v1.4）：`events.proto:76-77` 把 `sequence` 描述为"per connection stream"的位置，但 `Hello.resume_after` 实际用于索引**全局** Journal。两个序号空间被同一个字段承载，当前靠 `>` 而非 `==` 意外成立。
 
 ### 6.5 对用户四个问题的直接回答
 
@@ -695,7 +712,7 @@ P-3 判定了方案 A 不可用，P-4 判定初稿的 `from`/`to` 范围语义�
 
 - 没有修改任何生产代码、测试、Proto、CI。
 - 没有关闭 D-13 / D-30，没有开始 M3.4。
-- 没有运行任何新测试——`JOURNAL_GAP_PROTOCOL.md` 的 24 项矩阵全部是待实现用例。
+- 没有运行任何新测试——`JOURNAL_GAP_PROTOCOL.md` 的 34 项矩阵全部是待实现用例。
 - 没有在 `README.md` 文档索引中登记新文档（超出本轮允许的改动范围，批准后补齐）。
 - v1.3 同样没有修改这些——本轮只改两份文档。
 
@@ -710,6 +727,18 @@ P-3 判定了方案 A 不可用，P-4 判定初稿的 `from`/`to` 范围语义�
 | AUD-20 | 序号顺序 = 投递顺序 | 否——无乱序构造用例 |
 
 这三条合起来支持一个结论：**`reserve()` 是这个协议里唯一的结构性缺陷源**。它同时制造了 AUD-20 的乱序、AUD-18 的 `last_sequence` 语义含混（`last_sequence` 可超过环内最大序号），并迫使设计引入 `gap_watermark` 去补偿稀疏序号。因此 v2.0 的核心建议不是"再补一个字段"，而是**删掉它**（`JOURNAL_GAP_PROTOCOL.md` §4.5 方案 D）。
+
+### 6.8 v1.4 第五轮定稿的增量
+
+第五轮不新增问题类别，只做三件事：
+
+| 变更 | 内容 | 影响 |
+| --- | --- | --- |
+| 方案 D 升格为 ADR | [`adr/0016-journal-sequence-model.md`](adr/0016-journal-sequence-model.md)，状态 **Proposed** | 因为 `Welcome.sequence` 由正整数变 0 是**线上可见**的行为变更，不能只写在设计文档里 |
+| 撤回 `Welcome.replayed_through` | 改由 `ReplayComplete` 控制帧承担重放边界 | 撤回理由：数值边界不是终止信号。重放为空、或重放末尾恰为最后一帧时，客户端没有可推断的终点 |
+| 新增 AUD-21 | 见上 | `sequence` 的字段注释与 `resume_after` 的实际用途分属两个空间 |
+
+本轮还明确了一条**此前没有说清的事实**：`resume_after` 的强语义（"已成功应用"）**当前不成立**。`pushChannel.ts:396-402` 在 `onEvent` **之前**调用 `advanceTo`，证明的是"收到"。ADR-0016 因此把 D-8…D-11 列为**待实现约束**而非现状描述——若不修，即使 Gap 机制就位，重放仍可能因位置提前推进而跳帧。
 
 
 ---
@@ -746,6 +775,7 @@ P-3 判定了方案 A 不可用，P-4 判定初稿的 `from`/`to` 范围语义�
 - **E-8（S1，v1.3 发现）· Fresh 客户端被判为必须重同步**：见 AUD-18。`resume_after == 0` 未在淘汰判定之前短路，Journal 淘汰过条目后全新客户端即进入重同步活锁。
 - **E-9（S2，v1.3 发现）· 握手窗口重复投递**：见 AUD-19。`subscribe()` 早于 `replay_after` 快照，窗口内发布的帧既重放又实时投递；客户端无去重。
 - **E-10（S2，v1.3 发现）· `reserve()` 造成的连接内乱序**：见 AUD-20。控制帧占号但不 publish，会话 `select!` 竞争可让控制帧越过业务帧，客户端恢复位置随之前进导致该业务帧永久丢失。**根因与 E-8/E-9 同源，建议一并以"删掉 `reserve()`"解决。**
+- **E-11（S3，v1.4 发现）· 序号字段的空间错配**：见 AUD-21。`events.proto:76-77` 承诺 `sequence` 是连接内位置，`Hello.resume_after` 实际索引全局 Journal；`Welcome.sequence` 的连接私有号被当作全局位置回传。修法同 E-8…E-10（方案 D）。
 
 
 **不建议新增**：`journal_contract.rs:160` 的 20 ms（AUD-11，未证伪，且已在本报告登记为 suspected）。
@@ -763,6 +793,7 @@ P-3 判定了方案 A 不可用，P-4 判定初稿的 `from`/`to` 范围语义�
 3. **D-30** — 客户端不响应 `resyncRequired`，与 D-13 同源、独立存在。若只修服务端，客户端仍会静默漏数据。
 4. **AUD-19（v1.3 新增）** — 握手窗口重复投递。与 AUD-17 的 `replayed_through` 同一处修（§6.1）。
 5. **AUD-20（v1.3 新增）** — 连接内序号与投递顺序不一致，可造成永久静默丢帧。与 AUD-18/AUD-19 同源，一并由"删掉 `reserve()`"解决。
+6. **AUD-21（v1.4 新增，S3）** — 序号字段的空间错配。不单独修，与 E-8…E-10 一并由方案 D 消除；但 `events.proto:76-77` 的注释必须在实现轮同步改正，否则下一个实现者会照着错的注释写。
 6. **AUD-02 / D-28** — CI 平台覆盖。按 §4 恢复一个 Linux job，或在 M3.4 任务书里显式接受"unix 路径无 CI 证据"并说明补测方式。
 7. **AUD-16（v1.2 新增）** — 控制帧被业务频道过滤。**与 D-13 同一处代码**（`session.rs` 的过滤谓词），必须与 D-13-D 一并修，否则 Gap 会被同一过滤器吞掉。
 
