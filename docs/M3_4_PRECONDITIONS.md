@@ -152,6 +152,24 @@ D-13-A 已实现并有测试，但**只覆盖 `S-01`…`S-05` 这五项**；矩�
 | Fresh 短路面 | `f02_eviction_does_not_resync_a_fresh_client` | 同上 | ✅ |
 | `history_complete` | `f01_a_fresh_client_within_retention_has_complete_history`、`a_position_that_is_still_retained_has_complete_history` | 同上 | ✅ |
 
+**§4.2 D-13-B 的实测状态（2026-12-09）**
+
+D-13-B 的服务端契约已实现并测到边界，但**只覆盖下表六项**；矩阵其余条目
+（`B-3`…`B-5`、`G-07` 的负载版、`D-30` 全部、`RB-08`）仍是设计条目。
+
+| 项 | 测试 | 位置 | 状态 |
+| --- | --- | --- | --- |
+| 恢复终点有显式信号 | `a_recovery_ends_with_a_sequence_free_replay_complete` | `crates/engine-server/tests/push_channel.rs` | ✅ |
+| 终止帧不入 Journal | `the_replay_complete_frame_never_enters_the_journal` | 同上 | ✅ |
+| 范围未知 ⇒ 历史不完整 | `a_resume_without_a_scope_reports_incomplete_history` | 同上 | ✅ |
+| 恢复边界不重复投递（R-01） | `the_recovery_boundary_does_not_duplicate_live_frames` | 同上 | ✅ |
+| 重放水位原子（N1） | `a_snapshot_watermark_is_never_below_the_frames_it_describes` | `crates/engine-server/src/ws/hub.rs` | ✅ |
+| 桥接水位不早于重放水位（N2） | 同上（`bridge.through >= snapshot.through`） | 同上 | ✅ |
+
+**未覆盖**：桥接区间被淘汰的路径（`ResyncRequired`）只有构造代码，**没有端到端用例**——
+它需要把 `journal_capacity` 压到极小并在恢复中途淘汰，现有测试设施做不到稳定复现。
+该路径因此**列为未验证**，不计入 ✅。
+
 > **`sequence = 0` 不等于"控制帧"**：它只表示"这帧不携带 Journal 序号"。线上有三类帧——
 > ① 连接私有控制帧、② 非 Journal 数据帧（`Subscribe` 后补发的 `Health` 快照）、③ 正序号 Journal 事件帧。
 > 只有 ③ 入 Journal、可重放、推进客户端位置、计入 Gap。分类表见
