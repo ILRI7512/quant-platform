@@ -48,7 +48,7 @@
 | 设计 | ✅ **设计收口**（2026-12-09 v3，基线 `3128b3f`）→ [`D13_B_REPLAY_COMPLETE_DESIGN.md`](D13_B_REPLAY_COMPLETE_DESIGN.md)；测试清单 → [`D13_B_TEST_MATRIX.md`](D13_B_TEST_MATRIX.md)（**50 项，0 项已执行**，3 项仅验证现状行为） |
 | 设计期发现（v1） | `Replay` 三出口均不携带 `through`，`handshake` 只返回 `granted`——实施第 2 步必须先扩返回结构，否则只能二次读水位（漂移） |
 | 设计期发现（v2） | ①v1 不变量 `through <= 客户端位置` **错误**：`through` 是全局水位，部分通道订阅下可大于客户端实收序号；②「订阅早于快照 ⇒ 不会丢帧」**只证次序、不证容量**——重放期间接收端零轮询，环容量 `event_buffer`(256) < 重放上限 `journal_capacity`(512)，且 `send` 无超时，长重放可构造 `Lagged`；③因此终止帧发送需新增前置 I-8（重放+桥接追平且无 `Lagged`），否则会出现「成功终止帧 + `GoingAway`」背靠背 |
-| 设计期发现（v3） | ①`through` 取值定案为 **N2**（桥接快照水位），`through=N1` 会使桥接帧全部 `> through`、R-01 无法去重；②`replayed = initial + bridge`，只计 `send()` 返回 `Ok`；③**订阅必须推迟到初始重放之后**（现 `session.rs:106` 订阅早于 `read_hello`，重放期间零轮询必然积满环）；④新增协议前提 `Hello.resume_scope`（字段 6，`features` 让位到 7），用于解决"订阅范围变化后仍推进全局水位"的不安全假设；⑤`ReplayComplete` 语义定为"恢复事务成功"，失败路径**不发**终止帧（推翻 v1 的"总是发送"） |
+| 设计期发现（v3） | ①`through` 取值定案为 **N2**（桥接快照水位），`through=N1` 会使桥接帧全部 `> through`、R-01 无法去重；②`replayed = initial + bridge`，只计 `send()` 返回 `Ok`；③**订阅必须推迟到初始重放之后**（现 `session.rs:106` 订阅早于 `read_hello`，重放期间零轮询必然积满环）；④新增协议前提 `Hello.resume_scope`（字段 6，`features` 让位到 7），用于解决"订阅范围变化后仍推进全局水位"的不安全假设；⑤`ReplayComplete` 语义定为"恢复事务成功"，失败路径**不发**终止帧（推翻 v1 的"总是发送"）；⑥v2 的前置 I-8 由「订阅后置 + 阶段 4 溢出探针 + 终止帧仅成功路径」取代 |
 | 状态 | ❌ **未实现**（设计完成不等于可勾选） |
 
 **B-3 的依赖与阻塞**：
