@@ -4,6 +4,13 @@ Everything here drives :func:`quant_runtime.worker.run` with in-memory or
 in-process streams. **No test starts a subprocess** -- that is M3.4's job, and
 doing it here would make a lifecycle failure in the supervisor look like a
 worker test failure.
+
+Nothing here waits on a wall clock either. Feeder writes are gated on the
+worker's own output (see :class:`RecordingSink`), which is both the only way to
+express "write the stop once the beat has started" and the only way to keep the
+suite green on a loaded machine. Section 3.3 of the acceptance standard treats a
+fixed sleep over 100 ms as a failure, and rightly so: it turns an ordering
+assertion into a bet on the scheduler.
 """
 
 from __future__ import annotations
@@ -18,24 +25,89 @@ import pytest
 from quant_runtime import protocol, worker
 
 
+class RecordingSink:
+    """A binary write sink that records complete lines and lets tests wait on them.
+
+    The worker emits exactly one newline-terminated line per write and flushes
+    immediately, so a write boundary *is* a line boundary. Recording on that
+    boundary keeps the waiter free of any parsing guesswork.
+
+    This also makes the flush guarantee observable: a worker that buffered its
+    output instead of flushing would never wake a waiter, and the test would fail
+    on a timeout rather than pass late.
+    """
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._pending = bytearray()
+        self._lines: list[bytes] = []
+        self._raw = bytearray()
+
+    def write(self, data: bytes) -> int:
+        with self._condition:
+            self._raw.extend(data)
+            self._pending.extend(data)
+            if data.endswith(b"\n"):
+                self._lines.extend(bytes(self._pending).splitlines())
+                self._pending.clear()
+                self._condition.notify_all()
+        return len(data)
+
+    def flush(self) -> None:
+        """Nothing to do: :meth:`write` already recorded and notified."""
+
+    def wait_for_lines(self, count: int, timeout: float = 2.0) -> bool:
+        """Block until ``count`` lines have arrived. False on timeout."""
+        with self._condition:
+            return self._condition.wait_for(lambda: len(self._lines) >= count, timeout)
+
+    @property
+    def lines(self) -> list[bytes]:
+        with self._condition:
+            return list(self._lines)
+
+    @property
+    def raw(self) -> bytes:
+        with self._condition:
+            return bytes(self._raw)
+
+
 class PipeFeeder:
     """Feeds bytes to the worker over a real pipe, on a background thread.
 
     A real pipe is used rather than ``io.BytesIO`` because ``BytesIO`` signals
     EOF immediately once drained, which would make every test exercise the EOF
     path instead of the heartbeat path.
+
+    Each script entry is ``(after_lines, payload)``: write ``payload`` once the
+    sink holds at least ``after_lines`` lines, where ``0`` means "do not wait".
+    The gate is the worker's own output, not elapsed time -- a 300 ms sleep would
+    merely bet that two beats fit inside it, while an assertion about ordering
+    should be a fact about ordering.
     """
 
-    def __init__(self, script: list[tuple[float, bytes]], close_after: bool = True) -> None:
+    def __init__(
+        self,
+        sink: RecordingSink,
+        script: list[tuple[int, bytes]],
+        close_after: bool = True,
+    ) -> None:
         self._read_fd, self._write_fd = os.pipe()
+        self._sink = sink
         self._script = script
         self._close_after = close_after
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self) -> None:
         try:
-            for delay, payload in self._script:
-                time.sleep(delay)
+            for after_lines, payload in self._script:
+                if after_lines:
+                    # A timeout here means the worker never produced what the
+                    # script expected. Fall through and write anyway: the write
+                    # either lands (and the assertions explain the failure) or
+                    # hits a dead pipe (and is swallowed). Hanging would tell us
+                    # nothing.
+                    self._sink.wait_for_lines(after_lines)
                 os.write(self._write_fd, payload)
         except OSError:
             pass
@@ -59,23 +131,24 @@ class PipeFeeder:
 
 
 def _run_worker(
-    feeder_script: list[tuple[float, bytes]],
+    feeder_script: list[tuple[int, bytes]],
     *,
     interval_ms: int = 40,
     close_after: bool = True,
 ) -> tuple[int, list[dict[str, object]]]:
-    out = io.BytesIO()
-    with PipeFeeder(feeder_script, close_after=close_after) as in_stream:
+    import json
+
+    sink = RecordingSink()
+    with PipeFeeder(sink, feeder_script, close_after=close_after) as in_stream:
         rc = worker.run(
             in_stream=in_stream,
-            out_stream=out,
+            out_stream=sink,
             heartbeat_interval_ms=interval_ms,
             version="0.1.0",
             pid=4242,
         )
-    import json
 
-    lines = [json.loads(raw) for raw in out.getvalue().splitlines()]
+    lines = [json.loads(raw) for raw in sink.lines]
     return rc, lines
 
 
@@ -85,7 +158,7 @@ def _run_worker(
 
 
 def test_the_first_line_is_hello_and_there_is_exactly_one() -> None:
-    rc, lines = _run_worker([(0.12, b'{"type":"stop"}\n')])
+    rc, lines = _run_worker([(1, b'{"type":"stop"}\n')])
 
     assert rc == 0
     assert lines[0]["type"] == "hello"
@@ -94,7 +167,9 @@ def test_the_first_line_is_hello_and_there_is_exactly_one() -> None:
 
 
 def test_heartbeats_are_monotonic_and_precede_the_farewell() -> None:
-    rc, lines = _run_worker([(0.25, b'{"type":"stop"}\n')], interval_ms=40)
+    # Wait for hello plus two beats, so "there was a heartbeat" is a fact about
+    # ordering rather than a bet that 250 ms fit six of them.
+    rc, lines = _run_worker([(3, b'{"type":"stop"}\n')], interval_ms=40)
 
     assert rc == 0
     kinds = [line["type"] for line in lines]
@@ -103,12 +178,13 @@ def test_heartbeats_are_monotonic_and_precede_the_farewell() -> None:
     assert "heartbeat" in kinds
 
     seqs = [line["seq"] for line in lines if line["type"] == "heartbeat"]
+    assert len(seqs) >= 2
     assert seqs == sorted(seqs)
     assert len(set(seqs)) == len(seqs), "sequence numbers must not repeat"
 
 
 def test_stop_produces_bye_and_a_zero_exit() -> None:
-    rc, lines = _run_worker([(0.1, b'{"type":"stop"}\n')])
+    rc, lines = _run_worker([(1, b'{"type":"stop"}\n')])
 
     assert rc == 0
     assert lines[-1] == {"type": "bye", "reason": "shutdown requested"}
@@ -147,7 +223,10 @@ def test_eof_still_emits_hello_before_noticing_the_pipe_is_gone() -> None:
     ids=["garbage", "blank", "unknown-type", "array", "invalid-utf8"],
 )
 def test_unparseable_input_does_not_stop_the_heartbeat(payload: bytes) -> None:
-    rc, lines = _run_worker([(0.1, payload), (0.3, b'{"type":"stop"}\n')], interval_ms=40)
+    # hello, then the bad payload, then two beats, then stop. The old shape used
+    # 0.1 s and 0.3 s sleeps and asserted ">= 2 beats"; this asserts the same
+    # count but as an ordering fact, so a loaded host cannot turn it flaky.
+    rc, lines = _run_worker([(1, payload), (3, b'{"type":"stop"}\n')], interval_ms=40)
 
     assert rc == 0
     kinds = [line["type"] for line in lines]
@@ -159,7 +238,7 @@ def test_a_stop_after_an_oversized_line_still_works() -> None:
     """Required by the approval note on MAX_LINE_BYTES: recovery, not just survival."""
     oversized = b"x" * (protocol.MAX_LINE_BYTES + 50) + b"\n"
     rc, lines = _run_worker(
-        [(0.1, oversized), (0.3, b'{"type":"stop"}\n')], interval_ms=40
+        [(1, oversized), (3, b'{"type":"stop"}\n')], interval_ms=40
     )
 
     assert rc == 0
@@ -168,8 +247,10 @@ def test_a_stop_after_an_oversized_line_still_works() -> None:
 
 def test_a_flood_of_oversized_lines_does_not_kill_the_worker() -> None:
     oversized = b"y" * (protocol.MAX_LINE_BYTES + 10) + b"\n"
+    # Three oversized lines land back to back once the greeting is out, which is
+    # a harsher flood than staggering them; then the beat must still be running.
     rc, lines = _run_worker(
-        [(0.05, oversized), (0.05, oversized), (0.05, oversized), (0.3, b'{"type":"stop"}\n')],
+        [(1, oversized), (0, oversized), (0, oversized), (3, b'{"type":"stop"}\n')],
         interval_ms=40,
     )
 
@@ -184,41 +265,42 @@ def test_a_flood_of_oversized_lines_does_not_kill_the_worker() -> None:
 
 def test_every_line_ends_with_a_bare_newline() -> None:
     """Windows text mode would make this ``\\r\\n``; the worker writes bytes."""
-    out = io.BytesIO()
-    with PipeFeeder([(0.1, b'{"type":"stop"}\n')]) as in_stream:
+    sink = RecordingSink()
+    with PipeFeeder(sink, [(1, b'{"type":"stop"}\n')]) as in_stream:
         worker.run(
             in_stream=in_stream,
-            out_stream=out,
+            out_stream=sink,
             heartbeat_interval_ms=40,
             version="0.1.0",
             pid=1,
         )
 
-    raw = out.getvalue()
+    raw = sink.raw
     assert raw.endswith(b"\n")
     assert b"\r\n" not in raw
 
 
 def test_every_line_is_pure_ascii() -> None:
-    out = io.BytesIO()
-    with PipeFeeder([(0.1, b'{"type":"stop"}\n')]) as in_stream:
+    sink = RecordingSink()
+    with PipeFeeder(sink, [(1, b'{"type":"stop"}\n')]) as in_stream:
         worker.run(
             in_stream=in_stream,
-            out_stream=out,
+            out_stream=sink,
             heartbeat_interval_ms=40,
             version="0.1.0",
             pid=1,
         )
 
-    raw = out.getvalue()
+    raw = sink.raw
     raw.decode("ascii")  # raises if any byte is outside ASCII
 
 
 def test_a_line_is_readable_immediately_after_it_is_written() -> None:
     """Guards the block-buffering trap: an unflushed line strands until exit.
 
-    The reader here is a pipe read with a short poll, so a missing flush shows
-    up as a timeout rather than as a mysteriously late greeting.
+    The reader here blocks in ``os.read`` until bytes arrive, so a missing flush
+    shows up as a timeout rather than as a mysteriously late greeting. The
+    deadline is failure detection, not synchronisation.
     """
     read_fd, write_fd = os.pipe()
     seen: list[bytes] = []
@@ -260,10 +342,14 @@ def test_stop_is_honoured_without_waiting_for_the_next_beat() -> None:
 
     The 5 s shutdown grace in ADR-0015 section 6 leaves no room for that: a
     3000 ms beat would make actual shutdown take anywhere from 5 to 8 seconds.
+
+    The stop is written as soon as the greeting appears, so the measured time is
+    purely the shutdown path -- the old 0.15 s feeder sleep is gone from the
+    measurement, which makes this bound tighter than before.
     """
     interval_ms = 5000
     started = time.monotonic()
-    _run_worker([(0.15, b'{"type":"stop"}\n')], interval_ms=interval_ms)
+    _run_worker([(1, b'{"type":"stop"}\n')], interval_ms=interval_ms)
     elapsed = time.monotonic() - started
 
     assert elapsed < 2.0, f"stop took {elapsed:.2f}s with a {interval_ms}ms beat"
@@ -344,6 +430,7 @@ def test_the_lazy_exports_still_resolve() -> None:
 
     for name in quant_runtime.__all__:
         assert getattr(quant_runtime, name) is not None
+
 
 def test_worker_only_dispatches_when_it_is_the_first_argument() -> None:
     """``--target worker`` is a legal client invocation, not the subcommand.

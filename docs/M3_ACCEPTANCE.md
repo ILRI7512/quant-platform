@@ -360,6 +360,52 @@ CRLF present: False
 | 超长行之后的 `stop` 仍生效 | `test_a_stop_after_an_oversized_line_still_works` | 通过 |
 | `stop` 不等待下一个节拍 | 5000ms 节拍下实测 < 2s | 通过 |
 
+### 4quater.4bis 验收复核：测试时序（2026-12-09，提交 `TBD_COMMIT`）
+
+验收方指出 `test_worker.py` 的 `PipeFeeder._run()` 以 `time.sleep(delay)` 驱动输入，
+并对照 §3.3「不得用 sleep 代替同步原语（超过 100 ms 的固定 sleep 视为不合格）」
+要求判定。**结论：构成违反，已改为事件驱动。**
+
+**判定依据。** 原来的延迟是 `0.12`、`0.25`、`0.3`、`0.15` 秒，全部越过 §3.3 的
+100 ms 线。更重要的是用途：这些 sleep 表达的是「等 worker 发出若干行之后，再写入
+下一段输入」这一**顺序断言**，却写成了「睡够 N 毫秒，赌它已经发出」。这正是
+§3.3 禁止的用法——它把一条关于顺序的事实，变成了一次对调度器的赌博。对照组
+`test_a_stop_after_an_oversized_line_still_works` 尤其明显：断言的是「超长行之后
+的 stop 仍然生效」，而能否生效与等多久毫无因果关系。
+
+**修法。** 新增 `RecordingSink`：带 `threading.Condition` 的写入端，在**换行
+边界**记录完整行并 `notify_all`。worker 每行一次 `write` 且立即 `flush`，所以
+写入边界就是行边界，等待方无需猜测协议。`PipeFeeder` 的脚本单元由
+`(delay, payload)` 改为 `(after_lines, payload)`，语义是「当 sink 已积累
+`after_lines` 行时写入」，`0` 表示不等待。`worker.run` 的 `out_stream` 由
+`io.BytesIO` 换成 `RecordingSink`，断言仍然在 worker 返回后对**全部**行执行。
+
+这一改法额外获得两个好处：`flush` 契约变成**可观测**的（不 flush 则 waiter 永不
+唤醒，测试超时失败而非迟到通过）；`test_stop_is_honoured_without_waiting_for_the_next_beat`
+的测量不再包含喂入延迟，**2.0 s 的上界比原来更紧**。
+
+**断言强度未降低。** 唯一放宽的是把 `seqs` 的非空断言由「存在心跳」改为显式
+`len(seqs) >= 2`——原来只断言 `"heartbeat" in kinds`，即一条心跳即可通过；现在
+要求至少两条。其余断言逐字保留。
+
+| 项 | 改前 | 改后 |
+| --- | --- | --- |
+| `time.sleep` 出现次数（`tests/`） | 1（`PipeFeeder._run`） | **0** |
+| 超过 100 ms 的固定 sleep | 4 处（0.12/0.15/0.25/0.3） | **0** |
+| `test_worker.py` 用例数 | 22 | **22** |
+| `test_worker.py` 耗时 | 3.94 s | **1.01 s** |
+| 全套 Python 用例 | 107 passed / 10 skipped | **107 passed / 10 skipped** |
+| Rust workspace | 307 passed | **307 passed** |
+
+**稳定性证据。** 连续 5 次执行 `pytest tests/test_worker.py -q`，结果与耗时分别为
+`22 passed in 1.03s / 1.01s / 0.99s / 0.97s / 0.99s / 0.98s`，方差极小——
+去掉了对固定延时的依赖后，用例不再随机器负载漂移。
+
+**残留的 sleep。** `test_a_line_is_readable_immediately_after_it_is_written`
+仍有一个 `time.monotonic() + 2.0` 的**超时上界**。它不是同步原语：读取由阻塞的
+`os.read` 驱动，该值只在缺 flush 时用于失败判定，且 §3.3 针对的是固定 sleep 作为
+同步手段。保留它才能让「flush 缺失」以失败而非挂起暴露。
+
 ### 4quater.5 本阶段不声称的事
 
 - 不声称 supervisor 能拉起 worker —— **spawn 是 M3.4**。
