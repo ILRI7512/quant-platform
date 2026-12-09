@@ -2,7 +2,7 @@
 
 - 版本：1.0
 - 日期：2026-12-08
-- 状态：**标准已定，验收未开始（M3.1、M3.2 阶段门已交付，见 §4bis、§4ter）**
+- 状态：**标准已定，验收未开始。M3.1 阶段门已交付（§4bis），M3.2 已通过人工验收（§4ter、§4ter.5）。M3.3 任务书待批准（见 `docs/M3.3_TASK_BRIEF.md`）**
 - 对应计划：`docs/M3_IMPLEMENTATION_PLAN.md`
 - 上位决策：[ADR-0015](adr/0015-worker-supervision.md)（Accepted）
 
@@ -256,6 +256,37 @@ supervisor 还无法处置的违规。已记入 ADR-0015 §M3.1 implementation r
   与接线在 M3.8。
 - 不声称 `Config.workers` 在运行时被消费：M3.2 的 crate 不读取配置。
 - 不声称 Windows `.cmd`/`.bat` 的实际启动已验证——D-27 仍然开着（M3.4）。
+
+---
+
+### 4ter.5 人工验收记录
+
+| 项 | 值 |
+| --- | --- |
+| 阶段 | M3.2（`worker-supervisor` 骨架、`WorkerState`、`report()` 纯映射） |
+| 提交 | `5ee5e1e`（代码）、`a1acdf7`（阶段门文档） |
+| 结论 | **通过** |
+| 日期 | 2026-12-09 |
+
+验收方给出的依据（逐条对应 §4ter.1–4ter.3 的证据）：
+
+1. 新增 `worker-supervisor` crate，依赖边界符合要求。
+2. 八种 `WorkerState` 均已实现。
+3. `report()` 保持纯函数设计。
+4. 时间差采用 saturating 处理。
+5. `detail` 裁切保证 UTF-8 字符边界安全。
+6. 新增 16 项测试。
+7. Workspace 测试 307 passed，0 failed。
+8. fmt、clippy 全部通过。
+9. 未引入进程启动、文件系统操作及运行时依赖。
+10. 文档和阶段提交记录已同步。
+
+随验收一并下达的后续约束：
+
+- 保留 M3.2 两个提交，**不进行无必要的重构**。
+- **D-27 保持开放**，直到 M3.4 实际验证 Windows `.cmd`/`.bat` 启动行为。
+- 不提前实现 M3.4–M3.8 的功能。
+- 进入 M3.3 需人工批准；批准前只提交任务范围与设计，不写实现代码。
 
 ---
 
