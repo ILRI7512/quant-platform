@@ -161,6 +161,7 @@ WebSocket 使用 `Hello`/`Welcome` 握手 + 序列号 + 环形缓冲，重连时
 | [M1_ACCEPTANCE.md](docs/M1_ACCEPTANCE.md) | M1 验收报告：审计结论、测试覆盖、技术债 |
 | [M2_ACCEPTANCE.md](docs/M2_ACCEPTANCE.md) | M2 验收报告：TLS、鉴权、性能基线、技术债 |
 | [performance/M2_BASELINE.md](docs/performance/M2_BASELINE.md) | 性能基线（可复现、含测量口径） |
+| [M0_M3_CONSISTENCY_AUDIT.md](docs/M0_M3_CONSISTENCY_AUDIT.md) | M0–M3 全项目一致性审计（只读，含问题登记与修复优先级） |
 | [architecture-audit/](docs/architecture-audit/) | 架构审计与技术债清单 |
 | [adr/](docs/adr/) | 架构决策记录 |
 
