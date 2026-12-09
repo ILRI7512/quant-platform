@@ -4,6 +4,7 @@
 - **本轮性质**：只读复核 + 文档定稿。**未修改任何生产代码、测试、Proto、CI、依赖清单。**
 - **产物**：ADR-0016（新增）、`JOURNAL_GAP_PROTOCOL.md`（2.0 → 3.0）、`M0_M3_CONSISTENCY_AUDIT.md`（1.3 → 1.4）、本报告
 - **未做**：未关闭 D-13 / D-30，未修改 `TECHNICAL_DEBT.md` 状态，未开始 M3.4，未运行任何测试
+- **后续状态（2026-12-09）**：本报告 §7 的五项待裁决 **J-1…J-5 已全部获批**。落实记录见 [`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md) §14（裁决记录）、[`adr/0016-journal-sequence-model.md`](adr/0016-journal-sequence-model.md) §10.1、[`M3_4_PRECONDITIONS.md`](M3_4_PRECONDITIONS.md)。**获批不等于实现**——本报告描述的所有机制至今仍无一落地。
 
 ---
 

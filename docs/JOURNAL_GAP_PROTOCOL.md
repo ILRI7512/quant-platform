@@ -1,9 +1,10 @@
 # Journal Gap Protocol（事件流缺口协议）
 
-- **状态**：设计定稿，**待人工批准**（第五轮，v3.0）
-- **基线提交**：`0b8169a`
-- **关联 ADR**：[`adr/0016-journal-sequence-model.md`](adr/0016-journal-sequence-model.md)（方案 D，状态 Proposed）
-- **关联问题**：D-13、D-30、AUD-12、AUD-15、AUD-16、AUD-17、AUD-18、AUD-19、AUD-20
+- **状态**：**已批准**（2026-12-09，第五轮裁决 J-1…J-5）— 本文是实施依据（v3.1）
+- **基线提交**：`0b8169a`（设计基线）；`bea58fe`（第五轮定稿）
+- **关联 ADR**：[`adr/0016-journal-sequence-model.md`](adr/0016-journal-sequence-model.md)（方案 D，**Accepted**）
+- **关联问题**：D-13、D-30、AUD-12、AUD-15、AUD-16、AUD-17、AUD-18、AUD-19、AUD-20、AUD-21
+- **实施检查清单**：[`M3_4_PRECONDITIONS.md`](M3_4_PRECONDITIONS.md)
 - **本文性质**：规范。每一条结论带证据标签（§12）。**没有任何一条是实现或测试结果。**
 
 ---
@@ -25,6 +26,17 @@
 | 3 | 测试矩阵 24 项 | **34 项**，每项带 7 个属性 | 新增 ReplayComplete、客户端位置推进、多连接隔离 |
 | 4 | 方案 D 是建议 | 方案 D 有独立 ADR，状态 Proposed | 需要可裁决的载体 |
 | 5 | — | 新增 AUD-21（`Welcome.sequence` 语义矛盾） | 本轮读码发现 |
+
+### 0.2 v3.1 相对 v3.0 的变更（批准后落实）
+
+| # | v3.0 | v3.1 | 依据 |
+| --- | --- | --- | --- |
+| 1 | 状态"待批准" | **已批准**，ADR-0016 Accepted | J-1 |
+| 2 | 旧客户端断开用 `SUBSCRIBER_OVERFLOW` | 改用 `CLOSE_REASON_PROTOCOL_ERROR`（既有枚举 `events.proto:48`，无需改 Proto） | J-4 |
+| 3 | 兼容性只讲到"能解析≠能理解" | 新增 §9.7 sequence=0 兼容规范、§9.8 旧客户端断开处理细则 | J-2、J-4 |
+| 4 | 重放边界只给了发送位置 | 新增 §5.6 六问逐答（含一个**新发现的竞态**：重放期间的广播溢出） | J-3 |
+| 5 | `resume_after` 语义标为"待实现" | 新增 §6.7 D-30-A 的完整修复方案与验收标准 | J-5 |
+| 6 | §14 五个待裁决项 | 全部**已裁决**，保留作决策记录 | J-1…J-5 |
 
 ---
 
@@ -338,6 +350,63 @@ send(socket, replay_complete(            // sequence = 0
 
 幂等性来自两个事实：位置只随已应用的帧前进；重放是确定性快照。**若客户端在收到 ReplayComplete 之前就推进位置（❌），重连会跳帧**——这正是 §4.3 那条约束不能打折的原因。
 
+### 5.6 重放边界六问（J-3 逐答）
+
+| # | 问题 | 结论 | 证据 |
+| --- | --- | --- | --- |
+| 1 | 是否严格位于全部历史重放帧之后 | **是**，构造保证 | `session.rs:131` 的 `handshake()` 顺序写完重放帧后才返回；`ReplayComplete` 是该函数最后一个写操作 |
+| 2 | 是否严格位于实时事件循环之前 | **是** | `session.rs:148` 的 `select!` 只在 `handshake()` 返回后进入；握手期间不 poll `frames` |
+| 3 | 空重放是否发送 | **是**，无条件发送 | §5.4；`replayed=0` 是合法值，不是"省略"的理由 |
+| 4 | 最后一条历史帧恰为当前最后一帧时能否正确终止 | **能** | 终止不依赖"还有更大的序号"，只依赖这一帧本身。这正是撤回 `replayed_through` 的直接原因（§5.3） |
+| 5 | `contains_gap` 与 `history_complete` 是否歧义 | **不歧义**，但组合语义必须写死 | 见下表 |
+| 6 | 重放期间发生新事件是否存在竞态 | **存在两个**，一个是已知的、一个是本轮新发现 | 见下方"竞态 A / 竞态 B" |
+
+#### 5.6.1 `contains_gap` × `history_complete`
+
+| `history_complete` | `contains_gap` | 唯一合法结论 | 理由 |
+| --- | --- | --- | --- |
+| `true` | `false` | 可转 `complete` | 区间完整且无洞 |
+| `true` | `true` | **`incomplete`** | 区间完整，但区间内有已知洞 |
+| `false` | `true` | **`incomplete`** | 既有保留缺失又有洞 |
+| `false` | `false` | **`incomplete`** | 保留缺失本身就是不完整 |
+
+**判定是合取，不是析取**：`complete ⟺ history_complete && !contains_gap && 本次重放未收到 Gap`。
+
+`contains_gap` 在这里是**刻意的冗余**：客户端已经收到 `Gap` 帧了，理论上可以自己记住。保留它是因为它把"这段历史有没有洞"变成**单帧可读的事实**，而不是要求客户端跨越 N 帧维持状态。对从检查点恢复的客户端尤其重要——它可能没有重放全部帧。
+
+#### 5.6.2 竞态 A（已知，AUD-19）：`subscribe` 与快照之间
+
+见时序 3 第 b 步。**已有解**：`through` 是去重上界。补充一条 v3.0 未写明的要求：
+
+> **去重必须延续到实时阶段。** 客户端在收到 `ReplayComplete` 之后、收到第一个 `sequence > through` 的帧之前，仍必须丢弃 `sequence <= through` 的帧。
+
+原因是 `ReplayComplete` 之后紧接的几帧可能正是时序 3-b 里那批被重复投递的帧。只在重放循环里做去重是不够的。
+
+**证据标签**：`design recommendation`（机制未实现）。
+
+#### 5.6.3 竞态 B（本轮新发现）：重放期间的广播队列溢出
+
+**机制**：握手期间会话不 poll `frames`（问题 2 的答案），但它已经在 `session.rs:106` 订阅了广播总线。此时若 `pump` 持续发布，该会话的接收队列会被填满；`broadcast::Sender::send` 不阻塞、只覆盖最旧并置 lagged 标记。于是握手结束后**第一次** `frames.recv()` 就返回 `Lagged`。
+
+**触发条件的量级**：`config/auth.toml:29` `event_buffer = 256`、`:33` `journal_capacity = 512`，即一次满环重放要写 512 帧，而队列只能存 256 帧。**只要重放写入期间新发布的事件数 > 256，本会话必然 lagged。**
+
+**后果**：`Lagged` → 发 `GoingAway` → 客户端重连 → 再次重放 → 负载持续则再次溢出。**这是一个可能自持的重连循环。**
+
+**证据标签**：`suspected`——机制从代码可推导，但未复现、未测量。它取决于"重放 512 帧的耗时内能否发布超过 256 个事件"，而 `M2_BASELINE` 显示推送侧是微秒级，因此在实际负载下并非不可能。
+
+**建议的处置（不在本轮实施）**：
+
+| 选项 | 说明 | 代价 |
+| --- | --- | --- |
+| B-1 | 配置校验要求 `event_buffer >= journal_capacity` | 最便宜；但**不构成上界**——重放越慢，期间发布越多，仍可溢出 |
+| B-2 | 握手期间并发 drain 总线 | 会破坏"重放帧先于实时帧"，需要额外的排序逻辑 |
+| B-3 | 握手结束后遇到 `Lagged` 不再断开，而是**从 `through` 再重放一次** | 消除自持循环；但要限次数，否则又是活锁 |
+| B-4 | 握手期间暂停 `pump` | 全局停顿，为单个慢客户端牺牲所有人，不可接受 |
+
+推荐 **B-1 + B-3 组合**：B-1 降低发生率并让最坏情况有名义上界；B-3 保证即使发生也不会变成重连风暴（配合"同一连接内最多重放 N 次，超出则断开"）。该项应并入 **D-13-B**。**本轮 34 项矩阵中没有覆盖它的用例**（G-06 只覆盖"session 正常 lagged"，不覆盖"握手期间排队溢出"），需在 D-13-B 开工时增补为 **G-07**，并配一个负载测试来构造 `发布速率 × 重放耗时 > event_buffer`。
+
+**不得**用"重放通常很快"来关闭这个问题——那是概率论证，不是正确性论证。
+
 ---
 
 ## 6. 三维客户端状态机
@@ -424,6 +493,79 @@ send(socket, replay_complete(            // sequence = 0
 - **Transport connected ≠ Stream complete**：连上了但重放没结束，或重放里有洞。
 - **Stream complete ≠ Application complete**：流从此刻起连续，不等于之前没有洞（`history_complete`），更不等于业务状态正确（`state_complete` 是客户端的事）。
 - **没有 Snapshot RPC 时，不能宣称业务状态已恢复完整**：`awaiting_snapshot` 是终态。
+
+---
+
+### 6.7 D-30-A：`resume_after` 的应用确认语义（M3.4 硬性前置）
+
+J-5 把这一项定为 M3.4 Blocker。以下是完整修复方案与验收标准——**方案是设计，不是实现**。
+
+#### 6.7.1 缺陷现状
+
+| 位置 | 代码 | 问题 |
+| --- | --- | --- |
+| `pushChannel.ts:396-403` | `case "event": this.advanceTo(decoded.sequence); this.options.onEvent?.(decoded.event);` | **先推进、后应用**。`onEvent` 抛异常或消费者尚未落盘时，位置已经前移 |
+| `pushChannel.ts:410-417` | `advanceTo` 只做 `if (next > this.lastSequence)` | 只能单调前进，无法表示"已收到但未应用" |
+
+后果：`resume_after` 的语义是"**收到过**"，而协议 §4 要求它是"**已成功应用**"。重连时会越过未应用的事件，形成静默缺口。
+
+#### 6.7.2 修复方案：三水位 + 提交式推进
+
+| 水位 | 含义 | 推进条件 |
+| --- | --- | --- |
+| `received` | 已解析的最新序号 | 每帧解析后 |
+| `applied` | **连续**前缀中最后一个已成功应用的序号 | 见 6.7.3 |
+| `resume_after`（= `applied`） | 断线重连时上报的唯一值 | 同上 |
+
+**关键点：`received` 与 `applied` 必须分开存。** 只保留一个变量无法表达"收到但未应用"。
+
+#### 6.7.3 连续前缀推进（这是最容易做错的地方）
+
+`onEvent` 一旦允许异步/可能失败，**完成顺序就不等于到达顺序**。因此不能"每应用成功一帧就 `applied = 该帧序号`"——那会让 `applied` 越过一个尚未应用的中洞。
+
+正确算法：
+
+```ts
+// 到达即入队，保持到达顺序
+enqueue(frame): queue.push(frame)
+
+// 消费端串行按序应用
+async function drain():
+  while queue.head is next-after-applied:
+    try:
+      await onEvent(queue.head.event)
+      markApplied(queue.head.sequence)
+      queue.popHead()
+    catch (err):
+      // 不前进，不丢弃，转交上层
+      reportFatal(err); transitionTo(incomplete); return
+```
+
+`markApplied(n)` 只在 `n == applied + 1` 时才把 `applied` 置为 `n`；否则记入 `pending` 集合，等待前方补齐后再连续推进。**等价表述**：`applied = max{k : 所有 ≤ k 的帧都已成功应用}`。
+
+**语义一致性要求**：重放帧与实时帧走**同一条** `enqueue → drain` 路径，不设两条分支。否则"重放可靠、实时不可靠"或反之。
+
+#### 6.7.4 背压策略
+
+队列必须有界。**不得丢帧**（丢帧即制造缺口），因此队列满时只能**停止读取 socket**，让 TCP 窗口施压。若底层库的内部缓冲仍然溢出并被关闭，按连接丢失处理——重连时 `resume_after = applied`，未应用的事件被重新投递。这是安全的降级。
+
+#### 6.7.5 与重放的关系
+
+重连后 `Hello.resume_after = applied`，服务端从 `applied + 1` 开始重放，因此**不会越过未应用事件**。这条保证完全依赖 6.7.3 的连续前缀语义，任何"跳过失败帧继续"的实现都会破坏它。
+
+#### 6.7.6 验收标准
+
+| # | 标准 | 证明方式（测试，均未执行） |
+| --- | --- | --- |
+| 1 | 成功应用后位置前进 | 单帧，`onEvent` resolve → `applied` 增加 |
+| 2 | `onEvent` 抛错时位置**不**前进 | 单帧，`onEvent` reject → `applied` 不变 |
+| 3 | 乱序完成不越过中洞 | 序号 2 的应用在 1 之前完成 → `applied` 仍停在 0；1 完成 → 跳到 2 |
+| 4 | 重放路径与实时路径语义一致 | 同一组帧分别走两条入口，`applied` 序列相同 |
+| 5 | 重连不越过未应用事件 | 应用到 5、收到 6..10、6 失败 → 重连 `resume_after = 5` |
+| 6 | 背压不丢帧 | 慢消费者，队列满 → 读取暂停；恢复后无缺口 |
+| 7 | 未知 `sequence = 0` 控制帧不推进位置 | 混合流，`applied` 只随业务帧前进（沿用 `pushChannel.ts:411` 现有守卫） |
+
+对应矩阵条目：现有 **C-01** 已覆盖标准 2（失败不推进）。其余六条标准**不在本轮 34 项矩阵内**——D-30-A 开工时需增补 **C-05…C-10**（成功推进 / 乱序连续前缀 / 重放与实时一致性 / 重连不越过 / 背压不丢帧 / 控制帧不推进）。这是本轮识别出的**矩阵缺口**，不是已完成的工作。
 
 ---
 
@@ -557,9 +699,11 @@ message Welcome {
 
 ### 9.3 旧客户端的安全策略
 
-**新服务端 + 旧客户端**：在第一次需要写 Gap 时，若该连接未声明能力，服务端发送 `GoingAway(SUBSCRIBER_OVERFLOW)` 并终止连接。
+**新服务端 + 旧客户端**：在第一次需要写 Gap 时，若该连接未声明能力，服务端发送 `GoingAway(CLOSE_REASON_PROTOCOL_ERROR)` 并终止连接。
 
 理由：旧客户端一定会把 Gap 丢进 `ignore`（L-oneof），然后继续推进位置并应用不完整的增量。继续服务等于放任静默漏数据。终止连接至少让客户端看到一次普通断线，而普通断线它会处理。
+
+**为什么用 `PROTOCOL_ERROR` 而不是 `SUBSCRIBER_OVERFLOW`**：这不是"你太慢了"，而是"你理解不了这条流"。`CLOSE_REASON_PROTOCOL_ERROR = 2` 是既有枚举值（`events.proto:48`），**本设计不需要新增任何 Proto 字段**。用 `OVERFLOW` 会把两种完全不同的原因混成一个，运维无法区分。
 
 **旧服务端 + 新客户端**：`Welcome.features` 为空 → `StreamState.unverified`、`ApplicationState.incomplete`，继续接收但**不声称完整**。
 
@@ -567,8 +711,84 @@ message Welcome {
 
 | | 旧服务端（无 features） | 新服务端（有 features） |
 | --- | --- | --- |
-| **旧客户端** | 现状：静默丢（唯一既存行为，不修复） | `features` 不含 `gap-frames` → 旧客户端忽略未知字段继续跑；首个 Gap 时服务端发 `GoingAway` 断开 |
+| **旧客户端** | 现状：静默丢（唯一既存行为，不修复） | `features` 不含 `gap-frames` → 旧客户端忽略未知字段继续跑；首个 Gap 时服务端发 `GoingAway(PROTOCOL_ERROR)` 断开 |
 | **新客户端** | `features` 为空 → `unverified` + `incomplete`；不声称完整 | `features` 含 → 收到 Gap 转 `incomplete`，收到 `ReplayComplete` 转 `complete`/`incomplete` |
+
+**矩阵的两个空白格**（旧服务端 + 任一客户端）不是"兼容"，是"无法协商"：旧服务端根本不会发 Gap（它没有 Gap 概念），所以也不会触发断开；两格里的客户端只会看到普通断线重连。这属于历史行为，不由本设计修复。
+
+### 9.7 `sequence = 0` 的兼容规范（J-2）
+
+`sequence = 0` 是一个**对外可见的行为变更**：v2.0 之前 `Welcome.sequence` 是正整数，v3.x 起为 0。因此必须逐类说明旧客户端会怎样。
+
+#### 9.7.1 旧客户端的实际行为（不是理论推演）
+
+| 代码位置 | 行为 | 结果 |
+| --- | --- | --- |
+| `pushChannel.ts:410-417` | `if (sequence <= 0) return;` | 控制帧上的 `advanceTo(0)` 是 **no-op**，位置不动 ✅ |
+| `pushChannel.ts:369/381/387` | `Welcome` / `Error` / `GoingAway` 分支各自调 `advanceTo` | 这些帧原本带正序号，现在带 0 → **前进行为消失** |
+| `frames.ts:216-217` | 未知 oneof 分支 → `ignore` | 旧客户端对 `Gap` / `ReplayComplete` 静默丢弃 ⚠️ |
+
+**关键结论：旧客户端不会因为 `sequence = 0` 而崩溃或错乱，因为唯一的消费者 `advanceTo` 对 `≤ 0` 是显式空操作。** 但它的"控制帧也推进位置"这一副作用会消失——而那个副作用本身从来不是正确性依赖（P-5 已因此不再成立）。
+
+#### 9.7.2 复核过的三个风险
+
+| 风险 | 是否成立 | 依据 |
+| --- | --- | --- |
+| 旧客户端假定"第一帧序号必为 1" | **不成立** | 全仓仅一处对序号做比较：`pushChannel.ts:411` 的 `≤ 0`。无 `=== 1`、无 `< 1` |
+| 旧客户端把控制帧当业务事件处理 | **不成立** | 分发按 oneof 分支（`frames.ts:216` 起），不按序号 |
+| 旧客户端因序号不递增而拒绝帧 | **不成立** | 没有单调性断言，`advanceTo` 只做 `>` 比较 |
+
+#### 9.7.3 Gap 能力协商
+
+| 项 | 规范 |
+| --- | --- |
+| 声明位置 | `Hello.features = 6`（`repeated string`） |
+| 能力串 | `"gap-frames"`（新客户端） |
+| 服务端回显 | `Welcome.features = 8` 回显**双方交集** |
+| 服务端判定点 | **第一次需要写 Gap 时**，检查该连接 `Hello.features` 是否含 `gap-frames` |
+| 未声明时 | 发 `GoingAway(PROTOCOL_ERROR)` 并终止，**不写该 Gap、不写 ReplayComplete** |
+| 为什么要到"第一次"才判定 | 声明了能力的连接永不触发；未声明但从不出现 Gap 的连接也不该被踢 |
+
+#### 9.7.4 为什么能力不进 `minor`
+
+若把 "gap-frames" 编进 minor：WS 客户端**绕过**门槛（只比 major，`session.rs:318`），gRPC 客户端**被拒**（要求 `client.minor <= self.minor`，`error.rs:132`）。同一能力在两套传输上得出相反结论——这正是 AUD-15 的问题被放大的方式。`features` 是一份**显式的、双方都读同一个字段**的清单，没有这种歧义。
+
+### 9.8 旧客户端首次收到 Gap 的处置（J-4）
+
+J-4 裁决：**Fail Closed**。细则分两端。
+
+#### 9.8.1 服务端（实施方：D-13-B）
+
+| # | 要求 |
+| --- | --- |
+| 1 | 检测到该连接未声明 `gap-frames` |
+| 2 | **不写** Gap 帧、**不写** ReplayComplete |
+| 3 | 发 `GoingAway{reason: CLOSE_REASON_PROTOCOL_ERROR, message: "gap-frames capability not declared", retry_after_ms: 0}` |
+| 4 | 关闭连接 |
+| 5 | 记录一条 `warn` 日志，含连接 id 与原因，**不含事件内容** |
+| 6 | 该连接立即停止接收后续帧（不"发完继续跑"） |
+
+#### 9.8.2 客户端（实施方：D-30 系列）
+
+| # | 要求 |
+| --- | --- |
+| 1 | 收到 `GoingAway.reason == PROTOCOL_ERROR` 时**不得**静默重连 |
+| 2 | 立即停止消费该连接的任何后续数据（先解绑 `onEvent`，再关 socket） |
+| 3 | 记录**协议不兼容**原因并上报给上层消费者（不是只写日志） |
+| 4 | 状态置为 `failed`（终态），不进入 `reconnecting` |
+| 5 | 重连（若上层显式要求）时按 §9.7.3 声明能力；不得伪装成未声明能力重连 |
+
+#### 9.8.3 一个必须承认的限制
+
+`GoingAway.retry_after_ms` 是 `uint32`，**无法表达"不要重连"**——`0` 在现有客户端里会回退到指数退避（`pushChannel.ts:390-394` + `retry.ts` 的 `backoffDelay`，起始 250 ms、上限 30 s）。
+
+因此：
+
+- **服务端无法强制一个不合作的对端停止重连。** 它只能拒绝以不完整的方式服务该对端。
+- 对于**我们的客户端**，这个状态在 M3.4 之后不会出现——它会声明能力。
+- 对于**旧构建/第三方**，行为是"以指数退避重连"，即**频率有界、次数无界**，不是紧凑循环。
+
+这是一个已知限制，登记为 **D-31**（见 `TECHNICAL_DEBT.md`），处置建议：在 D-30 的客户端里把 `PROTOCOL_ERROR` 定为终态（9.8.2 第 4 条）；若将来需要服务端强制终止重连，则需要一个"不要重连"的显式字段——那是 Proto 变更，不在本阶段。
 
 ### 9.5 AUD-15 重审
 
@@ -709,7 +929,7 @@ message Welcome {
 | **D-13-C** | Gap 写入与广播：pump `Lagged` 分支、无条件放行、能力检查 | A | **M3.4 前置** |
 | **D-13-D** | 能力协商：`Hello.features` / `Welcome.features`、旧客户端断开 | A | **M3.4 前置** |
 | **D-13-E** | `is_control` 谓词统一两条路径（修 AUD-16） | A | **M3.4 前置** |
-| **D-30-A** | 客户端 `last_sequence` 只在应用成功后推进（修 §4.3） | — | **M3.4 前置**（否则重放不幂等） |
+| **D-30-A** | 客户端 `last_sequence` 只在应用成功后推进（修 §4.3）；方案与验收见 §6.7 | — | **M3.4 硬性 Blocker**（J-5；否则重放不幂等） |
 | **D-30-B** | 三维状态机 + `mustResync` 统一契约 | D-30-A | **M3.4 前置** |
 | **D-30-C** | Gap / ReplayComplete / `resync_required` 三条路径统一 | D-30-B、D-13-B | **M3.4 前置** |
 | **D-28** | Linux CI 最小覆盖 | — | 建议在 M3.4 前 |
@@ -746,8 +966,8 @@ ADR-0016 (批准)
 | 标签 | 含义 | 本轮使用次数 |
 | --- | --- | --- |
 | `confirmed` | 代码或文件直接证实，附路径与行号 | 大部分 §1、§9.5 |
-| `suspected` | 机制成立但可达性未构造 | P-5、R-2 |
-| `design recommendation` | 设计建议，未实现 | §4、§5、§6、§7、§8 全部 |
+| `suspected` | 机制成立但可达性未构造 | P-5、R-2、**§5.6.3 竞态 B（重放期间广播溢出）** |
+| `design recommendation` | 设计建议，未实现 | §4、§5、§6、§7、§8 全部；§9.7/§9.8 全部；§6.7 修复方案 |
 | `documentation-only` | 纯文档一致性 | AUD-21 的一部分 |
 | `insufficient evidence` | 现有材料无法判断 | AR-1、AR-3 |
 
@@ -756,17 +976,20 @@ ADR-0016 (批准)
 ## 13. 本轮未做的事
 
 - 未修改任何 `.proto`、Rust、Python、TypeScript、CI、依赖清单。
-- 未关闭 D-13 / D-30，未修改 `TECHNICAL_DEBT.md` 中的状态。
+- 未关闭 D-13 / D-30；`TECHNICAL_DEBT.md` 只**登记**新增条目与前置关系，未把任何未解决项标为完成。
 - 未开始 M3.4。
-- 未运行任何测试；§10 的 34 项全部是设计矩阵。
-- 未验证方案 D 对既有测试的影响（禁止改测试，属 `insufficient evidence`）。
+- 未运行任何测试；§10 的 34 项全部是设计矩阵。**本文件不含任何"已通过"的测试结论。**
+- 未验证方案 D 对既有测试的影响（本阶段禁止改测试，属 `insufficient evidence`）。
+- 未实施 §5.6.3 竞态 B 的任何缓解措施（B-1/B-3 均为建议）。
 
-## 14. 待人工裁决
+## 14. 裁决记录（J-1…J-5，2026-12-09 已闭环）
 
-| # | 事项 | 选项 | 影响面 |
+| # | 事项 | **裁决** | 落点 |
 | --- | --- | --- | --- |
-| **J-1** | ADR-0016 是否批准 | 批准 / 修改 / 拒绝 | 决定整个 D-13 家族的形态 |
-| **J-2** | `sequence = 0` 的对外行为变更是否接受 | 接受 / 需先发布 RFC | 影响所有未来客户端 |
-| **J-3** | 撤回 `Welcome.replayed_through` 是否同意 | 同意 / 保留冗余字段 | 影响 Proto 字段 9 的处置 |
-| **J-4** | 旧客户端首个 Gap 时**主动断开** | 断开 / 仅告警 | 影响未知第三方消费者 |
-| **J-5** | D-30-A（位置只在应用后推进）是否列入 M3.4 前置 | 列入 / 延后 | 若不列入，Gap 的修复会被位置语义打折 |
+| **J-1** | ADR-0016 是否批准 | **批准** → Accepted | ADR §10、§10.1 |
+| **J-2** | `sequence = 0` 是否接受 | **接受** | §4.2、§9.7 |
+| **J-3** | 撤回 `replayed_through` 是否同意 | **同意**；`ReplayComplete` 批准 | §5.3、§5.4 |
+| **J-4** | 旧客户端首个 Gap | **主动断开，Fail Closed**（`PROTOCOL_ERROR`） | §9.3、§9.8 |
+| **J-5** | D-30-A 是否列入 M3.4 前置 | **列入，且为硬性 Blocker** | §6.7、§11.1 |
+
+**遗留未裁决项**：无。新增的待决事项见 `TECHNICAL_DEBT.md` 的 D-31（旧客户端"次数无界"重连）与 §5.6.3 的 B-1/B-3 组合方案——它们需要在 D-13-B 开工时定，不阻塞本阶段。
