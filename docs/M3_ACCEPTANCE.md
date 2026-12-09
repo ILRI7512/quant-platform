@@ -463,10 +463,15 @@ buffered its output would never wake a waiter」。两者相反。后果是删�
 第三个用例覆盖「换行边界识别与完整行记录」这一保留要求：`flush()` 只提交到最后一个
 换行符为止，尾部残片留在 pending。
 
-**能力边界（不声称的事）。** 仓库里**没有**拉起子进程的自动化 smoke 测试；
-4quater.2 的端到端是一次**手工**运行，且在进程退出后一次性读输出，因此它**不能**
-独立验证 stdout 的逐行 flush。逐行 flush 的证据全部来自进程内用例，其可信度建立在
-上面那张变异对照表上，而不是建立在端到端输出上。
+**能力边界（不声称的事）。** 逐行 flush **没有**被任何子进程用例独立验证。
+`test_worker.py` 里确有三处 `subprocess.run`（`test_the_worker_module_does_not_import_grpc`、
+`test_the_package_does_not_load_grpc_on_import`、`test_the_lazy_exports_still_resolve`），
+但它们全部用 `capture_output=True` 在**进程退出后**一次性取输出，用于探测 `sys.modules`
+的导入契约——这种读法对「逐行 flush」完全不敏感，攒到退出再刷也给同样结果。
+4quater.2 的端到端同样是手工运行、退出后一次性读。
+
+所以逐行 flush 的证据全部来自进程内用例，其可信度建立在上面那张变异对照表上，
+而不是建立在任何子进程输出上；M3.4 真正 spawn worker 时才具备做该验证的条件。
 
 ### 4quater.5 本阶段不声称的事
 
