@@ -86,6 +86,8 @@ mod tests {
                     resync_required: false,
                     replayed_from: 0,
                     epoch: "test-epoch".into(),
+                    first_available_sequence: 1,
+                    history_complete: true,
                 },
             )),
         }

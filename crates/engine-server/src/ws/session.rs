@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use crate::conversion;
 use crate::ws::channels;
 use crate::ws::codec::{self, CodecError};
-use crate::ws::hub::{FrameBus, Replay, SharedJournal};
+use crate::ws::hub::{FrameBus, ReplayOutcome, SharedJournal};
 
 /// Connection-scoped outcome reported to the caller for logging and tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,9 +101,6 @@ pub async fn run(
 ) -> SessionEnd {
     let connection_id = next_connection_id();
     let mut shutdown = shutdown;
-    // The session does not journal anything: it subscribes to frames that the
-    // single writer has already numbered and recorded.
-    let mut bus = frames.subscribe();
 
     // The handshake must arrive before anything else, so the first message is
     // read with its own deadline instead of the steady-state loop.
@@ -127,16 +124,115 @@ pub async fn run(
         }
     };
 
-    let channels = match handshake(&mut socket, &journal, &connection_id, &hello, &config).await {
-        Ok(channels) => channels,
+    let handshake = match handshake(&mut socket, &journal, &connection_id, &hello, &config).await {
+        Ok(handshake) => handshake,
         Err(end) => return end,
     };
+
+    let channels = handshake.granted;
+    let keep = |message: &pb_events::ServerMessage| {
+        message_channel(message).is_some_and(|channel| channels.contains(&channel))
+    };
+
+    // Subscribe only now, after the initial replay has been written: frames
+    // published earlier are already in the journal, and taking the receiver
+    // first would only make the ring overflow for no benefit.
+    let mut bus = frames.subscribe();
+
+    // The bridge describes (initial watermark, now]. Reading the watermark and
+    // copying the frames under one lock is what keeps the two halves of the
+    // recovery from overlapping or leaving a hole between them.
+    let bridge = journal.bridge_snapshot(handshake.through, keep);
+    if !bridge.complete {
+        // Do not send a success frame: the client would advance past an
+        // interval it will never receive.
+        let _ = send_going_away(
+            &mut socket,
+            &app,
+            &connection_id,
+            pb_events::CloseReason::ResyncRequired,
+            "the bridge interval is no longer retained",
+        )
+        .await;
+        return SessionEnd::ProtocolViolation("bridge interval was evicted during recovery".into());
+    }
+
+    let through = bridge.through;
+    let mut written = handshake.initial_written;
+    for frame in &bridge.frames {
+        if frame.sequence == super::hub::SEQUENCE_CONTROL {
+            continue;
+        }
+        if send(&mut socket, frame, &config).await.is_err() {
+            return SessionEnd::TransportError("failed to write bridged frame".into());
+        }
+        written += 1;
+    }
+
+    // Bounded overflow probe: whatever piled up in the bus while the bridge was
+    // being written is either already covered (`sequence <= through`) or must
+    // be handed to the live loop. Draining stops at the first uncovered frame,
+    // so the pass cannot run away.
+    let mut pending: Option<pb_events::ServerMessage> = None;
+    loop {
+        match bus.try_recv() {
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                let _ = send_going_away(
+                    &mut socket,
+                    &app,
+                    &connection_id,
+                    pb_events::CloseReason::SubscriberOverflow,
+                    &format!("subscriber fell {skipped} frames behind during recovery"),
+                )
+                .await;
+                return SessionEnd::ProtocolViolation(
+                    "subscriber overflowed during recovery".into(),
+                );
+            }
+            Err(broadcast::error::TryRecvError::Empty)
+            | Err(broadcast::error::TryRecvError::Closed) => break,
+            Ok(frame) => {
+                if frame.sequence == super::hub::SEQUENCE_CONTROL || frame.sequence <= through {
+                    continue;
+                }
+                pending = Some(frame);
+                break;
+            }
+        }
+    }
+
+    // Only now is the recovery complete enough to say so. `replayed` counts
+    // what was written, not what the peer applied.
+    let complete = pb_events::ServerMessage {
+        sequence: super::hub::SEQUENCE_CONTROL,
+        at: Some(conversion::now_timestamp()),
+        request_id: String::new(),
+        body: Some(pb_events::server_message::Body::ReplayComplete(
+            pb_events::ReplayComplete {
+                through,
+                replayed: written,
+                contains_gap: false,
+            },
+        )),
+    };
+    if send(&mut socket, &complete, &config).await.is_err() {
+        // Nothing was promised: the client never saw `through`, so it keeps its
+        // old position and retries from there.
+        return SessionEnd::TransportError("failed to write ReplayComplete".into());
+    }
+    if let Some(frame) = pending {
+        if send(&mut socket, &frame, &config).await.is_err() {
+            return SessionEnd::TransportError("failed to write pending live frame".into());
+        }
+    }
 
     info!(
         connection_id = %connection_id,
         client = %hello.client,
         channels = channels.len(),
-        "websocket session established"
+        through,
+        replayed = written,
+        "websocket session recovered"
     );
 
     let mut subscribed = channels.clone();
@@ -199,6 +295,15 @@ pub async fn run(
             event = bus.recv() => {
                 match event {
                     Ok(message) => {
+                        // R-01: a frame the recovery already delivered must not
+                        // be sent twice. Frames published while the bridge was
+                        // being written are still in the bus, and the client
+                        // already has everything up to `through`.
+                        if message.sequence != super::hub::SEQUENCE_CONTROL
+                            && message.sequence <= through
+                        {
+                            continue;
+                        }
                         if !message_in(&subscribed, &message) {
                             continue;
                         }
@@ -295,6 +400,16 @@ async fn read_hello(
     }
 }
 
+/// What the handshake settled on, so the caller can bridge without re-reading
+/// Hello or asking the journal for its watermark a second time.
+struct Handshake {
+    granted: BTreeSet<i32>,
+    /// Highest sequence number the initial replay covered.
+    through: u64,
+    /// Journal frames written during the initial replay.
+    initial_written: u64,
+}
+
 /// Answers `Hello` with `Welcome`, replaying missed messages when possible.
 async fn handshake(
     socket: &mut WebSocket,
@@ -302,7 +417,7 @@ async fn handshake(
     connection_id: &str,
     hello: &pb_events::Hello,
     config: &SessionConfig,
-) -> Result<BTreeSet<i32>, SessionEnd> {
+) -> Result<Handshake, SessionEnd> {
     let client = if hello.client.trim().is_empty() {
         config.default_client.clone()
     } else {
@@ -319,28 +434,23 @@ async fn handshake(
     let granted = channels::normalize(&requested);
 
     let epoch = journal.epoch();
-    let replay = journal.replay_after(hello.resume_after, &hello.epoch, |message| {
+    let keep = |message: &pb_events::ServerMessage| {
         message_channel(message).is_some_and(|channel| granted.contains(&channel))
-    });
+    };
 
-    let (resync_required, replayed_from, missed) = match replay {
-        Replay::UpToDate => (false, 0, Vec::new()),
-        Replay::Messages {
-            messages,
-            history_complete,
-        } => {
-            let first = messages.first().map_or(0, |m| m.sequence);
-            if !history_complete && hello.resume_after == 0 {
-                // A fresh client is not being resynced — it simply arrives
-                // after the retention window. Say so once, at debug level: the
-                // client is expected to behave identically either way in this
-                // phase, because the "history is incomplete" signal needs a
-                // wire field that D-13-B owns.
-                debug!(replayed = messages.len(), "fresh client joined mid-ring");
-            }
-            (false, first, messages)
-        }
-        Replay::Unavailable { oldest } => {
+    // One snapshot under one lock: the watermark it reports and the frames it
+    // returns describe the same instant, which is what lets the caller bridge
+    // from exactly that watermark without a gap or an overlap.
+    let snapshot = journal.replay_snapshot(hello.resume_after, &hello.epoch, keep);
+
+    let (resync_required, replayed_from, missed) = match &snapshot.outcome {
+        ReplayOutcome::UpToDate => (false, 0, Vec::new()),
+        ReplayOutcome::Messages(messages) => (
+            false,
+            messages.first().map_or(0, |m| m.sequence),
+            messages.clone(),
+        ),
+        ReplayOutcome::Unavailable { oldest } => {
             warn!(
                 requested_after = hello.resume_after,
                 oldest,
@@ -351,6 +461,19 @@ async fn handshake(
         }
     };
 
+    // A client resuming without naming the channels it was reading is treated
+    // as a narrower scope: it may have missed events published on channels it
+    // has only just subscribed to, so the window in front of its position is
+    // not complete even though the replay itself succeeds.
+    let resume_scope_known = hello.resume_after == 0 || !hello.resume_scope.is_empty();
+    let history_complete = snapshot.history_complete(hello.resume_after) && resume_scope_known;
+    if !resume_scope_known {
+        debug!(
+            requested_after = hello.resume_after,
+            "client resumed without resume_scope; reporting history_complete=false"
+        );
+    }
+
     let welcome = pb_events::Welcome {
         client: client.clone(),
         protocol: Some(conversion::protocol_to_proto(revision)),
@@ -359,6 +482,8 @@ async fn handshake(
         resync_required,
         replayed_from,
         epoch,
+        first_available_sequence: snapshot.evicted_before + 1,
+        history_complete,
     };
 
     let message = pb_events::ServerMessage {
@@ -398,15 +523,21 @@ async fn handshake(
         ));
     }
 
-    for missed_message in missed {
-        if send(socket, &missed_message, config).await.is_err() {
+    let mut written = 0u64;
+    for missed_message in &missed {
+        if send(socket, missed_message, config).await.is_err() {
             return Err(SessionEnd::TransportError(
                 "failed to write replayed frame".into(),
             ));
         }
+        written += 1;
     }
 
-    Ok(granted)
+    Ok(Handshake {
+        granted,
+        through: snapshot.through,
+        initial_written: written,
+    })
 }
 
 /// Handles one decoded client frame. Returns `Some(end)` to stop the session.
@@ -561,6 +692,7 @@ fn message_channel(message: &pb_events::ServerMessage) -> Option<i32> {
         | pb_events::server_message::Body::Welcome(_)
         | pb_events::server_message::Body::Error(_)
         | pb_events::server_message::Body::Pong(_)
+        | pb_events::server_message::Body::ReplayComplete(_)
         | pb_events::server_message::Body::Ack(_) => Some(pb_events::Channel::System as i32),
     }
 }

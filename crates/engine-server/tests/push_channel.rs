@@ -77,6 +77,45 @@ async fn handshake(socket: &mut Socket, subscribe: Vec<pb_events::Channel>) -> p
                 subscribe: subscribe.iter().map(|c| *c as i32).collect(),
                 resume_after: 0,
                 epoch: String::new(),
+                resume_scope: Vec::new(),
+            })),
+        },
+    )
+    .await;
+
+    match next_binary(socket)
+        .await
+        .expect("a Welcome is required")
+        .body
+    {
+        Some(pb_events::server_message::Body::Welcome(welcome)) => welcome,
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+}
+
+/// Sends `Hello` resuming with an explicit `resume_scope`.
+///
+/// A real client echoes the channels from the previous `Welcome`; a client that
+/// cannot prove the older scope leaves it empty and is told its history is
+/// incomplete instead of being advanced silently.
+async fn handshake_resuming_with_scope(
+    socket: &mut Socket,
+    subscribe: Vec<pb_events::Channel>,
+    resume_after: u64,
+    epoch: &str,
+    resume_scope: Vec<pb_events::Channel>,
+) -> pb_events::Welcome {
+    send(
+        socket,
+        pb_events::ClientMessage {
+            request_id: "hello-3".to_owned(),
+            body: Some(pb_events::client_message::Body::Hello(pb_events::Hello {
+                protocol: Some(pb_common::ProtocolVersion { major: 1, minor: 0 }),
+                client: "integration-test/1.0".to_owned(),
+                subscribe: subscribe.iter().map(|c| *c as i32).collect(),
+                resume_after,
+                epoch: epoch.to_owned(),
+                resume_scope: resume_scope.iter().map(|c| *c as i32).collect(),
             })),
         },
     )
@@ -114,6 +153,7 @@ async fn handshake_resuming(
                 subscribe: subscribe.iter().map(|c| *c as i32).collect(),
                 resume_after,
                 epoch: epoch.to_owned(),
+                resume_scope: Vec::new(),
             })),
         },
     )
@@ -126,6 +166,22 @@ async fn handshake_resuming(
     {
         Some(pb_events::server_message::Body::Welcome(welcome)) => welcome,
         other => panic!("expected Welcome, got {other:?}"),
+    }
+}
+
+/// Reads the next frame that is not the recovery terminator.
+///
+/// A successful recovery now ends with `ReplayComplete`, which carries no
+/// stream position and answers no request. Tests that assert on the next
+/// *functional* frame skip it here rather than each spelling out the same
+/// filter.
+async fn next_after_recovery(socket: &mut Socket) -> Option<pb_events::ServerMessage> {
+    loop {
+        let frame = next_binary(socket).await?;
+        if let Some(pb_events::server_message::Body::ReplayComplete(_)) = frame.body {
+            continue;
+        }
+        return Some(frame);
     }
 }
 
@@ -161,7 +217,9 @@ async fn subscribe(socket: &mut Socket, channel: pb_events::Channel) {
     )
     .await;
 
-    let ack = next_binary(socket).await.expect("an Ack is required");
+    let ack = next_after_recovery(socket)
+        .await
+        .expect("an Ack is required");
     match ack.body {
         Some(pb_events::server_message::Body::Ack(ack)) => {
             assert!(ack.accepted, "the subscription must be accepted");
@@ -248,7 +306,9 @@ async fn ping_is_answered_with_pong_echoing_the_request_id() {
     )
     .await;
 
-    let message = next_binary(&mut socket).await.expect("a Pong is required");
+    let message = next_after_recovery(&mut socket)
+        .await
+        .expect("a Pong is required");
     assert_eq!(
         message.request_id, "ping-1",
         "the correlation id must come back untouched"
@@ -285,6 +345,7 @@ async fn s02_control_frames_carry_no_stream_position() {
                 subscribe: vec![pb_events::Channel::Log as i32],
                 resume_after: 0,
                 epoch: String::new(),
+                resume_scope: Vec::new(),
             })),
         },
     )
@@ -315,7 +376,9 @@ async fn s02_control_frames_carry_no_stream_position() {
         },
     )
     .await;
-    let ack = next_binary(&mut socket).await.expect("an Ack is required");
+    let ack = next_after_recovery(&mut socket)
+        .await
+        .expect("an Ack is required");
     assert!(
         matches!(ack.body, Some(pb_events::server_message::Body::Ack(_))),
         "expected an Ack, got {:?}",
@@ -403,6 +466,7 @@ async fn s02b_an_incompatible_protocol_ends_with_a_sequence_free_error() {
                 subscribe: vec![pb_events::Channel::Log as i32],
                 resume_after: 0,
                 epoch: String::new(),
+                resume_scope: Vec::new(),
             })),
         },
     )
@@ -957,5 +1021,202 @@ async fn two_subscribers_do_not_duplicate_one_event_in_the_journal() {
         "one published event must consume exactly one journal sequence, \
          but the journal advanced by {}",
         after - before
+    );
+}
+
+// ---- D-13-B: the recovery terminator --------------------------------
+
+/// Reads frames until `ReplayComplete`, returning it and every frame before it.
+async fn recover(
+    socket: &mut Socket,
+) -> (pb_events::ReplayComplete, Vec<pb_events::ServerMessage>) {
+    let mut before = Vec::new();
+    for _ in 0..32 {
+        let frame = next_binary(socket).await.expect("recovery must terminate");
+        if let Some(pb_events::server_message::Body::ReplayComplete(complete)) = &frame.body {
+            return (*complete, before);
+        }
+        before.push(frame);
+    }
+    panic!("no ReplayComplete arrived");
+}
+
+/// S-06 / S-07: the terminator carries no stream position and reports the
+/// watermark the frames before it stayed within.
+#[tokio::test]
+async fn a_recovery_ends_with_a_sequence_free_replay_complete() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "before-recovery");
+
+    let welcome = handshake(&mut socket, vec![pb_events::Channel::Log]).await;
+    assert!(welcome.history_complete, "nothing has been evicted yet");
+
+    let (complete, before) = recover(&mut socket).await;
+    assert!(
+        !complete.contains_gap,
+        "no gap is reported for a clean window"
+    );
+    assert_eq!(
+        complete.replayed,
+        before.len() as u64,
+        "the count must describe the frames actually written"
+    );
+    let highest = before.iter().map(|m| m.sequence).max().unwrap_or(0);
+    assert_eq!(
+        complete.through, highest,
+        "the watermark must be the last sequence the recovery covered"
+    );
+    for frame in &before {
+        assert!(
+            frame.sequence <= complete.through,
+            "a frame above the watermark was written before the terminator"
+        );
+    }
+}
+
+/// S-08: the terminator is not journalled, so it is never replayed and never
+/// becomes part of the window it describes.
+#[tokio::test]
+async fn the_replay_complete_frame_never_enters_the_journal() {
+    let engine = TestEngine::start().await;
+
+    let mut first = connect(&engine).await;
+    let first_welcome = handshake(&mut first, vec![pb_events::Channel::Log]).await;
+    let (first_complete, _) = recover(&mut first).await;
+    drop(first);
+
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "after-recovery");
+
+    let mut second = connect(&engine).await;
+    let welcome = handshake_resuming_with_scope(
+        &mut second,
+        vec![pb_events::Channel::Log],
+        first_complete.through,
+        &first_welcome.epoch,
+        vec![pb_events::Channel::Log],
+    )
+    .await;
+    assert!(
+        !welcome.resync_required,
+        "a position inside the retained window must be honoured"
+    );
+
+    let (complete, before) = recover(&mut second).await;
+    assert!(
+        complete.through > first_complete.through,
+        "the new log record must extend the watermark"
+    );
+    for frame in &before {
+        assert!(
+            frame.sequence > first_complete.through,
+            "the replayed window must not contain the previous terminator"
+        );
+        assert!(
+            !matches!(
+                frame.body,
+                Some(pb_events::server_message::Body::ReplayComplete(_))
+            ),
+            "a terminator must never be replayed"
+        );
+    }
+}
+
+/// S-10: resuming without naming the previous scope is reported as incomplete
+/// history rather than silently trusted.
+#[tokio::test]
+async fn a_resume_without_a_scope_reports_incomplete_history() {
+    let engine = TestEngine::start().await;
+
+    // A position only exists once the journal has numbered something, so the
+    // event is published before the handshake the test resumes from.
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "one");
+
+    let mut first = connect(&engine).await;
+    let welcome = handshake(&mut first, vec![pb_events::Channel::Log]).await;
+    let (complete, _) = recover(&mut first).await;
+    assert!(
+        complete.through > 0,
+        "the test needs a non-zero position to resume from"
+    );
+    let epoch = welcome.epoch;
+    drop(first);
+
+    let mut blind = connect(&engine).await;
+    let blind_welcome = handshake_resuming(
+        &mut blind,
+        vec![pb_events::Channel::Log],
+        complete.through,
+        &epoch,
+    )
+    .await;
+    assert!(
+        !blind_welcome.history_complete,
+        "a resume that cannot prove the older scope must not claim a complete window"
+    );
+
+    let mut scoped = connect(&engine).await;
+    let scoped_welcome = handshake_resuming_with_scope(
+        &mut scoped,
+        vec![pb_events::Channel::Log],
+        complete.through,
+        &epoch,
+        vec![pb_events::Channel::Log],
+    )
+    .await;
+    assert!(
+        scoped_welcome.history_complete,
+        "a resume that names the previous scope has a complete window"
+    );
+}
+
+/// R-01: frames published while the recovery is being written must be
+/// delivered exactly once, in order.
+#[tokio::test]
+async fn the_recovery_boundary_does_not_duplicate_live_frames() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    handshake(&mut socket, vec![pb_events::Channel::Log]).await;
+    recover(&mut socket).await;
+
+    for index in 0..5 {
+        engine.app.events().log(
+            &context(),
+            "info",
+            "integration-test",
+            &format!("live-{index}"),
+        );
+    }
+
+    let mut sequences = Vec::new();
+    for _ in 0..20 {
+        let Some(frame) = next_binary(&mut socket).await else {
+            break;
+        };
+        if matches!(frame.body, Some(pb_events::server_message::Body::Log(_))) {
+            sequences.push(frame.sequence);
+            if sequences.len() == 5 {
+                break;
+            }
+        }
+    }
+
+    assert_eq!(sequences.len(), 5, "every live frame must arrive");
+    let mut sorted = sequences.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        sequences, sorted,
+        "the recovery boundary must not duplicate or reorder frames"
     );
 }

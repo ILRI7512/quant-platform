@@ -26,7 +26,7 @@ from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__
 from . import common_pb2 as quant_dot_v1_dot_common__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x15quant/v1/events.proto\x12\x0fquant.v1.events\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x15quant/v1/common.proto\"\xde\x01\n\tLogRecord\x12&\n\x02\x61t\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\r\n\x05level\x18\x02 \x01(\t\x12\x0e\n\x06target\x18\x03 \x01(\t\x12\x0f\n\x07message\x18\x04 \x01(\t\x12\x12\n\nrequest_id\x18\x05 \x01(\t\x12\x36\n\x06\x66ields\x18\x06 \x03(\x0b\x32&.quant.v1.events.LogRecord.FieldsEntry\x1a-\n\x0b\x46ieldsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"\x81\x01\n\nMarketTick\x12\x0e\n\x06symbol\x18\x01 \x01(\t\x12\x0b\n\x03\x62id\x18\x02 \x01(\x01\x12\x0b\n\x03\x61sk\x18\x03 \x01(\x01\x12&\n\x02\x61t\x18\x04 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0e\n\x06source\x18\x05 \x01(\t\x12\x11\n\tsynthetic\x18\x06 \x01(\x08\"\xe1\x01\n\x0bOrderStatus\x12\x10\n\x08order_id\x18\x01 \x01(\t\x12\x0e\n\x06symbol\x18\x02 \x01(\t\x12*\n\x05state\x18\x03 \x01(\x0e\x32\x1b.quant.v1.events.OrderState\x12\x17\n\x0f\x66illed_quantity\x18\x04 \x01(\x01\x12\x15\n\raverage_price\x18\x05 \x01(\x01\x12&\n\x02\x61t\x18\x06 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12,\n\x06reason\x18\x07 \x01(\x0b\x32\x1c.quant.v1.common.ErrorDetail\"\xe1\x01\n\rClientMessage\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\'\n\x05hello\x18\x02 \x01(\x0b\x32\x16.quant.v1.events.HelloH\x00\x12/\n\tsubscribe\x18\x03 \x01(\x0b\x32\x1a.quant.v1.events.SubscribeH\x00\x12\x33\n\x0bunsubscribe\x18\x04 \x01(\x0b\x32\x1c.quant.v1.events.UnsubscribeH\x00\x12%\n\x04ping\x18\x05 \x01(\x0b\x32\x15.quant.v1.events.PingH\x00\x42\x06\n\x04\x62ody\"\x88\x04\n\rServerMessage\x12\x10\n\x08sequence\x18\x01 \x01(\x04\x12&\n\x02\x61t\x18\x02 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x12\n\nrequest_id\x18\x03 \x01(\t\x12+\n\x07welcome\x18\x04 \x01(\x0b\x32\x18.quant.v1.events.WelcomeH\x00\x12-\n\x05\x65rror\x18\x05 \x01(\x0b\x32\x1c.quant.v1.common.ErrorDetailH\x00\x12)\n\x03log\x18\x06 \x01(\x0b\x32\x1a.quant.v1.events.LogRecordH\x00\x12\x32\n\x0bmarket_tick\x18\x07 \x01(\x0b\x32\x1b.quant.v1.events.MarketTickH\x00\x12\x34\n\x0corder_status\x18\x08 \x01(\x0b\x32\x1c.quant.v1.events.OrderStatusH\x00\x12\x32\n\x06health\x18\t \x01(\x0b\x32 .quant.v1.common.ComponentHealthH\x00\x12%\n\x04pong\x18\n \x01(\x0b\x32\x15.quant.v1.events.PongH\x00\x12#\n\x03\x61\x63k\x18\x0b \x01(\x0b\x32\x14.quant.v1.common.AckH\x00\x12\x30\n\ngoing_away\x18\x0c \x01(\x0b\x32\x1a.quant.v1.events.GoingAwayH\x00\x42\x06\n\x04\x62ody\"\x9d\x01\n\x05Hello\x12\x32\n\x08protocol\x18\x01 \x01(\x0b\x32 .quant.v1.common.ProtocolVersion\x12\x0e\n\x06\x63lient\x18\x02 \x01(\t\x12+\n\tsubscribe\x18\x03 \x03(\x0e\x32\x18.quant.v1.events.Channel\x12\x14\n\x0cresume_after\x18\x04 \x01(\x04\x12\r\n\x05\x65poch\x18\x05 \x01(\t\"\xcf\x01\n\x07Welcome\x12\x0e\n\x06\x63lient\x18\x01 \x01(\t\x12\x32\n\x08protocol\x18\x02 \x01(\x0b\x32 .quant.v1.common.ProtocolVersion\x12*\n\x08\x63hannels\x18\x03 \x03(\x0e\x32\x18.quant.v1.events.Channel\x12\x15\n\rconnection_id\x18\x04 \x01(\t\x12\x17\n\x0fresync_required\x18\x05 \x01(\x08\x12\x15\n\rreplayed_from\x18\x06 \x01(\x04\x12\r\n\x05\x65poch\x18\x07 \x01(\t\"7\n\tSubscribe\x12*\n\x08\x63hannels\x18\x01 \x03(\x0e\x32\x18.quant.v1.events.Channel\"9\n\x0bUnsubscribe\x12*\n\x08\x63hannels\x18\x01 \x03(\x0e\x32\x18.quant.v1.events.Channel\"\x06\n\x04Ping\"7\n\x04Pong\x12/\n\x0bserver_time\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\"b\n\tGoingAway\x12,\n\x06reason\x18\x01 \x01(\x0e\x32\x1c.quant.v1.events.CloseReason\x12\x0f\n\x07message\x18\x02 \x01(\t\x12\x16\n\x0eretry_after_ms\x18\x03 \x01(\r*\x83\x01\n\x07\x43hannel\x12\x17\n\x13\x43HANNEL_UNSPECIFIED\x10\x00\x12\x12\n\x0e\x43HANNEL_HEALTH\x10\x01\x12\x0f\n\x0b\x43HANNEL_LOG\x10\x02\x12\x12\n\x0e\x43HANNEL_MARKET\x10\x03\x12\x12\n\x0e\x43HANNEL_ORDERS\x10\x04\x12\x12\n\x0e\x43HANNEL_SYSTEM\x10\x05*\xac\x01\n\x0b\x43loseReason\x12\x1c\n\x18\x43LOSE_REASON_UNSPECIFIED\x10\x00\x12\x19\n\x15\x43LOSE_REASON_SHUTDOWN\x10\x01\x12\x1f\n\x1b\x43LOSE_REASON_PROTOCOL_ERROR\x10\x02\x12$\n CLOSE_REASON_SUBSCRIBER_OVERFLOW\x10\x03\x12\x1d\n\x19\x43LOSE_REASON_UNAUTHORIZED\x10\x04*\xab\x01\n\nOrderState\x12\x1b\n\x17ORDER_STATE_UNSPECIFIED\x10\x00\x12\x19\n\x15ORDER_STATE_SUBMITTED\x10\x01\x12\x18\n\x14ORDER_STATE_ACCEPTED\x10\x02\x12\x18\n\x14ORDER_STATE_REJECTED\x10\x03\x12\x16\n\x12ORDER_STATE_FILLED\x10\x04\x12\x19\n\x15ORDER_STATE_CANCELLED\x10\x05\x42\x16\n\x12io.quant.v1.eventsP\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x15quant/v1/events.proto\x12\x0fquant.v1.events\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x15quant/v1/common.proto\"\xde\x01\n\tLogRecord\x12&\n\x02\x61t\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\r\n\x05level\x18\x02 \x01(\t\x12\x0e\n\x06target\x18\x03 \x01(\t\x12\x0f\n\x07message\x18\x04 \x01(\t\x12\x12\n\nrequest_id\x18\x05 \x01(\t\x12\x36\n\x06\x66ields\x18\x06 \x03(\x0b\x32&.quant.v1.events.LogRecord.FieldsEntry\x1a-\n\x0b\x46ieldsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"\x81\x01\n\nMarketTick\x12\x0e\n\x06symbol\x18\x01 \x01(\t\x12\x0b\n\x03\x62id\x18\x02 \x01(\x01\x12\x0b\n\x03\x61sk\x18\x03 \x01(\x01\x12&\n\x02\x61t\x18\x04 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0e\n\x06source\x18\x05 \x01(\t\x12\x11\n\tsynthetic\x18\x06 \x01(\x08\"\xe1\x01\n\x0bOrderStatus\x12\x10\n\x08order_id\x18\x01 \x01(\t\x12\x0e\n\x06symbol\x18\x02 \x01(\t\x12*\n\x05state\x18\x03 \x01(\x0e\x32\x1b.quant.v1.events.OrderState\x12\x17\n\x0f\x66illed_quantity\x18\x04 \x01(\x01\x12\x15\n\raverage_price\x18\x05 \x01(\x01\x12&\n\x02\x61t\x18\x06 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12,\n\x06reason\x18\x07 \x01(\x0b\x32\x1c.quant.v1.common.ErrorDetail\"\xe1\x01\n\rClientMessage\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\'\n\x05hello\x18\x02 \x01(\x0b\x32\x16.quant.v1.events.HelloH\x00\x12/\n\tsubscribe\x18\x03 \x01(\x0b\x32\x1a.quant.v1.events.SubscribeH\x00\x12\x33\n\x0bunsubscribe\x18\x04 \x01(\x0b\x32\x1c.quant.v1.events.UnsubscribeH\x00\x12%\n\x04ping\x18\x05 \x01(\x0b\x32\x15.quant.v1.events.PingH\x00\x42\x06\n\x04\x62ody\"\xc4\x04\n\rServerMessage\x12\x10\n\x08sequence\x18\x01 \x01(\x04\x12&\n\x02\x61t\x18\x02 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x12\n\nrequest_id\x18\x03 \x01(\t\x12+\n\x07welcome\x18\x04 \x01(\x0b\x32\x18.quant.v1.events.WelcomeH\x00\x12-\n\x05\x65rror\x18\x05 \x01(\x0b\x32\x1c.quant.v1.common.ErrorDetailH\x00\x12)\n\x03log\x18\x06 \x01(\x0b\x32\x1a.quant.v1.events.LogRecordH\x00\x12\x32\n\x0bmarket_tick\x18\x07 \x01(\x0b\x32\x1b.quant.v1.events.MarketTickH\x00\x12\x34\n\x0corder_status\x18\x08 \x01(\x0b\x32\x1c.quant.v1.events.OrderStatusH\x00\x12\x32\n\x06health\x18\t \x01(\x0b\x32 .quant.v1.common.ComponentHealthH\x00\x12%\n\x04pong\x18\n \x01(\x0b\x32\x15.quant.v1.events.PongH\x00\x12#\n\x03\x61\x63k\x18\x0b \x01(\x0b\x32\x14.quant.v1.common.AckH\x00\x12\x30\n\ngoing_away\x18\x0c \x01(\x0b\x32\x1a.quant.v1.events.GoingAwayH\x00\x12:\n\x0freplay_complete\x18\x0e \x01(\x0b\x32\x1f.quant.v1.events.ReplayCompleteH\x00\x42\x06\n\x04\x62ody\"I\n\x0eReplayComplete\x12\x0f\n\x07through\x18\x01 \x01(\x04\x12\x10\n\x08replayed\x18\x02 \x01(\x04\x12\x14\n\x0c\x63ontains_gap\x18\x03 \x01(\x08\"\xcd\x01\n\x05Hello\x12\x32\n\x08protocol\x18\x01 \x01(\x0b\x32 .quant.v1.common.ProtocolVersion\x12\x0e\n\x06\x63lient\x18\x02 \x01(\t\x12+\n\tsubscribe\x18\x03 \x03(\x0e\x32\x18.quant.v1.events.Channel\x12\x14\n\x0cresume_after\x18\x04 \x01(\x04\x12\r\n\x05\x65poch\x18\x05 \x01(\t\x12.\n\x0cresume_scope\x18\x06 \x03(\x0e\x32\x18.quant.v1.events.Channel\"\x8b\x02\n\x07Welcome\x12\x0e\n\x06\x63lient\x18\x01 \x01(\t\x12\x32\n\x08protocol\x18\x02 \x01(\x0b\x32 .quant.v1.common.ProtocolVersion\x12*\n\x08\x63hannels\x18\x03 \x03(\x0e\x32\x18.quant.v1.events.Channel\x12\x15\n\rconnection_id\x18\x04 \x01(\t\x12\x17\n\x0fresync_required\x18\x05 \x01(\x08\x12\x15\n\rreplayed_from\x18\x06 \x01(\x04\x12\r\n\x05\x65poch\x18\x07 \x01(\t\x12 \n\x18\x66irst_available_sequence\x18\n \x01(\x04\x12\x18\n\x10history_complete\x18\x0b \x01(\x08\"7\n\tSubscribe\x12*\n\x08\x63hannels\x18\x01 \x03(\x0e\x32\x18.quant.v1.events.Channel\"9\n\x0bUnsubscribe\x12*\n\x08\x63hannels\x18\x01 \x03(\x0e\x32\x18.quant.v1.events.Channel\"\x06\n\x04Ping\"7\n\x04Pong\x12/\n\x0bserver_time\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\"b\n\tGoingAway\x12,\n\x06reason\x18\x01 \x01(\x0e\x32\x1c.quant.v1.events.CloseReason\x12\x0f\n\x07message\x18\x02 \x01(\t\x12\x16\n\x0eretry_after_ms\x18\x03 \x01(\r*\x83\x01\n\x07\x43hannel\x12\x17\n\x13\x43HANNEL_UNSPECIFIED\x10\x00\x12\x12\n\x0e\x43HANNEL_HEALTH\x10\x01\x12\x0f\n\x0b\x43HANNEL_LOG\x10\x02\x12\x12\n\x0e\x43HANNEL_MARKET\x10\x03\x12\x12\n\x0e\x43HANNEL_ORDERS\x10\x04\x12\x12\n\x0e\x43HANNEL_SYSTEM\x10\x05*\xce\x01\n\x0b\x43loseReason\x12\x1c\n\x18\x43LOSE_REASON_UNSPECIFIED\x10\x00\x12\x19\n\x15\x43LOSE_REASON_SHUTDOWN\x10\x01\x12\x1f\n\x1b\x43LOSE_REASON_PROTOCOL_ERROR\x10\x02\x12$\n CLOSE_REASON_SUBSCRIBER_OVERFLOW\x10\x03\x12\x1d\n\x19\x43LOSE_REASON_UNAUTHORIZED\x10\x04\x12 \n\x1c\x43LOSE_REASON_RESYNC_REQUIRED\x10\x05*\xab\x01\n\nOrderState\x12\x1b\n\x17ORDER_STATE_UNSPECIFIED\x10\x00\x12\x19\n\x15ORDER_STATE_SUBMITTED\x10\x01\x12\x18\n\x14ORDER_STATE_ACCEPTED\x10\x02\x12\x18\n\x14ORDER_STATE_REJECTED\x10\x03\x12\x16\n\x12ORDER_STATE_FILLED\x10\x04\x12\x19\n\x15ORDER_STATE_CANCELLED\x10\x05\x42\x16\n\x12io.quant.v1.eventsP\x01\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -36,12 +36,12 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._serialized_options = b'\n\022io.quant.v1.eventsP\001'
   _globals['_LOGRECORD_FIELDSENTRY']._loaded_options = None
   _globals['_LOGRECORD_FIELDSENTRY']._serialized_options = b'8\001'
-  _globals['_CHANNEL']._serialized_start=2086
-  _globals['_CHANNEL']._serialized_end=2217
-  _globals['_CLOSEREASON']._serialized_start=2220
-  _globals['_CLOSEREASON']._serialized_end=2392
-  _globals['_ORDERSTATE']._serialized_start=2395
-  _globals['_ORDERSTATE']._serialized_end=2566
+  _globals['_CHANNEL']._serialized_start=2329
+  _globals['_CHANNEL']._serialized_end=2460
+  _globals['_CLOSEREASON']._serialized_start=2463
+  _globals['_CLOSEREASON']._serialized_end=2669
+  _globals['_ORDERSTATE']._serialized_start=2672
+  _globals['_ORDERSTATE']._serialized_end=2843
   _globals['_LOGRECORD']._serialized_start=99
   _globals['_LOGRECORD']._serialized_end=321
   _globals['_LOGRECORD_FIELDSENTRY']._serialized_start=276
@@ -53,19 +53,21 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_CLIENTMESSAGE']._serialized_start=684
   _globals['_CLIENTMESSAGE']._serialized_end=909
   _globals['_SERVERMESSAGE']._serialized_start=912
-  _globals['_SERVERMESSAGE']._serialized_end=1432
-  _globals['_HELLO']._serialized_start=1435
-  _globals['_HELLO']._serialized_end=1592
-  _globals['_WELCOME']._serialized_start=1595
-  _globals['_WELCOME']._serialized_end=1802
-  _globals['_SUBSCRIBE']._serialized_start=1804
-  _globals['_SUBSCRIBE']._serialized_end=1859
-  _globals['_UNSUBSCRIBE']._serialized_start=1861
-  _globals['_UNSUBSCRIBE']._serialized_end=1918
-  _globals['_PING']._serialized_start=1920
-  _globals['_PING']._serialized_end=1926
-  _globals['_PONG']._serialized_start=1928
-  _globals['_PONG']._serialized_end=1983
-  _globals['_GOINGAWAY']._serialized_start=1985
-  _globals['_GOINGAWAY']._serialized_end=2083
+  _globals['_SERVERMESSAGE']._serialized_end=1492
+  _globals['_REPLAYCOMPLETE']._serialized_start=1494
+  _globals['_REPLAYCOMPLETE']._serialized_end=1567
+  _globals['_HELLO']._serialized_start=1570
+  _globals['_HELLO']._serialized_end=1775
+  _globals['_WELCOME']._serialized_start=1778
+  _globals['_WELCOME']._serialized_end=2045
+  _globals['_SUBSCRIBE']._serialized_start=2047
+  _globals['_SUBSCRIBE']._serialized_end=2102
+  _globals['_UNSUBSCRIBE']._serialized_start=2104
+  _globals['_UNSUBSCRIBE']._serialized_end=2161
+  _globals['_PING']._serialized_start=2163
+  _globals['_PING']._serialized_end=2169
+  _globals['_PONG']._serialized_start=2171
+  _globals['_PONG']._serialized_end=2226
+  _globals['_GOINGAWAY']._serialized_start=2228
+  _globals['_GOINGAWAY']._serialized_end=2326
 # @@protoc_insertion_point(module_scope)

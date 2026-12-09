@@ -244,6 +244,7 @@ async fn the_push_channel_upgrades_over_tls() {
                     subscribe: vec![pb_events::Channel::Log as i32],
                     resume_after: 0,
                     epoch: String::new(),
+                    resume_scope: Vec::new(),
                 })),
             }
             .encode_to_vec()

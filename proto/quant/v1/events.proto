@@ -48,6 +48,9 @@ enum CloseReason {
   CLOSE_REASON_PROTOCOL_ERROR = 2;
   CLOSE_REASON_SUBSCRIBER_OVERFLOW = 3;
   CLOSE_REASON_UNAUTHORIZED = 4;
+  // The recovery window could not be bridged: the requested interval has been
+  // evicted, so the client must resynchronise from scratch.
+  CLOSE_REASON_RESYNC_REQUIRED = 5;
 }
 
 // One log record.
@@ -140,7 +143,34 @@ message ServerMessage {
     quant.v1.common.Ack ack = 11;
     // Sent instead of any of the above when the server is about to stop.
     GoingAway going_away = 12;
+    // Field 13 is reserved for the Gap frame (D-13-C). Closing a recovery
+    // window must not take the number the gap will need.
+    // Sent once at the end of a successful recovery: the position up to which
+    // the client may consider its history contiguous.
+    ReplayComplete replay_complete = 14;
   }
+}
+
+// End of a successful recovery window.
+//
+// This frame carries no Journal position of its own (`sequence == 0`): it
+// describes the replay that just finished rather than claiming a place in the
+// stream. It never enters the journal, is never itself replayed, and does not
+// advance the client's position on its own — `through` is the position the
+// client may advance to, and only after it has applied the frames below that
+// number.
+message ReplayComplete {
+  // Highest sequence number this recovery covered. Frames at or below it are
+  // either applied or no longer available; live frames above it follow.
+  uint64 through = 1;
+  // Number of Journal frames written during this recovery (initial replay plus
+  // bridge). Counts what was sent, not what the client applied.
+  uint64 replayed = 2;
+  // True when the window itself has a hole. Always false in D-13-B: the bridge
+  // refuses an evicted interval outright instead of reporting it here. The
+  // field exists so the Gap frame (D-13-C) can extend this contract without a
+  // second message.
+  bool contains_gap = 3;
 }
 
 // First message from the client.
@@ -162,6 +192,17 @@ message Hello {
   // a replay of unrelated events. The epoch makes that mismatch detectable
   // instead of silent.
   string epoch = 5;
+  // Channels this client was granted on the connection it is resuming, i.e.
+  // the normalized set from the previous Welcome. Used to decide whether the
+  // gap between the old and the new subscription is safe to bridge.
+  //
+  // An empty list means "the client did not say". When `resume_after > 0` that
+  // is treated as a narrower, unknown scope: the server reports
+  // `Welcome.history_complete = false` rather than silently advancing the
+  // client past events it never subscribed to.
+  //
+  // Field 7 is reserved for capability negotiation (`features`).
+  repeated Channel resume_scope = 6;
 }
 
 // Server's answer to Hello.
@@ -182,6 +223,17 @@ message Welcome {
   // Hello.epoch on reconnect; a different value means the server restarted and
   // any cached position is meaningless.
   string epoch = 7;
+  // Lowest sequence number the server can still replay: one past the last
+  // evicted frame, or the newest sequence + 1 when nothing has been evicted.
+  // Together with `last_sequence` it describes the retained window; a position
+  // below this value cannot be bridged. Field 8 is reserved for `features`,
+  // field 9 was the withdrawn `replayed_through` and is never reused.
+  uint64 first_available_sequence = 10;
+  // False when the replay honoured `resume_after` but the history before it is
+  // no longer fully retained. Orthogonal to `resync_required`: that flag says
+  // the replay did not happen at all, this one says it happened over a window
+  // with a hole in front of it.
+  bool history_complete = 11;
 }
 
 message Subscribe {
