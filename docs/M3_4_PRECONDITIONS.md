@@ -43,11 +43,12 @@
 | --- | --- |
 | 内容 | `Proto` 字段 + 发送边界 + `through` 与快照**同锁**取值 |
 | 位置 | `proto/quant/v1/events.proto`、`session.rs`、`hub.rs` |
-| 验收 | R-01…R-06 全绿；**G-07**（重放期间广播溢出，本轮新增，矩阵尚无） |
+| 验收 | R-01…R-06 全绿；**G-07**（重放期间广播溢出）已落为矩阵 `LB-03` / `BR-01` |
 | 风险 | 若 `through` 与快照不同锁，会静默丢一帧 → 见 `TECHNICAL_DEBT.md` §3ter.1 |
-| 设计 | ✅ **设计完成**（2026-12-09，v2 修订，基线 `2aafaa8`）→ [`D13_B_REPLAY_COMPLETE_DESIGN.md`](D13_B_REPLAY_COMPLETE_DESIGN.md)；测试清单 → [`D13_B_TEST_MATRIX.md`](D13_B_TEST_MATRIX.md)（**31 项，0 项已执行**，2 项仅验证现状行为） |
+| 设计 | ✅ **设计收口**（2026-12-09 v3，基线 `3128b3f`）→ [`D13_B_REPLAY_COMPLETE_DESIGN.md`](D13_B_REPLAY_COMPLETE_DESIGN.md)；测试清单 → [`D13_B_TEST_MATRIX.md`](D13_B_TEST_MATRIX.md)（**50 项，0 项已执行**，3 项仅验证现状行为） |
 | 设计期发现（v1） | `Replay` 三出口均不携带 `through`，`handshake` 只返回 `granted`——实施第 2 步必须先扩返回结构，否则只能二次读水位（漂移） |
 | 设计期发现（v2） | ①v1 不变量 `through <= 客户端位置` **错误**：`through` 是全局水位，部分通道订阅下可大于客户端实收序号；②「订阅早于快照 ⇒ 不会丢帧」**只证次序、不证容量**——重放期间接收端零轮询，环容量 `event_buffer`(256) < 重放上限 `journal_capacity`(512)，且 `send` 无超时，长重放可构造 `Lagged`；③因此终止帧发送需新增前置 I-8（重放+桥接追平且无 `Lagged`），否则会出现「成功终止帧 + `GoingAway`」背靠背 |
+| 设计期发现（v3） | ①`through` 取值定案为 **N2**（桥接快照水位），`through=N1` 会使桥接帧全部 `> through`、R-01 无法去重；②`replayed = initial + bridge`，只计 `send()` 返回 `Ok`；③**订阅必须推迟到初始重放之后**（现 `session.rs:106` 订阅早于 `read_hello`，重放期间零轮询必然积满环）；④新增协议前提 `Hello.resume_scope`（字段 6，`features` 让位到 7），用于解决"订阅范围变化后仍推进全局水位"的不安全假设；⑤`ReplayComplete` 语义定为"恢复事务成功"，失败路径**不发**终止帧（推翻 v1 的"总是发送"） |
 | 状态 | ❌ **未实现**（设计完成不等于可勾选） |
 
 **B-3 的依赖与阻塞**：
@@ -57,8 +58,8 @@
 | 依赖 | B-2（D-13-A）已 ✅ |
 | 阻塞 B-3 内部一项验收 | `contains_gap=true` 的真实路径需要 `Gap` 帧，**属 D-13-C**；矩阵 `RB-08` 标「阻塞」，D-13-B 内不构造假绿 |
 | R-01 裁决 | **本轮裁定：纳入 D-13-B**（过滤点 `session.rs:199` 之后、`message_in` 之前；`sequence==0` 与 Health 快照豁免；`Lagged` 不受过滤影响）。仍待人工确认后实施 |
-| 结构改造（待授权） | 推荐「订阅后置 + Journal 桥接」（方案 D）消除重放期溢出窗口；会改 `handshake` 结构与返回签名，**需单独授权**，可能触发 ADR-0017 |
-| 测试设施缺口 | 确定性触发 `Lagged` 需可注入的容量/发送延迟钩子；`TestEngine::start_with(Config)` 可设小 `event_buffer`，但无法稳定拉长重放窗口。矩阵 `LB-02/03/04/08`、`FR-04` 标「设施」 |
+| 结构改造（待授权） | 「订阅后置 + 单次 Journal 桥接」：把 `frames.subscribe()` 从 `session.rs:106` 移到初始重放之后，`handshake` 需返回 N1 与 Journal 句柄并交出 `bus`；**需单独授权**。v3 判定**不需要 ADR-0017**——不改变 ADR-0016 的任何决定 |
+| 测试设施缺口 | 确定性触发 `Lagged` 需可注入的容量/发送延迟钩子；`TestEngine::start_with(Config)` 可设小 `event_buffer`，但无法稳定拉长重放窗口。矩阵中 21 条需新建设施 |
 | 被 B-3 阻塞 | B-4（`Gap` 需要 `contains_gap` 与 `through` 边界）、B-6（客户端三水位需要去重上界） |
 
 ### B-4 · D-13-C / D-13-D / D-13-E：Gap 写入、能力协商、控制帧谓词
