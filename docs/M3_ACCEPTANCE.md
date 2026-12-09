@@ -2,7 +2,7 @@
 
 - 版本：1.0
 - 日期：2026-12-08
-- 状态：**标准已定，验收未开始（M3.1 阶段门已交付，见 §4bis）**
+- 状态：**标准已定，验收未开始（M3.1、M3.2 阶段门已交付，见 §4bis、§4ter）**
 - 对应计划：`docs/M3_IMPLEMENTATION_PLAN.md`
 - 上位决策：[ADR-0015](adr/0015-worker-supervision.md)（Accepted）
 
@@ -191,6 +191,71 @@ supervisor 还无法处置的违规。已记入 ADR-0015 §M3.1 implementation r
 - 不声称任何进程被启动、任何健康组件出现。
 - 不声称 `heartbeat_timeout_ms` 等数值已在运行时被真正使用——M3.1 只校验它们
   的关系，读者不得把"被校验"误读为"被接线"（D-21 的教训）。
+
+---
+
+## 4ter. M3.2 阶段门记录（2026-12-09）
+
+本记录只覆盖 M3.2（`worker-supervisor` crate 骨架、`WorkerState`、`report()`
+纯映射），**不构成 M3 验收**：§2 的功能验收仍全部未勾选，§5 仍然为空。
+
+### 4ter.1 交付范围
+
+| 项 | 结果 |
+| --- | --- |
+| 新 crate `crates/worker-supervisor` | 已创建，依赖仅 `quant-engine` |
+| 八种 `WorkerState` | `Disabled`、`Starting`、`Ready`、`Stale`、`Exited`、`CrashLoop`、`Stopping`、`Stopped` |
+| `report(&self, component, now) -> Option<ComponentReport>` | 纯函数：无 I/O、无时钟读取，时间由参数传入 |
+| `Disabled` 返回 `None` | 已实现；未启动的组件不出现在快照中 |
+| 状态映射单测 ≥ 8 项 | **16 项**，八种状态全覆盖 |
+
+映射表严格照抄 ADR-0015 §3：
+
+| `WorkerState` | `Health` | `detail` |
+| --- | --- | --- |
+| `Disabled` | *(不记录，返回 `None`)* | — |
+| `Starting{attempt}` | `Degraded` | `starting (attempt 2)` |
+| `Ready{pid}` | `Serving` | `ready, pid 1234` |
+| `Stale{last_beat}` | `Degraded` | `no heartbeat for 7.5s` |
+| `Exited{code: Some(1)}` | `Down` | `exited with code 1, restart in 2s` |
+| `Exited{code: None}` | `Down` | `exited without a status code, restart in 1.5s` |
+| `CrashLoop{failures, window}` | `Down` | `crash loop: 5 failures in 300s` |
+| `Stopping` / `Stopped` | `Down` | `stopped by operator` |
+
+两个为"不伪造事实"而做的取舍：
+
+- 信号致死没有退出码时，写 `exited without a status code` 而不是编一个 `0`。
+- `detail` 在落入 `ComponentReport` 前裁到 `MAX_DETAIL_BYTES`（200），且裁切
+  回退到字符边界——M3.5 会开始引用子进程 stderr，那里可能是任意 UTF-8，
+  `&s[..200]` 会 panic。
+
+### 4ter.2 现场重跑证据
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo test -p quant-worker-supervisor` | **16 passed**，0 failed |
+| `cargo test --workspace` | **307 passed**（M3.1 基线 291 + 新增 16，一例未减） |
+| `cargo fmt --all -- --check` | 干净 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 零告警 |
+| 新依赖 | 无。仅 `quant-engine` 与 `std` |
+
+### 4ter.3 边界核查
+
+| 检查 | 结果 |
+| --- | --- |
+| `git diff 07d5c7d -- crates/engine-api/` | 空（零改动） |
+| `worker-supervisor/Cargo.toml` 含 tonic/prost/axum/hyper/engine-server/tokio | 无 |
+| `src/` 中 `Command::new` / `std::process` / `std::fs` | 无 |
+| 生产代码（`state.rs:1-233`）中的瞬时时钟读取 | 无；`Instant::now()` 全部在 `#[cfg(test)]` 内作为传入参数 |
+| 启动任何子进程 | 无 |
+
+### 4ter.4 本阶段不声称的事
+
+- 不声称能启动进程：`spawn`、stdio、握手、心跳、重启、关停全部未实现（M3.4–M3.7）。
+- 不声称 `WorkerSupervisor` 存在：本阶段只有状态机与映射，`HealthProbe` 实现
+  与接线在 M3.8。
+- 不声称 `Config.workers` 在运行时被消费：M3.2 的 crate 不读取配置。
+- 不声称 Windows `.cmd`/`.bat` 的实际启动已验证——D-27 仍然开着（M3.4）。
 
 ---
 
