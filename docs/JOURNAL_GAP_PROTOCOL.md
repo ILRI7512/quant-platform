@@ -718,19 +718,35 @@ message Welcome {
 
 ### 9.7 `sequence = 0` 的兼容规范（J-2）
 
-> **D-13-A 实施中发现的第七类私有帧（待复核）**：`session.rs` 在客户端
-> `Subscribe` 之后会立刻补发一帧**当次连接专属**的 `Health` 快照，注释写的是
-> "让频道在下一个总线周期之前就可观测"。这一帧不入 Journal（入了就会因为某个
-> 客户端订阅而给全局序号表凭空加一条），因此删除 `reserve()` 后它只能取
-> `sequence = 0`。于是它成了规范里"六类控制帧"之外的**第七类私有帧**：
-> 它不是控制帧，却和它们一样不占序号。
->
-> 目前判定为**可接受但需复核**：客户端 `advanceTo` 对 `sequence <= 0` 直接
-> 返回，不会把位置推回去，因此不会制造 AUD-18/AUD-20 那类错位。但它确实让
-> "`sequence == 0` ⇔ 控制帧"这个更强的断言不成立。若复核认为必须严格二分，
-> 可选做法是把这帧改成 `Welcome` 之后的首个**传输事件**并另给类型，
-> 或干脆由 Health 频道真正周期发布后删掉这帧——两者都超出 D-13-A，
-> 故本轮只登记、不实施。
+#### 9.7.0 三类帧：`sequence = 0` 的含义是"不携带 Journal 序号"
+
+前几轮把 `sequence = 0` 口头等价于"这是一帧控制帧"。那是个过强的等式，D-13-A 实施后必须拆开：
+
+> **`sequence == 0` 只表示"这帧不携带 Journal 序号"，不表示"这帧是控制帧"。**
+
+线上实际有三类帧，判据是**它有没有 Journal 位置**，而不是它是不是控制帧：
+
+| 类别 | 例子 | `sequence` | 入 EventJournal | 参与 replay | 推进客户端位置 | 计入 Gap |
+| --- | --- | --- | --- | --- | --- | --- |
+| ① 连接私有控制帧 | `Welcome`、`Error`、`Pong`、`Ack`、`GoingAway`、`ReplayComplete` | `0` | 否 | 否 | 否 | 否 |
+| ② 非 Journal 数据帧 | `Subscribe` 之后补发的 `Health` 快照 | `0` | **否** | **否** | **否** | **否** |
+| ③ Journal 事件帧 | `log`、`health`（总线发布）、`lifecycle`、`marketTick` 等 | `>= 1` | 是 | 是 | 是 | 是 |
+
+第 ② 类是本轮澄清的重点：它**携带业务数据**（一个当次连接专属的健康快照），不是控制帧，
+但它同样不占序号。理由是它只对当次连接有意义——若入 Journal，任何一个客户端订阅都会
+给全局序号表凭空加一条，别的客户端重放时就会看到一条从未发生的事件。
+
+它因此具备了 ① 的全部序号性质，但不具备 ① 的语义（它不是连接管理信号，客户端不应据此
+判断会话状态）。把两类混为一谈会导出错误结论，例如"收到 sequence = 0 的帧就说明握手/关闭
+正在发生"。
+
+**当前实现（`session.rs`）**：在 `Subscribe` 的 `Ack` 之后立刻发送这一帧，注释为"让频道在
+下一个总线周期之前就可观测"。它取 `SEQUENCE_CONTROL`。
+
+**仍未复核的一点**：是否要保留这一帧。可选做法是让 Health 频道真正周期发布后删掉它，
+或把它并入 `Welcome`（都要改 Proto，属后续阶段）。本轮**保持当前行为，不改协议**，
+只把分类写清——这正是 S-02 与 S-03 断言能够成立的前提。
+
 
 `sequence = 0` 是一个**对外可见的行为变更**：v2.0 之前 `Welcome.sequence` 是正整数，v3.x 起为 0。因此必须逐类说明旧客户端会怎样。
 
@@ -837,7 +853,7 @@ J-4 裁决：**Fail Closed**。细则分两端。
 | # | 目标 | 层级 | 覆盖 | 断言 | 阶段 | 门禁 |
 | --- | --- | --- | --- | --- | --- | --- |
 | S-01 | 记录帧序号稠密且 +1 | unit + integration | **E** | 相邻保留条目 `seq` 差恰为 1，含跨淘汰场景 | M3.4 | **是** |
-| S-02 | 六类控制帧 `sequence == 0` | integration + web | **M**（四类已覆盖） | `Welcome`/`Ack`/`Pong`/`GoingAway` 已验证为 0；**`Error` 未覆盖**（只在协议不兼容分支出现，缺一个用例）；`ReplayComplete` 待 D-13-B | M3.4 | **是** |
+| S-02 | 六类控制帧 `sequence == 0` | integration + web | **M**（五类已覆盖） | `Welcome`/`Ack`/`Pong`/`GoingAway`/`Error` 已验证为 0；`ReplayComplete` 待 D-13-B | M3.4 | **是** |
 | S-03 | 控制帧不推进客户端位置 | web | **E** | `lastSequence` 在只收到控制帧后保持不变 | M3.4 | **是** |
 | S-04 | 并发 push 无重复号 | unit + integration | **E** | N 个并发发布后集合大小 == 条目数，且连续 | M3.4 | 否 |
 | S-05 | 无第二个取号入口 | 编译探针 | **E** | 调用 `journal.reserve()` 必须编译失败（E0599），而非 `grep` 命中 | M3.4 | **是** |
@@ -846,9 +862,11 @@ J-4 裁决：**Fail Closed**。细则分两端。
 > `reserve()` 与 `record()` 已从 `EventJournal` / `SharedJournal` 删除，正序号只有一个来源 `push()`；
 > `SEQUENCE_CONTROL = 0` 定义在 `crates/engine-server/src/ws/hub.rs`；
 > `S-05` 的证据是一次真实的编译失败（`no method named reserve found`），不是源码扫描。
-> `S-02` 只覆盖**四类**：`Welcome`/`Ack`/`Pong`/`GoingAway`。
-> `Error` 同样走 `SEQUENCE_CONTROL`，但它只在“协议不兼容”分支发送，现有测试没有经过该分支，故**不声称覆盖**；
-> 第六类 `ReplayComplete` 属 D-13-B，同样不声称覆盖。
+> `S-02` 覆盖**五类**：`Welcome`/`Ack`/`Pong`/`GoingAway`（`push_channel.rs` 的
+> `s02_control_frames_carry_no_stream_position`）与 `Error`（同文件的
+> `s02b_an_incompatible_protocol_ends_with_a_sequence_free_error`，用 `Hello.protocol.major = 2`
+> 构造协议不兼容分支）。
+> 第六类 `ReplayComplete` 属 D-13-B，**仍不声称覆盖**。
 
 ### 10.2 ReplayComplete（R）
 

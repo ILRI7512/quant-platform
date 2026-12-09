@@ -198,6 +198,24 @@ export function logFrame(sequence: number, message: string): ServerMessage {
   });
 }
 
+/** Builds a `ServerMessage` carrying `ErrorDetail`. */
+export function errorFrame(sequence: number, code: number, message: string): ServerMessage {
+  return create(ServerMessageSchema, {
+    sequence: BigInt(sequence),
+    requestId: "",
+    body: {
+      case: "error",
+      value: {
+        $typeName: "quant.v1.common.ErrorDetail",
+        code,
+        message,
+        requestId: "",
+        metadata: {},
+      },
+    },
+  });
+}
+
 /** Builds a `ServerMessage` carrying `GoingAway`. */
 export function goingAwayFrame(sequence: number, retryAfterMs: number): ServerMessage {
   return create(ServerMessageSchema, {

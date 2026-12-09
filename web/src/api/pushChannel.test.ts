@@ -10,6 +10,7 @@ import { PushChannel } from "./pushChannel";
 import {
   FakeClock,
   SocketFactory,
+  errorFrame,
   goingAwayFrame,
   logFrame,
   welcomeFrame,
@@ -163,6 +164,23 @@ describe("PushChannel sequence model", () => {
       throw new Error("expected Hello");
     }
     expect(hello.body.value.resumeAfter).toBe(1n);
+  });
+
+  it("does not advance its position for an Error frame", () => {
+    const { channel, factory } = harness();
+    channel.connect();
+    factory.latest.open();
+
+    factory.latest.deliver(welcomeFrame({ sequence: 0, epoch: "epoch-b" }));
+    factory.latest.deliver(logFrame(1, "recorded"));
+    expect(channel.sequence).toBe(1n);
+
+    // S-02: the `Error` that ends an incompatible-protocol session is a control
+    // frame a healthy session never sees. It is the last frame before the
+    // server closes, so it must not be read as a consumed position -- a client
+    // that counted it would resume past a frame it never applied.
+    factory.latest.deliver(errorFrame(0, 3, "protocol 2.0 is not compatible with 1.0"));
+    expect(channel.sequence).toBe(1n);
   });
 });
 

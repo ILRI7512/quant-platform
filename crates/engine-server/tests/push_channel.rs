@@ -380,6 +380,82 @@ async fn s02_control_frames_carry_no_stream_position() {
     );
 }
 
+/// S-02: the `Error` that ends an incompatible-protocol session is
+/// connection-private too.
+///
+/// This is the one control frame that cannot be reached from a healthy
+/// session: it only exists on the `Hello`-refused path. It therefore needs its
+/// own connection rather than reusing `handshake`.
+#[tokio::test]
+async fn s02b_an_incompatible_protocol_ends_with_a_sequence_free_error() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+
+    send(
+        &mut socket,
+        pb_events::ClientMessage {
+            request_id: "hello-s02b".to_owned(),
+            body: Some(pb_events::client_message::Body::Hello(pb_events::Hello {
+                // One major ahead: the server refuses the session but still
+                // says which revision it speaks.
+                protocol: Some(pb_common::ProtocolVersion { major: 2, minor: 0 }),
+                client: "integration-test/1.0".to_owned(),
+                subscribe: vec![pb_events::Channel::Log as i32],
+                resume_after: 0,
+                epoch: String::new(),
+            })),
+        },
+    )
+    .await;
+
+    let welcome = next_binary(&mut socket)
+        .await
+        .expect("a Welcome is still required on the refusal path");
+    assert!(
+        matches!(
+            welcome.body,
+            Some(pb_events::server_message::Body::Welcome(_))
+        ),
+        "the first frame must be a Welcome, got {:?}",
+        welcome.body
+    );
+    assert_eq!(welcome.sequence, 0, "Welcome is connection-private");
+
+    let error = next_binary(&mut socket)
+        .await
+        .expect("an Error frame must follow the Welcome");
+    match &error.body {
+        Some(pb_events::server_message::Body::Error(detail)) => {
+            assert_eq!(detail.code, 3, "a protocol violation is code 3");
+            assert!(
+                detail.message.contains("not compatible"),
+                "the reason must be readable, got {:?}",
+                detail.message
+            );
+        }
+        other => panic!("expected an Error frame, got {other:?}"),
+    }
+    assert_eq!(
+        error.sequence, 0,
+        "an Error frame is connection-private and must not consume a sequence"
+    );
+
+    // The refusal ends the session. Only a rejected `Hello` gets a `GoingAway`;
+    // this path closes the socket right after the `Error`, so the tail read may
+    // surface a clean close or an abrupt reset. Either is acceptable here —
+    // what must not happen is another *application* frame, because anything
+    // after the refusal would be a frame the client can no longer act on.
+    // A close frame, a transport reset, or an ended stream all mean the same
+    // thing to the client: the session is over.
+    if let Ok(Some(Ok(WsMessage::Binary(bytes)))) =
+        tokio::time::timeout(Duration::from_secs(5), socket.next()).await
+    {
+        let unexpected = <pb_events::ServerMessage as Message>::decode(&bytes[..])
+            .expect("every frame must decode");
+        panic!("nothing may follow the Error, got {:?}", unexpected.body);
+    }
+}
+
 #[tokio::test]
 async fn a_published_event_reaches_a_subscribed_client() {
     let engine = TestEngine::start().await;

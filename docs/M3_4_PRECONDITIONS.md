@@ -128,12 +128,18 @@ D-13-A 已实现并有测试，但**只覆盖 `S-01`…`S-05` 这五项**；矩�
 | S-01 | `s01_consecutive_pushes_never_leave_a_hole` | 同上 | ✅ |
 | S-01 | `s01_an_empty_journal_reports_first_available_after_last` | 同上 | ✅ |
 | S-01 | `s01_control_frames_are_outside_the_sequence_space` | 同上 | ✅ |
-| S-02 | `s02_control_frames_carry_no_stream_position` | `crates/engine-server/tests/push_channel.rs` | ✅ **四类**（`Welcome`/`Ack`/`Pong`/`GoingAway`）；`Error` 未覆盖、`ReplayComplete` 属 D-13-B |
-| S-03 | `does not advance its position for connection-private control frames` | `web/src/api/pushChannel.test.ts` | ✅ |
+| S-02 | `s02_control_frames_carry_no_stream_position`、`s02b_an_incompatible_protocol_ends_with_a_sequence_free_error` | `crates/engine-server/tests/push_channel.rs` | ✅ **五类**（`Welcome`/`Ack`/`Pong`/`GoingAway`/`Error`）；`ReplayComplete` 属 D-13-B，未声称 |
+| S-03 | `does not advance its position for connection-private control frames`、`does not advance its position for an Error frame` | `web/src/api/pushChannel.test.ts` | ✅ |
 | S-04 | `s04_concurrent_pushes_never_repeat_or_regress` | `crates/engine-server/src/ws/hub.rs` | ✅ |
 | S-05 | 删除 `reserve()`/`record()` 后调用点编译失败（E0599） | 编译器 | ✅（已实测后恢复删除状态） |
 | Fresh 短路面 | `f02_eviction_does_not_resync_a_fresh_client` | 同上 | ✅ |
 | `history_complete` | `f01_a_fresh_client_within_retention_has_complete_history`、`a_position_that_is_still_retained_has_complete_history` | 同上 | ✅ |
+
+> **`sequence = 0` 不等于"控制帧"**：它只表示"这帧不携带 Journal 序号"。线上有三类帧——
+> ① 连接私有控制帧、② 非 Journal 数据帧（`Subscribe` 后补发的 `Health` 快照）、③ 正序号 Journal 事件帧。
+> 只有 ③ 入 Journal、可重放、推进客户端位置、计入 Gap。分类表见
+> [`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md) §9.7.0。S-02/S-03 的断言以"有无 Journal 位置"
+> 为判据，因此对 ② 同样成立。
 
 **这 5 项之外仍然没有运行任何测试。** 其余 35 项在协议文档里是设计矩阵，没有实现。
 
