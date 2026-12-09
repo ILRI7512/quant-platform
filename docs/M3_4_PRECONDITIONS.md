@@ -45,7 +45,18 @@
 | 位置 | `proto/quant/v1/events.proto`、`session.rs`、`hub.rs` |
 | 验收 | R-01…R-06 全绿；**G-07**（重放期间广播溢出，本轮新增，矩阵尚无） |
 | 风险 | 若 `through` 与快照不同锁，会静默丢一帧 → 见 `TECHNICAL_DEBT.md` §3ter.1 |
-| 状态 | ❌ 未实现 |
+| 设计 | ✅ **设计完成**（2026-12-09，基线 `c087c34`）→ [`D13_B_REPLAY_COMPLETE_DESIGN.md`](D13_B_REPLAY_COMPLETE_DESIGN.md)；测试清单 → [`D13_B_TEST_MATRIX.md`](D13_B_TEST_MATRIX.md)（16 项，**0 项已执行**） |
+| 设计期发现 | `Replay` 三出口均不携带 `through`，`handshake` 只返回 `granted`——实施第 2 步必须先扩返回结构，否则只能二次读水位（漂移） |
+| 状态 | ❌ **未实现**（设计完成不等于可勾选） |
+
+**B-3 的依赖与阻塞**：
+
+| 方向 | 内容 |
+| --- | --- |
+| 依赖 | B-2（D-13-A）已 ✅ |
+| 阻塞 B-3 内部一项验收 | `R-04`（重放含 `Gap` → 不转 complete）需要 `Gap` 帧存在，**属 D-13-C**；矩阵 `RB-12` 标 🚫，D-13-B 内不构造假绿 |
+| 待裁决 | 是否允许服务端在实时循环丢弃 `sequence <= through`（设计 §4 Q9 / §7 R-01）。批准 → AUD-19 在 B-3 内关闭；不批准 → 保持 open 至 D-30，矩阵 `RB-09` 断言二选一 |
+| 被 B-3 阻塞 | B-4（`Gap` 需要 `contains_gap` 与 `through` 边界）、B-6（客户端三水位需要去重上界） |
 
 ### B-4 · D-13-C / D-13-D / D-13-E：Gap 写入、能力协商、控制帧谓词
 
