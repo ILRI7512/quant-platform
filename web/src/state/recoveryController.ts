@@ -425,17 +425,11 @@ export function canConsume(state: RecoveryState, frame: BusinessEventFrame): boo
  * business frame proves the mismatch and must fail closed: the old record is
  * isolated for diagnosis and the epoch becomes unverified.
  */
-export function guardIntegrityBinding(state: RecoveryState): RecoveryState {
-  if (state.phase !== "steady") {
-    return state;
-  }
-  const integrity = state.integrity;
-  if (integrity === null || integrity.kind === "epoch_unverified") {
-    return state;
-  }
-  if (state.observedEpoch !== null && integrity.epoch === state.observedEpoch) {
-    return state;
-  }
+function fatalIntegrityState(
+  state: RecoveryState,
+  integrity: IntegrityRecord,
+  snapshot: IntegrityRecord | null,
+): RecoveryState {
   return {
     ...state,
     phase: "fatal",
@@ -445,9 +439,42 @@ export function guardIntegrityBinding(state: RecoveryState): RecoveryState {
     pendingRecoveryTxn: false,
     freshChannels: "unverified",
     txnTicket: null,
-    integrity: unverifiedRecord("mismatch", "welcome", state.streamGen),
-    integrityDiagnosticSnapshot: integrity,
+    integrity,
+    integrityDiagnosticSnapshot: snapshot,
   };
+}
+
+export function guardIntegrityBinding(state: RecoveryState): RecoveryState {
+  if (state.phase !== "steady") {
+    return state;
+  }
+  const integrity = state.integrity;
+  // R-9: steady without a record is an implementation defect. There is no old
+  // record to preserve, so the snapshot stays null rather than inventing one.
+  if (integrity === null) {
+    return fatalIntegrityState(
+      state,
+      unverifiedRecord("mismatch", "welcome", state.streamGen),
+      null,
+    );
+  }
+  // R-3 / E-18: an unverified record can never be repaired in place. Keep the
+  // original diagnostic (and its reason) instead of rewriting it as mismatch.
+  if (integrity.kind === "epoch_unverified") {
+    return fatalIntegrityState(
+      state,
+      integrity,
+      state.integrityDiagnosticSnapshot ?? integrity,
+    );
+  }
+  if (state.observedEpoch !== null && integrity.epoch === state.observedEpoch) {
+    return state;
+  }
+  return fatalIntegrityState(
+    state,
+    unverifiedRecord("mismatch", "welcome", state.streamGen),
+    integrity,
+  );
 }
 
 export function canProbe(state: RecoveryState): boolean {

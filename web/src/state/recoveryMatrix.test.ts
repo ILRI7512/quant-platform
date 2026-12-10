@@ -315,6 +315,69 @@ describe("D33-F matrix completion", () => {
     expect(canConsume(bound, { streamGen: 7 })).toBe(true);
   });
 
+  it("D-09 fails closed when a steady controller has no integrity record", () => {
+    const state = steadyState({ integrity: null });
+
+    const guarded = guardIntegrityBinding(state);
+    expect(guarded.phase).toBe("fatal");
+    expect(guarded.transportState).toBe("closed");
+    expect(guarded.epochVerified).toBe(false);
+    expect(guarded.finalTicketVerified).toBe(false);
+    expect(guarded.pendingRecoveryTxn).toBe(false);
+    expect(guarded.freshChannels).toBe("unverified");
+    expect(guarded.txnTicket).toBeNull();
+    expect(guarded.integrity).toMatchObject({
+      kind: "epoch_unverified",
+      epoch: null,
+      reason: "mismatch",
+      gaps: [],
+      source: "welcome",
+      recordedAtStreamGen: 7,
+    });
+    // R-9: no default record and no invented old record.
+    expect(guarded.integrityDiagnosticSnapshot).toBeNull();
+    expect(guarded.observedEpoch).toBe(E1);
+    expect(guarded.streamGen).toBe(7);
+    expect(canConsume(guarded, { streamGen: 7 })).toBe(false);
+  });
+
+  it("D-09 keeps an existing epoch_unverified record when it fails closed", () => {
+    const existing = createIntegrityRecord({
+      kind: "epoch_unverified",
+      reason: "empty",
+      source: "welcome",
+      recordedAtStreamGen: 7,
+    });
+    const state = steadyState({ integrity: existing });
+
+    const guarded = guardIntegrityBinding(state);
+    expect(guarded.phase).toBe("fatal");
+    expect(guarded.transportState).toBe("closed");
+    expect(guarded.epochVerified).toBe(false);
+    expect(guarded.finalTicketVerified).toBe(false);
+    expect(guarded.pendingRecoveryTxn).toBe(false);
+    expect(guarded.freshChannels).toBe("unverified");
+    expect(guarded.txnTicket).toBeNull();
+    expect(guarded.integrity).toBe(existing);
+    expect(guarded.integrity).toMatchObject({ kind: "epoch_unverified", reason: "empty" });
+    expect(guarded.integrityDiagnosticSnapshot).toBe(existing);
+    expect(guarded.observedEpoch).toBe(E1);
+    expect(guarded.streamGen).toBe(7);
+    expect(canConsume(guarded, { streamGen: 7 })).toBe(false);
+  });
+
+  it("D-09 leaves non-steady phases untouched", () => {
+    const idle = createRecoveryState();
+    expect(guardIntegrityBinding(idle)).toBe(idle);
+
+    const rebuilding = createRecoveryState({
+      phase: "rebuilding",
+      transportState: "closed",
+      integrity: null,
+    });
+    expect(guardIntegrityBinding(rebuilding)).toBe(rebuilding);
+  });
+
   it("C-10 fails closed on a Fresh Welcome without a confirmation ticket", () => {
     const state = freshConnecting({ txnTicket: null });
     const result = applyWelcomeCallback(
