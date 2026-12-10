@@ -2,13 +2,16 @@ import type { JSX, ReactNode } from "react";
 
 import { summarizeComponents, usePlatformConnection } from "./hooks/usePlatformConnection";
 import type {
+  BusinessStateRecord,
   ComponentHealth,
   HealthEvent,
   HealthStatusName,
   PushEvent,
   PushState,
+  RecoveryState,
   TransportLogEntry,
 } from "./models";
+import type { EpochChangeNotice, RecoveryFailure } from "./hooks/usePlatformConnection";
 
 /**
  * The M0 dashboard.
@@ -123,18 +126,14 @@ export function App(): JSX.Element {
               Disconnect
             </button>
           </div>
-          {view.resyncRequired ? (
-            <div className="notice notice--warn">
-              <p>
-                The server refused to resume from the previous position, so this view was
-                rebuilt from scratch. Consumption stays paused until the rebuild is
-                confirmed.
-              </p>
-              <button type="button" onClick={actions.resumeConsumption}>
-                Confirm state rebuilt
-              </button>
-            </div>
-          ) : null}
+          <RecoveryPanel
+            recovery={view.recovery}
+            failure={view.recoveryFailure}
+            epochChange={view.epochChange}
+            canConfirm={view.canConfirmRecovery}
+            onConfirm={actions.resumeConsumption}
+            onRetry={actions.retryRecovery}
+          />
           {view.historyIncomplete ? (
             <p className="notice notice--warn">
               Part of the history before this session was no longer retained; what is
@@ -185,6 +184,191 @@ function StatusPill({ status }: { status: HealthStatusName }): JSX.Element {
 /** Push channel state badge. */
 function PushBadge({ state }: { state: PushState }): JSX.Element {
   return <span className={`pill pill--${state}`}>{state}</span>;
+}
+
+/**
+ * D33-C recovery surface. It is presentational: every decision (canConfirm,
+ * phase, evidence) comes from the controller snapshot, and the only mutation
+ * is the explicit confirmation or retry callback.
+ */
+function RecoveryPanel(props: {
+  recovery: RecoveryState;
+  failure: RecoveryFailure | null;
+  epochChange: EpochChangeNotice | null;
+  canConfirm: boolean;
+  onConfirm: () => void;
+  onRetry: () => void;
+}): JSX.Element | null {
+  const { recovery, failure, epochChange, canConfirm } = props;
+  if (recovery.phase === "idle") {
+    return null;
+  }
+  if (recovery.phase === "steady") {
+    if (recovery.freshChannels !== "degraded") {
+      return null;
+    }
+    return (
+      <p className="notice notice--warn">
+        The channel is usable, but the optional LOG channel is missing. Some
+        non-essential data may be unavailable; history completeness is unchanged.
+      </p>
+    );
+  }
+
+  const reason =
+    epochChange !== null
+      ? `The client observed a different engine epoch: ${epochChange.from} → ${epochChange.to}. The saved position and business state belong to the old epoch. A different epoch string alone does not prove data loss.`
+      : recovery.businessState.kind === "unknown"
+        ? "No epoch change was observed. The client cannot prove its previous business state is usable, so it is treated conservatively and rebuilt before any authorisation."
+        : recovery.businessState.kind === "stale"
+          ? "No epoch change was observed. The previous business state cannot be proven usable for the current epoch, so it has been isolated and is being rebuilt. This is not by itself evidence that the engine was replaced."
+          : "No epoch change was observed. The client is rebuilding recovery state before it can ask for authorisation. This is not a recovery yet.";
+
+  return (
+    <div className="notice notice--warn" role="status">
+      {recovery.phase === "rebuilding" ? (
+        <>
+          <p>
+            <strong>Rebuilding local state.</strong> {reason}
+          </p>
+          <p>
+            Collecting rebuild evidence (E1–E5). Consumption is paused; this is not a
+            recovery yet.
+          </p>
+          <RecoverySummary recovery={recovery} />
+        </>
+      ) : null}
+
+      {recovery.phase === "rebuildFailed" ? (
+        <>
+          <p>
+            <strong>The rebuild did not complete.</strong>
+          </p>
+          <p>
+            {failure === null
+              ? "The rebuild stopped before its evidence was complete."
+              : failure.detail}
+          </p>
+          <p>
+            Nothing is retried automatically. Consumption remains paused until you
+            explicitly retry. A retry starts a new attempt in the same batch and
+            discards the previous attempt's evidence.
+          </p>
+          <RecoverySummary recovery={recovery} />
+          <button type="button" onClick={props.onRetry}>
+            Retry rebuild
+          </button>
+        </>
+      ) : null}
+
+      {recovery.phase === "awaitingConfirmation" ? (
+        <>
+          <p>
+            <strong>Local business state rebuilt — waiting for your authorisation.</strong>
+          </p>
+          <p>Rebuild evidence E1–E5 is complete for this transaction.</p>
+          <p>{reason}</p>
+          <RecoverySummary recovery={recovery} />
+          <p>
+            Confirming authorises one Fresh connection. It does not mean the Fresh
+            channel is already valid, that the epoch changed, or that history is
+            complete.
+          </p>
+          <p>
+            The Fresh channel remains unverified until its handshake is validated.
+            Consumption stays paused, and the app is not recovered before that.
+          </p>
+          <button type="button" onClick={props.onConfirm} disabled={!canConfirm}>
+            Authorise Fresh connection
+          </button>
+        </>
+      ) : null}
+
+      {recovery.phase === "freshConnecting" ? (
+        <>
+          <p>
+            <strong>A Fresh connection has been authorised and is in progress.</strong>
+          </p>
+          <p>
+            The Fresh channel is still unverified. Consumption remains paused until the
+            handshake is validated; the app is not recovered yet.
+          </p>
+          <RecoverySummary recovery={recovery} />
+        </>
+      ) : null}
+
+      {recovery.phase === "fatal" ? (
+        <>
+          <p>
+            <strong>Recovery stopped in a fatal state.</strong> Consumption is not
+            available and will not be confirmed automatically.
+          </p>
+          {recovery.integrity !== null && recovery.integrity.kind === "epoch_unverified" ? (
+            <p>
+              The epoch could not be established ({recovery.integrity.reason}); the client
+              cannot tell which business state is safe to use.
+            </p>
+          ) : null}
+          <RecoverySummary recovery={recovery} />
+        </>
+      ) : null}
+
+      {recovery.phase === "stopped" ? (
+        <>
+          <p>
+            <strong>Recovery is stopped.</strong> Consumption is closed and the retained
+            business state is preserved; stopping does not prove there is none.
+          </p>
+          <RecoverySummary recovery={recovery} />
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+/** The facts every recovery surface shares. */
+function RecoverySummary({ recovery }: { recovery: RecoveryState }): JSX.Element {
+  return (
+    <dl className="kv">
+      <dt>Business state</dt>
+      <dd>{describeBusinessState(recovery.businessState)}</dd>
+      <dt>Transaction</dt>
+      <dd>
+        batch {recovery.batch}, attempt {recovery.attempt}, stream generation{" "}
+        {recovery.streamGen}
+      </dd>
+      <dt>Fresh channel</dt>
+      <dd>{describeFreshChannels(recovery.freshChannels)}</dd>
+    </dl>
+  );
+}
+
+/** Describes the four-valued business state without claiming more than it proves. */
+function describeBusinessState(record: BusinessStateRecord): string {
+  switch (record.kind) {
+    case "none":
+      return `None — proven locally (${record.proof ?? "N-1"}).`;
+    case "valid":
+      return `Valid for epoch ${record.epoch ?? "unknown"}.`;
+    case "stale":
+      return `Stale — it belonged to epoch ${record.epoch ?? "unknown"} and is isolated from the current epoch.`;
+    case "unknown":
+      return "Unknown — the client cannot prove it is usable, so it is treated conservatively.";
+  }
+}
+
+/** Describes the Fresh-channel state; only the handshake can validate it. */
+function describeFreshChannels(state: RecoveryState["freshChannels"]): string {
+  switch (state) {
+    case "unverified":
+      return "Unverified — no validated Fresh handshake yet.";
+    case "verified":
+      return "Verified.";
+    case "degraded":
+      return "Degraded — the required channels are present, but the optional LOG channel is missing.";
+    case "missingRequired":
+      return "Missing a required channel.";
+  }
 }
 
 /** One-line component tally. */

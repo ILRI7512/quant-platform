@@ -266,6 +266,18 @@ const NO_BUSINESS_STATE: BusinessStateRecord = {
   proof: "N-1",
 };
 
+/**
+ * N-1 is the only local proof that no business state exists. A zero cursor
+ * is not proof, so a bare kind:none record without the N-1 marker still rebuilds.
+ */
+function hasProvenNoBusinessState(state: RecoveryState): boolean {
+  return (
+    state.businessState.kind === "none" &&
+    state.businessState.source === "none" &&
+    state.businessState.proof === "N-1"
+  );
+}
+
 /** Build a controller snapshot; callers may supply a history-bearing fixture. */
 export function createRecoveryState(overrides: Partial<RecoveryState> = {}): RecoveryState {
   const base: RecoveryState = {
@@ -437,7 +449,7 @@ export function applyInitialWelcome(state: RecoveryState, welcome: WelcomeObserv
     };
   }
 
-  if (welcome.resumeAfter === 0n && state.businessState.kind === "none") {
+  if (welcome.resumeAfter === 0n && hasProvenNoBusinessState(state)) {
     return {
       ...state,
       phase: "steady",
@@ -958,9 +970,35 @@ export function beginRecovery(state: RecoveryState): RecoveryState {
   return enterRebuilding(state, state.streamGen, epoch, state.batch + 1);
 }
 
+/**
+ * E1/E3/E4/E5: the structural evidence a rebuild must hold before the user is
+ * asked to confirm. E2 (the unary probe) is supplied by the caller through
+ * applyProbeOutcome; it cannot be inferred from any field in the snapshot.
+ *
+ * E1: the observed epoch was recorded by the current Welcome on this stream.
+ * E3: the previous business state is no longer valid, so the local rebuild has
+ *     isolated it instead of silently reusing it for the new epoch.
+ * E4: exactly this transaction is pending and no Fresh ticket exists yet.
+ * E5: the callback belongs to the current stream, and no old Fresh ticket or
+ *     final-ticket mark survives.
+ */
+export function hasRecoveryEvidence(state: RecoveryState, fence: TransactionFence): boolean {
+  return (
+    state.phase === "rebuilding" &&
+    isCurrentCallback(state, fence) &&
+    state.observedEpoch !== null &&
+    state.epochVerified &&
+    state.businessState.kind !== "valid" &&
+    state.pendingRecoveryTxn &&
+    state.txnTicket === null &&
+    !state.finalTicketVerified &&
+    state.freshChannels === "unverified"
+  );
+}
+
 /** T7: all pre-confirmation evidence is frozen. */
 export function completeRecoveryEvidence(state: RecoveryState, fence: TransactionFence): RecoveryState {
-  if (state.phase !== "rebuilding" || !isCurrentCallback(state, fence)) {
+  if (!hasRecoveryEvidence(state, fence)) {
     return state;
   }
   return {
@@ -969,6 +1007,47 @@ export function completeRecoveryEvidence(state: RecoveryState, fence: Transactio
     finalTicketVerified: false,
     pendingRecoveryTxn: true,
     freshChannels: "unverified",
+  };
+}
+
+/** The three outcomes of the unary probe; only success can freeze evidence. */
+export type ProbeOutcome = "success" | "failure" | "timeout";
+
+/**
+ * T7/T8: the unary probe is evidence, never authorisation. A current success
+ * freezes the transaction at awaitingConfirmation; a current failure or
+ * timeout records rebuildFailed without retrying by itself.
+ */
+export function applyProbeOutcome(
+  state: RecoveryState,
+  fence: TransactionFence,
+  outcome: ProbeOutcome,
+): RecoveryState {
+  if (state.phase !== "rebuilding" || !isCurrentCallback(state, fence)) {
+    return state;
+  }
+  if (outcome === "success") {
+    return completeRecoveryEvidence(state, fence);
+  }
+  return failRebuildEvidence(state, fence);
+}
+
+/**
+ * T8: a rebuild that cannot complete its evidence fails closed. It keeps the
+ * batch and attempt so an explicit retry is the only way to start again.
+ */
+export function failRebuildEvidence(state: RecoveryState, fence: TransactionFence): RecoveryState {
+  if (state.phase !== "rebuilding" || !isCurrentCallback(state, fence)) {
+    return state;
+  }
+  return {
+    ...state,
+    phase: "rebuildFailed",
+    transportState: "closed",
+    finalTicketVerified: false,
+    pendingRecoveryTxn: true,
+    freshChannels: "unverified",
+    txnTicket: null,
   };
 }
 

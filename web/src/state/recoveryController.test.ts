@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { applyFatalCallback, applyWelcomeCallback } from "../hooks/usePlatformConnection";
 import type { GapInterval, IntegrityRecord, RecoveryState, TransactionFence } from "../models";
 import {
   UINT64_MAX,
@@ -7,6 +8,7 @@ import {
   applyHistoryComplete,
   applyInitialWelcome,
   applyOrdinaryWelcome,
+  applyProbeOutcome,
   beginRecovery,
   canConfirm,
   canConsume,
@@ -16,6 +18,7 @@ import {
   confirmRecovery,
   createIntegrityRecord,
   createRecoveryState,
+  hasRecoveryEvidence,
   isCurrentCallback,
   isValidIntegrityRecord,
   normalizeGaps,
@@ -751,5 +754,355 @@ describe("recovery transitions", () => {
   it("never rebuilds without an observed epoch", () => {
     const state = createRecoveryState({ phase: "steady", transportState: "open" });
     expect(beginRecovery(state)).toBe(state);
+  });
+});
+
+
+describe("D33-C rebuild evidence, business state and confirmation (C/B/S)", () => {
+  function rebuildingState(): RecoveryState {
+    return beginRecovery(steadyState());
+  }
+
+  it("C-01 freezes E1/E3/E4/E5 evidence and waits for confirmation", () => {
+    const state = rebuildingState();
+    const fence = fenceOf(state);
+    expect(state.phase).toBe("rebuilding");
+    expect(state.businessState.kind).toBe("stale");
+    expect(hasRecoveryEvidence(state, fence)).toBe(true);
+
+    const awaiting = applyProbeOutcome(state, fence, "success");
+    expect(awaiting.phase).toBe("awaitingConfirmation");
+    expect(awaiting.batch).toBe(state.batch);
+    expect(awaiting.attempt).toBe(state.attempt);
+    expect(awaiting.gen).toBe(state.gen);
+    expect(awaiting.streamGen).toBe(state.streamGen);
+    expect(canConfirm(awaiting, fence)).toBe(true);
+    expect(canConsume(awaiting, { streamGen: awaiting.streamGen })).toBe(false);
+  });
+
+  it("C-02 probe success is evidence, never authorisation", () => {
+    const state = rebuildingState();
+    const fence = fenceOf(state);
+    expect(confirmRecovery(state, fence)).toBe(state);
+
+    const awaiting = applyProbeOutcome(state, fence, "success");
+    expect(awaiting.phase).toBe("awaitingConfirmation");
+    expect(state.phase).toBe("rebuilding");
+    expect(canConsume(awaiting, { streamGen: awaiting.streamGen })).toBe(false);
+  });
+
+  it("C-03 drops a probe result from a superseded stream", () => {
+    const state = rebuildingState();
+    const fence = fenceOf(state);
+    const stale = { ...fence, streamGen: fence.streamGen - 1 };
+    expect(applyProbeOutcome(state, stale, "success")).toBe(state);
+    expect(applyProbeOutcome(state, stale, "failure")).toBe(state);
+  });
+
+  it("C-04 drops a probe result from a superseded attempt", () => {
+    const state = rebuildingState();
+    const fence = fenceOf(state);
+    const stale = { ...fence, attempt: fence.attempt + 1 };
+    expect(applyProbeOutcome(state, stale, "success")).toBe(state);
+    expect(completeRecoveryEvidence(state, stale)).toBe(state);
+  });
+
+  it("C-05 a successful probe cannot replace missing transaction evidence", () => {
+    const state = {
+      ...rebuildingState(),
+      txnTicket: { batch: 1, attempt: 1, epoch: E1 },
+    };
+    const fence = fenceOf(state);
+    expect(applyProbeOutcome(state, fence, "success")).toBe(state);
+    expect(state.phase).toBe("rebuilding");
+  });
+
+  it("C-06 probe failure enters rebuildFailed without retrying", () => {
+    const state = rebuildingState();
+    const failed = applyProbeOutcome(state, fenceOf(state), "failure");
+    expect(failed.phase).toBe("rebuildFailed");
+    expect(failed.batch).toBe(state.batch);
+    expect(failed.attempt).toBe(state.attempt);
+    expect(failed.gen).toBe(state.gen);
+    expect(canConfirm(failed, fenceOf(failed))).toBe(false);
+    expect(canConsume(failed, { streamGen: failed.streamGen })).toBe(false);
+    expect(applyProbeOutcome(failed, fenceOf(failed), "success")).toBe(failed);
+  });
+
+  it("C-07 probe timeout enters rebuildFailed without retrying", () => {
+    const state = rebuildingState();
+    const failed = applyProbeOutcome(state, fenceOf(state), "timeout");
+    expect(failed.phase).toBe("rebuildFailed");
+    expect(failed.batch).toBe(state.batch);
+    expect(failed.attempt).toBe(state.attempt);
+    expect(canConsume(failed, { streamGen: failed.streamGen })).toBe(false);
+  });
+
+  it("C-08 retry increments attempt and invalidates the old evidence", () => {
+    const failed = applyProbeOutcome(rebuildingState(), fenceOf(rebuildingState()), "failure");
+    const oldFence = fenceOf(failed);
+    const retried = retryRecovery(failed, oldFence);
+    expect(retried.phase).toBe("rebuilding");
+    expect(retried.batch).toBe(failed.batch);
+    expect(retried.attempt).toBe(failed.attempt + 1);
+    expect(retried.gen).toBe(failed.gen);
+    expect(canConsume(retried, { streamGen: retried.streamGen })).toBe(false);
+    expect(applyProbeOutcome(retried, oldFence, "success")).toBe(retried);
+
+    const fresh = applyProbeOutcome(retried, fenceOf(retried), "success");
+    expect(fresh.phase).toBe("awaitingConfirmation");
+    expect(fresh.attempt).toBe(retried.attempt);
+  });
+
+  it("C-09 confirmation opens freshConnecting, never steady", () => {
+    const state = rebuildingState();
+    const awaiting = applyProbeOutcome(state, fenceOf(state), "success");
+    const fresh = confirmRecovery(awaiting, fenceOf(awaiting));
+    expect(fresh.phase).toBe("freshConnecting");
+    expect(fresh.gen).toBe(awaiting.gen);
+    expect(fresh.batch).toBe(awaiting.batch);
+    expect(fresh.attempt).toBe(awaiting.attempt);
+    expect(fresh.freshChannels).toBe("unverified");
+    expect(canConsume(fresh, { streamGen: fresh.streamGen })).toBe(false);
+    if (fresh.txnTicket === null) {
+      throw new Error("confirmation must freeze a ticket");
+    }
+    expect(fresh.txnTicket).toEqual({ batch: fresh.batch, attempt: fresh.attempt, epoch: E1 });
+    expect(canOpenFresh(fresh, fresh.txnTicket)).toBe(true);
+  });
+
+  it("C-20 confirmation is one explicit action with no second prompt", () => {
+    const state = rebuildingState();
+    const awaiting = applyProbeOutcome(state, fenceOf(state), "success");
+    expect(awaiting.phase).toBe("awaitingConfirmation");
+    expect(confirmRecovery(rebuildingState(), fenceOf(rebuildingState()))).not.toMatchObject({
+      phase: "freshConnecting",
+    });
+
+    const fresh = confirmRecovery(awaiting, fenceOf(awaiting));
+    expect(fresh.phase).toBe("freshConnecting");
+    expect(confirmRecovery(fresh, fenceOf(fresh))).toBe(fresh);
+    expect(canConsume(fresh, { streamGen: fresh.streamGen })).toBe(false);
+  });
+
+  it("E1 refuses evidence when no epoch was recorded by the current Welcome", () => {
+    const state: RecoveryState = { ...rebuildingState(), observedEpoch: null };
+    expect(hasRecoveryEvidence(state, fenceOf(state))).toBe(false);
+    expect(completeRecoveryEvidence(state, fenceOf(state))).toBe(state);
+    expect(applyProbeOutcome(state, fenceOf(state), "success")).toBe(state);
+  });
+
+  it("E3 refuses evidence while the old business state is still valid", () => {
+    const state: RecoveryState = {
+      ...rebuildingState(),
+      businessState: { kind: "valid", epoch: E1, source: "memory", since: null, proof: null },
+    };
+    expect(hasRecoveryEvidence(state, fenceOf(state))).toBe(false);
+    expect(completeRecoveryEvidence(state, fenceOf(state))).toBe(state);
+    expect(applyProbeOutcome(state, fenceOf(state), "success")).toBe(state);
+  });
+
+  it("B-01 keeps old page-memory business state out of steady when resume is zero", () => {
+    const state = applyInitialWelcome(
+      createRecoveryState({
+        businessState: { kind: "stale", epoch: E1, source: "memory", since: null, proof: null },
+      }),
+      welcome(),
+    );
+    expect(state.phase).toBe("rebuilding");
+    expect(state.batch).toBe(1);
+    expect(state.attempt).toBe(1);
+    expect(state.businessState.kind).toBe("stale");
+    expect(canConsume(state, { streamGen: 1 })).toBe(false);
+  });
+
+  it("B-02 proves no business state locally and enters steady on a first connection", () => {
+    const state = applyInitialWelcome(createRecoveryState(), welcome());
+    expect(state.phase).toBe("steady");
+    expect(state.businessState).toMatchObject({ kind: "valid", epoch: E1 });
+    expect(state.batch).toBe(0);
+    expect(state.attempt).toBe(0);
+    expect(state.gen).toBe(0);
+    expect(canConsume(state, { streamGen: 1 })).toBe(true);
+  });
+
+  it("B-03 invalidates valid business state when the epoch changes", () => {
+    const state = applyOrdinaryWelcome(
+      steadyState(),
+      welcome({ streamGen: 8, epoch: E2, resumeAfter: 42n }),
+    );
+    expect(state.phase).toBe("rebuilding");
+    expect(state.observedEpoch).toBe(E2);
+    expect(state.businessState).toMatchObject({ kind: "stale", epoch: E1 });
+    expect(state.batch).toBe(1);
+    expect(state.attempt).toBe(1);
+    expect(state.gen).toBe(0);
+    expect(canConsume(state, { streamGen: 8 })).toBe(false);
+  });
+
+  it("B-04 treats an unknown business state as untrusted, not as empty", () => {
+    const state = applyInitialWelcome(
+      createRecoveryState({
+        businessState: { kind: "unknown", epoch: null, source: "memory", since: null, proof: null },
+      }),
+      welcome(),
+    );
+    expect(state.phase).toBe("rebuilding");
+    expect(state.businessState.kind).toBe("unknown");
+    expect(state.batch).toBe(1);
+    expect(state.attempt).toBe(1);
+    expect(canConsume(state, { streamGen: 1 })).toBe(false);
+  });
+
+  it("B-05 turns valid business state stale when a same-epoch position is refused", () => {
+    const state = applyOrdinaryWelcome(
+      steadyState(),
+      welcome({ streamGen: 8, resumeAfter: 42n, resyncRequired: true }),
+    );
+    expect(state.phase).toBe("rebuilding");
+    expect(state.businessState).toMatchObject({ kind: "stale", epoch: E1 });
+    expect(state.batch).toBe(1);
+    expect(state.attempt).toBe(1);
+    expect(canConsume(state, { streamGen: 8 })).toBe(false);
+  });
+
+  it("S4a does not treat resume_after=0 as proof that business state is empty", () => {
+    const state = applyInitialWelcome(
+      createRecoveryState({
+        businessState: { kind: "valid", epoch: E1, source: "memory", since: null, proof: null },
+      }),
+      welcome({ resumeAfter: 0n }),
+    );
+    expect(state.phase).toBe("rebuilding");
+    expect(state.businessState.kind).toBe("stale");
+    expect(state.batch).toBe(1);
+    expect(canConsume(state, { streamGen: 1 })).toBe(false);
+  });
+
+  it("S4b enters steady only when no business state is proven", () => {
+    const state = applyInitialWelcome(
+      createRecoveryState({
+        businessState: {
+          kind: "none",
+          epoch: null,
+          source: "none",
+          since: null,
+          proof: "N-1",
+        },
+      }),
+      welcome({ resumeAfter: 0n }),
+    );
+    expect(state.phase).toBe("steady");
+    expect(state.batch).toBe(0);
+    expect(state.attempt).toBe(0);
+    expect(canConsume(state, { streamGen: 1 })).toBe(true);
+  });
+
+  it("B-02b rejects a bare none record that lacks the N-1 proof", () => {
+    const state = applyInitialWelcome(
+      createRecoveryState({
+        businessState: {
+          kind: "none",
+          epoch: null,
+          source: "none",
+          since: null,
+          proof: null,
+        },
+      }),
+      welcome({ resumeAfter: 0n }),
+    );
+    expect(state.phase).toBe("rebuilding");
+    expect(state.batch).toBe(1);
+    expect(canConsume(state, { streamGen: 1 })).toBe(false);
+  });
+
+  it("S-01 does not migrate on an ordinary Welcome during rebuilding", () => {
+    const state = rebuildingState();
+    const fence = fenceOf(state);
+    const result = applyWelcomeCallback(
+      state,
+      welcome({ streamGen: state.streamGen, epoch: E1, resumeAfter: 0n }),
+      fence,
+    );
+    expect(result.action).toBe("dropped");
+    expect(result.accept).toBe(false);
+    expect(result.state).toBe(state);
+    expect(result.state.batch).toBe(state.batch);
+    expect(result.state.attempt).toBe(state.attempt);
+    expect(result.state.gen).toBe(state.gen);
+    expect(canConsume(result.state, { streamGen: state.streamGen })).toBe(false);
+  });
+
+  it("S-02 retries a failed rebuild inside the same batch", () => {
+    const failed = applyProbeOutcome(rebuildingState(), fenceOf(rebuildingState()), "timeout");
+    const retried = retryRecovery(failed, fenceOf(failed));
+    expect(retried.phase).toBe("rebuilding");
+    expect(retried.batch).toBe(failed.batch);
+    expect(retried.attempt).toBe(failed.attempt + 1);
+    expect(retried.gen).toBe(failed.gen);
+    expect(canConsume(retried, { streamGen: retried.streamGen })).toBe(false);
+  });
+
+  it("S-03 lets the user restart a frozen confirmation inside the same batch", () => {
+    const state = rebuildingState();
+    const awaiting = applyProbeOutcome(state, fenceOf(state), "success");
+    const retried = retryRecovery(awaiting, fenceOf(awaiting));
+    expect(retried.phase).toBe("rebuilding");
+    expect(retried.batch).toBe(awaiting.batch);
+    expect(retried.attempt).toBe(awaiting.attempt + 1);
+    expect(canConfirm(retried, fenceOf(retried))).toBe(false);
+  });
+
+  it("S-04 makes a transport fatal after the refusal bound terminal", () => {
+    const state = rebuildingState();
+    const fatal = applyFatalCallback(state, { streamGen: state.streamGen });
+    expect(fatal.phase).toBe("fatal");
+    expect(canConsume(fatal, { streamGen: fatal.streamGen })).toBe(false);
+    expect(applyFatalCallback(fatal, { streamGen: fatal.streamGen })).toBe(fatal);
+  });
+
+  it("S-05 ignores late Welcome and fatal callbacks after the user stops", () => {
+    const stopped = stopRecovery(rebuildingState());
+    const result = applyWelcomeCallback(
+      stopped,
+      welcome({ streamGen: stopped.streamGen + 1 }),
+      { ...fenceOf(stopped), streamGen: stopped.streamGen + 1 },
+    );
+    expect(result.action).toBe("dropped");
+    expect(result.state).toBe(stopped);
+    expect(applyFatalCallback(stopped, { streamGen: stopped.streamGen + 1 })).toBe(stopped);
+    expect(stopped.businessState.kind).toBe("stale");
+    expect(canConsume(stopped, { streamGen: stopped.streamGen })).toBe(false);
+  });
+
+  it("S-06 ignores late Welcome and duplicate fatal callbacks in a fatal state", () => {
+    const state = rebuildingState();
+    const fatal = applyFatalCallback(state, { streamGen: state.streamGen });
+    const result = applyWelcomeCallback(
+      fatal,
+      welcome({ streamGen: fatal.streamGen + 1 }),
+      { ...fenceOf(fatal), streamGen: fatal.streamGen + 1 },
+    );
+    expect(result.action).toBe("dropped");
+    expect(result.state).toBe(fatal);
+    expect(applyFatalCallback(fatal, { streamGen: fatal.streamGen + 1 })).toBe(fatal);
+    expect(canConsume(fatal, { streamGen: fatal.streamGen })).toBe(false);
+  });
+
+  it("S-07 keeps batch, attempt and gen fixed across a transaction-time reconnect", () => {
+    const state = rebuildingState();
+    const reopened: RecoveryState = { ...state, streamGen: state.streamGen + 1 };
+    const result = applyWelcomeCallback(
+      reopened,
+      welcome({ streamGen: reopened.streamGen, epoch: E1, resumeAfter: 0n }),
+      fenceOf(reopened),
+    );
+    expect(result.action).toBe("dropped");
+    expect(result.state).toBe(reopened);
+    expect(result.state.batch).toBe(state.batch);
+    expect(result.state.attempt).toBe(state.attempt);
+    expect(result.state.gen).toBe(state.gen);
+    expect(result.state.businessState.kind).toBe("stale");
+    expect(canConsume(result.state, { streamGen: reopened.streamGen })).toBe(false);
   });
 });
