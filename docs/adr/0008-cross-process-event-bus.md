@@ -32,7 +32,9 @@ The pump is also the sequence authority. It is the single writer of the replay
 journal by design (`crates/engine-server/src/ws/pump.rs:1-15`): one published
 event becomes one sequence and one entry, and the sequence ring and its epoch
 both live in `crates/engine-server/src/ws/hub.rs` (`DEFAULT_JOURNAL_CAPACITY`
-`:21`, `new_epoch` `:34`). No bus option may take that away, because
+`:21`, `new_epoch` `:53`). ADR-0017 later changed epoch construction from
+`pid + nanos + seq` to an operating-system random source, but its scope is still
+this process only. No bus option may take that away, because
 `docs/adr/0007-epoch-required-for-resume.md` already makes the position
 meaningless without its epoch.
 
@@ -118,7 +120,7 @@ follow-up's acceptance bar, and the follow-up is where it must be demonstrated.
    retry belong to a future adapter crate that depends on `engine-api`; the
    dependency never points the other way (`ARCHITECTURE.md:113-117`).
 5. **Sequencing stays with the journal.** The bus trait carries no sequence, no
-   epoch, no replay and no acknowledgement. Those live in `ws/hub.rs:21,34` and
+   epoch, no replay and no acknowledgement. Those live in `ws/hub.rs:21,53` and
    remain governed by ADR-0007. A cross-process consumer that needs a position
    asks the journal, not the bus.
 
@@ -238,5 +240,5 @@ grants no permission to implement anything.
 | --- | --- |
 | **A — in-process only** | Cheapest today, records nothing. The second process defines the contract under deadline; D-04 predicts that rewrite (`docs/M2_TECHNICAL_DEBT_AUDIT.md:153-155`) |
 | **B — cross-process first** | A listener, a serialization version and a new dependency become mandatory on every install, desktop included (R-5, `:294`) |
-| Trait carrying sequence and replay | Duplicates the journal's authority (`ws/hub.rs:21,34`) — two sources of truth for a position ADR-0007 ties to its epoch |
+| Trait carrying sequence and replay | Duplicates the journal's authority (`ws/hub.rs:21,53`) — two sources of truth for a position ADR-0007 ties to its epoch |
 | Serialize `EngineEvent` now | Invents a version-compatibility contract with no consumer — the mistake ADR-0005 rejects for the schema |

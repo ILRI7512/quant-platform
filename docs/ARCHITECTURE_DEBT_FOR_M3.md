@@ -177,18 +177,17 @@ back-reference, and closing D-07 must close D-19 or say why not.
 
 ### D-15 — No injectable clock
 
-- **Where**: seven production call sites read ambient time, tabulated at
-  `docs/adr/0012-injectable-clock.md:14-20` —
+- **Where**: six production call sites read ambient time, tabulated at
+  `docs/adr/0012-injectable-clock.md:14-19` —
   `crates/engine-api/src/context.rs:136` (uptime, `OnceLock<Instant>`),
   `crates/engine-api/src/context.rs:148` (audit `SystemTime`),
   `crates/engine-api/src/usecases/mod.rs:106` (latency),
   `crates/engine-server/src/grpc/service.rs:452` (request timestamp),
-  `crates/engine-server/src/ws/hub.rs:35` (epoch derivation),
   `crates/engine-server/src/ws/session.rs:136` (ping),
   `crates/engine-server/src/ws/session.rs:137,145,166,170,251` (idle /
-  last-seen).
-- **Impact**: the epoch is derived from wall time plus pid, so it cannot be
-  reproduced; a test cannot assert on timestamps; a worker replaying a session
+  last-seen). Epoch construction is no longer a clock site: ADR-0017 switched it
+  to an operating-system random source.
+- **Impact**: a test cannot assert on timestamps; a worker replaying a session
   cannot be given the same clock twice.
 - **For M3**: ADR-0010 puts a worker's run in another process with a result
   artefact. Reproducing a run requires the same clock, and the artefact cannot

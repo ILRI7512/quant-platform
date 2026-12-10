@@ -223,11 +223,12 @@ currently does not cover this.
 ### 7.2 C-2 — no time authority, so no reproducible replay
 
 There is no `Clock` trait anywhere in the workspace. Production code reads the
-ambient clock in seven places: `crates/engine-api/src/context.rs:136` (uptime) and
+ambient clock in six places: `crates/engine-api/src/context.rs:136` (uptime) and
 `:148` (audit timestamp), `crates/engine-api/src/usecases/mod.rs:106` (latency),
-`crates/engine-server/src/grpc/service.rs:452` (request timestamp),
-`crates/engine-server/src/ws/hub.rs:35` (epoch construction), and
+`crates/engine-server/src/grpc/service.rs:452` (request timestamp), and
 `crates/engine-server/src/ws/session.rs:136,137,145,166,170,251` (ping/idle).
+Epoch construction is no longer one of them: ADR-0017 switched the epoch to an
+operating-system random source.
 
 Test files also read `Instant::now()`, which is correct and out of scope — a test
 waiting on a condition should use real time.

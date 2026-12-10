@@ -167,8 +167,10 @@ The pump is a **single writer** by design, and that design is load-bearing:
 
 The sequence ring and its epoch live beside it in
 `crates/engine-server/src/ws/hub.rs` (`DEFAULT_JOURNAL_CAPACITY = 512` at `:21`,
-`new_epoch` at `:34`), and `docs/adr/0007-epoch-required-for-resume.md` makes a
-position meaningless without that epoch.
+`new_epoch` at `:53`), and `docs/adr/0007-epoch-required-for-resume.md` makes a
+position meaningless without that epoch. ADR-0017 later replaced the old
+`pid + nanos + seq` derivation with an operating-system random source; the
+process-local meaning is unchanged.
 
 So the coupling is real but *narrow*: one consumer, two producer kinds, and a
 single-writer discipline that any cross-process option has to preserve rather
@@ -278,7 +280,7 @@ health — cannot. Four gaps, in dependency order:
 | 1 | Transport | The engine serves gRPC but never dials a peer, and there is no plugin endpoint contract. `docs/PLUGIN_SPEC.md` says the *plugin* binds (`:177`) and a supervisor dials (`:91-96`), and no such supervisor exists. Generated clients do exist (`crates/proto-gen/build.rs:44`), but only tests construct one | `crates/engine-server/src/grpc/service.rs:191` (server impl); `crates/engine-server/tests/protocol_compat.rs:20` (only client construction) |
 | 2 | Identity | No credential on any RPC or on the WS handshake; `Origin` is the only check | `crates/engine-server/src/ws/mod.rs:151`, debt D-02 |
 | 3 | Event participation | Only one consumer is possible by construction — the single-writer pump; a second subscriber would need its own sequence discipline or a defined non-journaling role | `crates/engine-server/src/ws/pump.rs:1-15` |
-| 4 | Time | No injectable clock; seven call sites read the ambient clock, including the epoch derivation | `docs/adr/0012-injectable-clock.md:14-20` |
+| 4 | Time | No injectable clock; six call sites read the ambient clock (epoch construction moved to ADR-0017) | `docs/adr/0012-injectable-clock.md:14-19` |
 
 None of the four requires rewriting a producer or a consumer. That is the
 finding this audit exists to establish.
@@ -297,7 +299,7 @@ item exists.
 | C-01 | Event bus is a concrete in-process type; no boundary for a second process | **S2** | `crates/engine-api/src/events.rs:81` | [ADR-0008](adr/0008-cross-process-event-bus.md), debt D-04 |
 | C-02 | A lagging pump loses events and the loss is invisible to a resuming client: the pump only `warn!`s, and `replay_after` then answers `UpToDate` from a journal that never contained them | **S2** | `crates/engine-server/src/ws/pump.rs:48`, `crates/engine-server/src/ws/hub.rs:207-209` | M3 debt D-13 |
 | C-03 | `EngineEvent` is a closed enum in the application layer with no serialization; any cross-process publisher must map to it through a hand-written converter | **S2** | `crates/engine-api/src/events.rs:29-36`, `crates/engine-server/src/ws/session.rs:497` | M3 debt D-14 |
-| C-04 | No injectable clock; seven production sites read ambient time, including epoch derivation | **S2** | `docs/adr/0012-injectable-clock.md:14-20` | ADR-0012 (**Proposed**), debt D-15 |
+| C-04 | No injectable clock; six production sites read ambient time (epoch construction moved to ADR-0017) | **S2** | `docs/adr/0012-injectable-clock.md:14-19` | ADR-0012 (**Proposed**), debt D-15 |
 | C-05 | Lifecycle is process-wide with no component identity | **S3** | `crates/engine-api/src/events.rs:60-65` | M3 debt D-16 (M5 blocker) |
 | C-06 | Only the WS listener can stop independently; the pump is aborted with it | **S3** | `crates/engine-server/src/server.rs:112,164` | M3 debt D-17 |
 | C-07 | Order intent / broker order / fill are conflated on the wire; no intent type, no fill-report type | **S3** | `proto/quant/v1/events.proto:97-106` | M3 debt D-18 |

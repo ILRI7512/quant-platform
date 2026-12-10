@@ -89,6 +89,17 @@ Three processes, deliberately:
   forces every request through a protocol probe that behaves differently
   behind each proxy. Two ports, two protocols, no ambiguity.
 
+### Deployment boundary
+
+The Rust core is **one process on one host, and that process is one recovery
+domain**. It binds both `127.0.0.1:50051` and `127.0.0.1:50052`; its journal and
+epoch live only in that process. Current support excludes multiple replicas,
+primary/standby, blue/green, rolling upgrades, load balancing, cross-process
+session affinity and failover. The client must not reuse a `resume_after` from a
+different Engine. This is a product constraint, not a runtime lock; any
+multi-instance or cross-process recovery requirement must be reviewed first.
+See [ADR-0017](adr/0017-local-single-instance-and-random-epoch.md).
+
 ### Why two transports at all
 
 gRPC-Web covers everything a request can express, including server streaming.
@@ -358,6 +369,8 @@ milestone must be written against a contract that already exists.
 | [0013](adr/0013-browser-credential-transport.md) | A browser presents the control-plane credential on both transports; the server never echoes it |
 | [0014](adr/0014-tls-optional-but-coupled-to-bind.md) | TLS is optional, but a non-loopback bind without it is a startup error |
 | [0015](adr/0015-worker-supervision.md) | Out-of-process workers are supervised by the engine over stdio and report through `HealthSnapshot` |
+| [0016](adr/0016-journal-sequence-model.md) | Journal frames and connection-private control frames occupy separate sequence domains |
+| [0017](adr/0017-local-single-instance-and-random-epoch.md) | One host, one Engine process, one recovery domain; epoch is 128-bit OS randomness |
 
 ADR-0006 and 0007 were accepted during M2 but never registered in this table;
 that omission is corrected above.

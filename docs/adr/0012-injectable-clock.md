@@ -6,7 +6,7 @@
 
 ## Context
 
-There is no time abstraction in the workspace. Seven production call sites read
+There is no time abstraction in the workspace. Six production call sites read
 the ambient clock directly:
 
 | File:line | Read |
@@ -15,7 +15,6 @@ the ambient clock directly:
 | `crates/engine-api/src/context.rs:148` | audit timestamp (`SystemTime`) |
 | `crates/engine-api/src/usecases/mod.rs:106` | use-case latency measurement |
 | `crates/engine-server/src/grpc/service.rs:452` | request timestamp |
-| `crates/engine-server/src/ws/hub.rs:35` | epoch construction (`pid + nanos + seq`) |
 | `crates/engine-server/src/ws/session.rs:136` | ping schedule |
 | `crates/engine-server/src/ws/session.rs:137,145,166,170,251` | idle / last-seen tracking |
 
@@ -23,12 +22,15 @@ Test files under `crates/engine-server/tests/` also read `Instant::now()`, but
 those are deadline helpers inside test bodies and are correctly excluded from the
 trait requirement — a test waiting for a condition should use real time.
 
-Note: an earlier audit listed this as six sites with `service.rs:54` and
-`context.rs:148` as the `Instant` read. The table above is the verified list as of
-this date; the difference does not change the decision.
+Note: an earlier audit listed six sites with `service.rs:54` and `context.rs:148`
+as the `Instant` read. The table above is the verified list as of this date; the
+difference does not change the decision. The table previously included epoch
+construction at `crates/engine-server/src/ws/hub.rs`; ADR-0017 (2026-12-10)
+replaced that clock read with an operating-system random source, so it is no
+longer a clock site.
 
 For the shipped functionality this is fine — nothing needs to be replayable
-today. It becomes a blocking problem the moment backtests exist, for three
+today. It becomes a blocking problem the moment backtests exist, for two
 distinct reasons:
 
 1. **`RunSpec.config_hash` promises reproducibility.** `BACKTEST_DOMAIN_MODEL.md`
@@ -37,11 +39,12 @@ distinct reasons:
    that false.
 2. **The validation gate's G0 determinism check** re-runs a 1% sample and compares
    bytes. Same problem, enforced at a gate.
-3. **Epoch identity is derived from `nanos`.** `hub.rs:35` builds the epoch from
-   `pid + nanos + seq`, so the epoch is not a function of anything declared — it
-   cannot be predicted, recorded, or reproduced. `real_process.rs:672` asserts
-   that a restart produces a *different* epoch, which is correct behaviour, but
-   there is no way to produce a *specified* one for a replay.
+
+Epoch identity used to be a third reason: it was derived from `nanos`, so it
+could not be predicted or reproduced. ADR-0017 removed that dependency by
+switching to an operating-system random source. The epoch is deliberately **not**
+reproducible and is no longer part of the clock decision; `real_process.rs:672`
+still asserts that a restart produces a different epoch.
 
 ## Decision
 
@@ -86,11 +89,10 @@ constructed inside a use case.
   clock would report a constant time, which is worse than a wrong one. Mitigated
   by constructing the clock only in `main.rs` and by an integration test asserting
   that `/health` timestamps advance across two calls.
-- The epoch derivation changes. `hub.rs:35` must take its `nanos` from the clock,
-  which means an epoch is only as unique as the clock — a `FixedClock` used twice
-  at the same instant would collide. Mitigated by keeping `pid` and `seq` in the
-  derivation, so collisions require identical pid *and* seq *and* clock, which
-  cannot happen within one process.
+- Epoch construction is no longer affected by this decision. ADR-0017 replaced
+  the old `pid + nanos + seq` derivation with an operating-system random source;
+  the epoch no longer reads the clock and must not be made reproducible for
+  replay.
 
 ## Alternatives considered
 
@@ -116,6 +118,6 @@ much higher than the cost of doing it now.
 - A grep-level CI assertion that `SystemTime::now()` and `Instant::now()` appear
   only inside the clock implementations.
 
-The third is the one that keeps the decision true over time: without it, the 7th
+The third is the one that keeps the decision true over time: without it, the next
 call site will read the ambient clock and nobody will notice until a replay
 disagrees with itself.

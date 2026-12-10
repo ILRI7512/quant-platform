@@ -221,16 +221,17 @@ the resume protocol depends on.
 
 ### A4 — An injectable clock (blocker for determinism, not for connection)
 
-**What is missing.** Seven production sites read the ambient clock, including
-the epoch derivation. The verified list is the table at
-`docs/adr/0012-injectable-clock.md:14-20`: `crates/engine-api/src/context.rs:136`
-(uptime via `OnceLock<Instant>`), `crates/engine-api/src/context.rs:148` (audit
-timestamp), `crates/engine-api/src/usecases/mod.rs:106` (latency),
+**What is missing.** Six production sites read the ambient clock. The verified
+list is the table at `docs/adr/0012-injectable-clock.md:14-19`:
+`crates/engine-api/src/context.rs:136` (uptime via `OnceLock<Instant>`),
+`crates/engine-api/src/context.rs:148` (audit timestamp),
+`crates/engine-api/src/usecases/mod.rs:106` (latency),
 `crates/engine-server/src/grpc/service.rs:452` (request timestamp),
-`crates/engine-server/src/ws/hub.rs:35` (epoch, `pid + nanos + seq`),
 `crates/engine-server/src/ws/session.rs:136` (ping schedule), and
 `crates/engine-server/src/ws/session.rs:137,145,166,170,251` (idle / last-seen).
-Test files read `Instant::now()` too and are correctly excluded.
+Test files read `Instant::now()` too and are correctly excluded. Epoch
+construction is no longer a clock site: ADR-0017 switched it to an
+operating-system random source.
 
 **Smallest sufficient change.** One clock trait with two implementations (real,
 fixed), injected at the composition root. `docs/adr/0012-injectable-clock.md`
