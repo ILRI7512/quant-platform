@@ -119,6 +119,174 @@ export type PushEvent =
       readonly retryAfterMs: number;
     };
 
+/**
+ * Recovery state machine and integrity model from the D-33 boundary design.
+ *
+ * D33-A deliberately stops at plain data and pure transitions: nothing here
+ * opens a socket, renders a component, or mutates the live application.
+ */
+
+/** The eight recovery phases. steady is the only consuming phase. */
+export type RecoveryPhase =
+  | "idle"
+  | "steady"
+  | "rebuilding"
+  | "rebuildFailed"
+  | "awaitingConfirmation"
+  | "freshConnecting"
+  | "fatal"
+  | "stopped";
+
+/** The four, and only four, conclusions a Fresh Welcome can produce. */
+export type FreshChannelState = "unverified" | "verified" | "degraded" | "missingRequired";
+
+/** Sequence numbers are protocol uint64 values, held as bigint. */
+export type Sequence = bigint;
+
+/**
+ * A half-open interval [fromSequence, toSequence) of sequences the client can
+ * prove it did not receive. The upper bound is excluded and may not exceed
+ * 2^64-1, which means the model cannot describe a gap containing 2^64-1.
+ */
+export interface GapInterval {
+  readonly fromSequence: Sequence;
+  readonly toSequence: Sequence;
+}
+
+export type IntegrityUnverifiedReason =
+  | "missing"
+  | "empty"
+  | "decode_error"
+  | "mismatch"
+  | "archive_failed";
+
+export type IntegritySource = "fresh" | "welcome" | "replay_complete";
+
+interface IntegrityRecordMetadata {
+  readonly source: IntegritySource;
+  readonly recordedAtStreamGen: number;
+}
+
+/**
+ * Integrity is a discriminated union. A non-empty epoch is legal only for the
+ * three epoch-bound kinds; epoch_unverified is the sole place null is allowed,
+ * and it is the sole kind that blocks consumption.
+ */
+export type IntegrityRecord =
+  | (IntegrityRecordMetadata & {
+      readonly kind: "unproven";
+      readonly epoch: string;
+      readonly gaps: readonly [];
+    })
+  | (IntegrityRecordMetadata & {
+      readonly kind: "verified";
+      readonly epoch: string;
+      readonly gaps: readonly [];
+    })
+  | (IntegrityRecordMetadata & {
+      readonly kind: "local_gap";
+      readonly epoch: string;
+      readonly gaps: readonly [GapInterval, ...GapInterval[]];
+    })
+  | (IntegrityRecordMetadata & {
+      readonly kind: "epoch_unverified";
+      readonly epoch: null;
+      readonly reason: IntegrityUnverifiedReason;
+      readonly gaps: readonly [];
+    });
+
+/** Input accepted by the integrity constructor; kind and gaps may be corrected. */
+export type IntegrityRecordInput =
+  | (IntegrityRecordMetadata & {
+      readonly kind: "unproven" | "verified";
+      readonly epoch: string;
+      readonly gaps?: readonly GapInterval[];
+    })
+  | (IntegrityRecordMetadata & {
+      readonly kind: "local_gap";
+      readonly epoch: string;
+      readonly gaps: readonly GapInterval[];
+    })
+  | (IntegrityRecordMetadata & {
+      readonly kind: "epoch_unverified";
+      readonly reason: IntegrityUnverifiedReason;
+    });
+
+/** One archived epoch, retaining every gap interval that epoch ever proved. */
+export interface IntegrityArchive {
+  readonly epoch: string;
+  readonly gaps: readonly GapInterval[];
+  readonly archivedAtStreamGen: number;
+}
+
+/** Whether the client holds business state, and which epoch it belongs to. */
+export interface BusinessStateRecord {
+  readonly kind: "none" | "valid" | "stale" | "unknown";
+  /** Required for valid; the old epoch for stale; null otherwise. */
+  readonly epoch: string | null;
+  readonly source: "memory" | "persisted" | "none";
+  /** Client timestamp, diagnostic only. */
+  readonly since: number | null;
+  /** Proof identifier for kind=none (N-1..N-4). */
+  readonly proof: string | null;
+}
+
+/** The ticket frozen when the user authorises one Fresh connection. */
+export interface RecoveryTicket {
+  readonly batch: number;
+  readonly attempt: number;
+  readonly epoch: string;
+}
+
+export interface StreamFence {
+  readonly streamGen: number;
+}
+
+export interface TransactionFence extends StreamFence {
+  readonly batch: number;
+  readonly attempt: number;
+}
+
+export interface BusinessFence extends StreamFence {
+  readonly gen: number;
+}
+
+/** A transport frame that can be tested against the current stream. */
+export interface BusinessEventFrame {
+  readonly streamGen: number;
+}
+
+/** A decoded Welcome, with epoch left raw so decoding failures stay visible. */
+export interface WelcomeObservation {
+  readonly streamGen: number;
+  readonly epoch: unknown;
+  readonly resumeAfter: bigint;
+  readonly resyncRequired: boolean;
+  readonly channels: readonly string[];
+  readonly historyComplete: boolean;
+}
+
+/** The authoritative recovery controller snapshot. */
+export interface RecoveryState {
+  readonly phase: RecoveryPhase;
+  readonly transportState: "open" | "closed";
+  readonly businessState: BusinessStateRecord;
+  readonly integrity: IntegrityRecord | null;
+  readonly integrityHistory: readonly IntegrityArchive[];
+  /** F-19 only: the record that could not be archived. */
+  readonly integrityDiagnosticSnapshot: IntegrityRecord | null;
+  readonly batch: number;
+  readonly attempt: number;
+  readonly gen: number;
+  readonly streamGen: number;
+  readonly observedEpoch: string | null;
+  readonly epochVerified: boolean;
+  readonly finalTicketVerified: boolean;
+  readonly pendingRecoveryTxn: boolean;
+  readonly freshChannels: FreshChannelState;
+  readonly txnTicket: RecoveryTicket | null;
+}
+
 /** A protocol error carrying a stable code, mirroring `common.ErrorCode`. */
 export class ProtocolError extends Error {
   public constructor(

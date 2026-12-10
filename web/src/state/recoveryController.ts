@@ -1,0 +1,1014 @@
+/**
+ * Pure recovery-controller primitives for D-33.
+ *
+ * This module owns the authoritative recovery phase, the four-valued
+ * integrity record, gap normalization and archive, and the single consumption
+ * predicate. It has no transport, DOM, timer, or randomness dependency: every
+ * transition is an immutable function of its inputs.
+ */
+
+import type {
+  BusinessEventFrame,
+  BusinessStateRecord,
+  GapInterval,
+  IntegrityArchive,
+  IntegrityRecord,
+  IntegrityRecordInput,
+  IntegrityUnverifiedReason,
+  RecoveryState,
+  RecoveryTicket,
+  TransactionFence,
+  WelcomeObservation,
+} from "../models";
+
+/** Largest protocol sequence number (uint64 maximum). */
+export const UINT64_MAX = 18446744073709551615n;
+
+export const REQUIRED_FRESH_CHANNELS: readonly string[] = ["SYSTEM", "HEALTH"];
+export const OPTIONAL_FRESH_CHANNELS: readonly string[] = ["LOG"];
+
+export interface EpochReadSuccess {
+  readonly ok: true;
+  readonly epoch: string;
+}
+
+export interface EpochReadFailure {
+  readonly ok: false;
+  readonly reason: IntegrityUnverifiedReason;
+}
+
+export type EpochRead = EpochReadSuccess | EpochReadFailure;
+
+/** Read the raw Welcome epoch without inventing a default. */
+export function readEpoch(raw: unknown): EpochRead {
+  if (raw === null || raw === undefined) {
+    return { ok: false, reason: "missing" };
+  }
+  if (typeof raw !== "string") {
+    return { ok: false, reason: "decode_error" };
+  }
+  if (raw.length === 0) {
+    return { ok: false, reason: "empty" };
+  }
+  return { ok: true, epoch: raw };
+}
+
+export interface GapNormalizationSuccess {
+  readonly ok: true;
+  readonly gaps: readonly GapInterval[];
+}
+
+export interface GapNormalizationFailure {
+  readonly ok: false;
+  /** Index of the first invalid interval in the reported batch. */
+  readonly index: number;
+}
+
+export type GapNormalization = GapNormalizationSuccess | GapNormalizationFailure;
+
+function isValidGapInterval(gap: GapInterval): boolean {
+  return (
+    typeof gap.fromSequence === "bigint" &&
+    typeof gap.toSequence === "bigint" &&
+    gap.fromSequence >= 0n &&
+    gap.fromSequence < gap.toSequence &&
+    gap.toSequence <= UINT64_MAX
+  );
+}
+
+/**
+ * Normalize a whole batch of gap intervals. Any invalid interval rejects the
+ * entire batch, so a caller can never partially write a malformed report.
+ */
+export function normalizeGaps(input: readonly GapInterval[]): GapNormalization {
+  for (const [index, gap] of input.entries()) {
+    if (!isValidGapInterval(gap)) {
+      return { ok: false, index };
+    }
+  }
+
+  const sorted = [...input].sort((left, right) => {
+    if (left.fromSequence !== right.fromSequence) {
+      return left.fromSequence < right.fromSequence ? -1 : 1;
+    }
+    if (left.toSequence !== right.toSequence) {
+      return left.toSequence < right.toSequence ? -1 : 1;
+    }
+    return 0;
+  });
+
+  const merged: GapInterval[] = [];
+  for (const gap of sorted) {
+    const current = merged[merged.length - 1];
+    if (current === undefined) {
+      merged.push(gap);
+      continue;
+    }
+    if (gap.fromSequence <= current.toSequence) {
+      if (gap.toSequence > current.toSequence) {
+        merged[merged.length - 1] = {
+          fromSequence: current.fromSequence,
+          toSequence: gap.toSequence,
+        };
+      }
+      continue;
+    }
+    merged.push(gap);
+  }
+  return { ok: true, gaps: merged };
+}
+
+function nonEmptyGaps(gaps: readonly GapInterval[]): readonly [GapInterval, ...GapInterval[]] {
+  const first = gaps[0];
+  if (first === undefined) {
+    throw new Error("a local_gap record requires at least one interval");
+  }
+  return [first, ...gaps.slice(1)];
+}
+
+function unverifiedRecord(
+  reason: IntegrityUnverifiedReason,
+  source: IntegrityRecord["source"],
+  recordedAtStreamGen: number,
+): IntegrityRecord {
+  return {
+    kind: "epoch_unverified",
+    epoch: null,
+    reason,
+    gaps: [],
+    source,
+    recordedAtStreamGen,
+  };
+}
+
+/**
+ * Construct an integrity record. Empty or non-string epochs can never become a
+ * normal record: they become epoch_unverified with a machine reason. A valid
+ * gap report always makes the record local_gap, even if the caller passed
+ * unproven/verified.
+ */
+export function createIntegrityRecord(input: IntegrityRecordInput): IntegrityRecord {
+  if (input.kind === "epoch_unverified") {
+    return unverifiedRecord(input.reason, input.source, input.recordedAtStreamGen);
+  }
+
+  const epoch = readEpoch(input.epoch);
+  if (!epoch.ok) {
+    return unverifiedRecord(epoch.reason, input.source, input.recordedAtStreamGen);
+  }
+
+  const normalized = normalizeGaps(input.gaps ?? []);
+  if (!normalized.ok) {
+    throw new RangeError(`invalid gap interval at index ${normalized.index}`);
+  }
+  if (normalized.gaps.length === 0) {
+    return {
+      kind: input.kind === "verified" ? "verified" : "unproven",
+      epoch: epoch.epoch,
+      gaps: [],
+      source: input.source,
+      recordedAtStreamGen: input.recordedAtStreamGen,
+    };
+  }
+  return {
+    kind: "local_gap",
+    epoch: epoch.epoch,
+    gaps: nonEmptyGaps(normalized.gaps),
+    source: input.source,
+    recordedAtStreamGen: input.recordedAtStreamGen,
+  };
+}
+
+function sameGaps(left: readonly GapInterval[], right: readonly GapInterval[]): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  return left.every((gap, index) => {
+    const other = right[index];
+    return (
+      other !== undefined &&
+      gap.fromSequence === other.fromSequence &&
+      gap.toSequence === other.toSequence
+    );
+  });
+}
+
+const INTEGRITY_REASONS: readonly IntegrityUnverifiedReason[] = [
+  "missing",
+  "empty",
+  "decode_error",
+  "mismatch",
+  "archive_failed",
+];
+
+/** Structural validator, including the legality of every kind/field pair. */
+export function isValidIntegrityRecord(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const record = value as {
+    kind?: unknown;
+    epoch?: unknown;
+    gaps?: unknown;
+    source?: unknown;
+    recordedAtStreamGen?: unknown;
+    reason?: unknown;
+  };
+  if (typeof record.recordedAtStreamGen !== "number" || !Number.isInteger(record.recordedAtStreamGen)) {
+    return false;
+  }
+  if (
+    record.source !== "fresh" &&
+    record.source !== "welcome" &&
+    record.source !== "replay_complete"
+  ) {
+    return false;
+  }
+  if (!Array.isArray(record.gaps)) {
+    return false;
+  }
+  const normalized = normalizeGaps(record.gaps as readonly GapInterval[]);
+  if (!normalized.ok || !sameGaps(normalized.gaps, record.gaps as readonly GapInterval[])) {
+    return false;
+  }
+
+  if (record.kind === "epoch_unverified") {
+    return (
+      record.epoch === null &&
+      record.gaps.length === 0 &&
+      INTEGRITY_REASONS.includes(record.reason as IntegrityUnverifiedReason)
+    );
+  }
+  if (typeof record.epoch !== "string" || record.epoch.length === 0) {
+    return false;
+  }
+  if (record.kind === "unproven" || record.kind === "verified") {
+    return record.gaps.length === 0;
+  }
+  if (record.kind === "local_gap") {
+    return record.gaps.length > 0;
+  }
+  return false;
+}
+const NO_BUSINESS_STATE: BusinessStateRecord = {
+  kind: "none",
+  epoch: null,
+  source: "none",
+  since: null,
+  proof: "N-1",
+};
+
+/** Build a controller snapshot; callers may supply a history-bearing fixture. */
+export function createRecoveryState(overrides: Partial<RecoveryState> = {}): RecoveryState {
+  const base: RecoveryState = {
+    phase: "idle",
+    transportState: "closed",
+    businessState: NO_BUSINESS_STATE,
+    integrity: null,
+    integrityHistory: [],
+    integrityDiagnosticSnapshot: null,
+    batch: 0,
+    attempt: 0,
+    gen: 0,
+    streamGen: 0,
+    observedEpoch: null,
+    epochVerified: false,
+    finalTicketVerified: false,
+    pendingRecoveryTxn: false,
+    freshChannels: "unverified",
+    txnTicket: null,
+  };
+  return { ...base, ...overrides };
+}
+
+function hasAllChannels(actual: readonly string[], required: readonly string[]): boolean {
+  return required.every((channel) => actual.includes(channel));
+}
+
+function channelsFor(actual: readonly string[]): "verified" | "degraded" | "missingRequired" {
+  if (!hasAllChannels(actual, REQUIRED_FRESH_CHANNELS)) {
+    return "missingRequired";
+  }
+  return hasAllChannels(actual, OPTIONAL_FRESH_CHANNELS) ? "verified" : "degraded";
+}
+
+/** The full fencing key for a transport frame (stream generation only). */
+export function isFreshFrame(state: RecoveryState, fence: { readonly streamGen: number }): boolean {
+  return fence.streamGen === state.streamGen;
+}
+
+/** The fencing key for a recovery-transaction callback. */
+export function isCurrentCallback(state: RecoveryState, fence: TransactionFence): boolean {
+  return (
+    isFreshFrame(state, fence) &&
+    fence.batch === state.batch &&
+    fence.attempt === state.attempt
+  );
+}
+
+/** The fencing key for a committed business result. */
+export function isCurrentBusiness(state: RecoveryState, fence: { readonly streamGen: number; readonly gen: number }): boolean {
+  return isFreshFrame(state, fence) && fence.gen === state.gen;
+}
+
+/**
+ * The single consumption predicate. Every consumer and every UI gate must call
+ * this function; no second copy of these conditions may exist.
+ */
+export function canConsume(state: RecoveryState, frame: BusinessEventFrame): boolean {
+  const integrity = state.integrity;
+  const integrityEpoch = integrity === null ? null : integrity.epoch;
+  return (
+    state.phase === "steady" &&
+    state.transportState === "open" &&
+    frame.streamGen === state.streamGen &&
+    state.epochVerified &&
+    state.finalTicketVerified &&
+    state.businessState.kind === "valid" &&
+    state.businessState.epoch !== null &&
+    state.businessState.epoch === state.observedEpoch &&
+    integrity !== null &&
+    integrityEpoch !== null &&
+    integrityEpoch === state.observedEpoch &&
+    integrity.kind !== "epoch_unverified" &&
+    (state.freshChannels === "verified" || state.freshChannels === "degraded") &&
+    !state.pendingRecoveryTxn
+  );
+}
+
+export function canProbe(state: RecoveryState): boolean {
+  return state.phase === "rebuilding" || state.phase === "rebuildFailed";
+}
+
+export function canConfirm(state: RecoveryState, fence: TransactionFence): boolean {
+  return state.phase === "awaitingConfirmation" && isCurrentCallback(state, fence);
+}
+
+export function canOpenFresh(state: RecoveryState, ticket: RecoveryTicket): boolean {
+  return (
+    state.phase === "freshConnecting" &&
+    state.pendingRecoveryTxn &&
+    ticket.batch === state.batch &&
+    ticket.attempt === state.attempt &&
+    ticket.epoch === state.observedEpoch &&
+    ticket.epoch.length > 0
+  );
+}
+
+export function canApplyHealth(state: RecoveryState, frame: BusinessEventFrame): boolean {
+  return (
+    state.phase === "steady" &&
+    state.transportState === "open" &&
+    isFreshFrame(state, frame) &&
+    state.epochVerified &&
+    state.observedEpoch !== null
+  );
+}
+
+function staleBusinessState(state: RecoveryState): BusinessStateRecord {
+  if (state.businessState.kind === "valid") {
+    return {
+      kind: "stale",
+      epoch: state.businessState.epoch,
+      source: state.businessState.source,
+      since: state.businessState.since,
+      proof: null,
+    };
+  }
+  return state.businessState;
+}
+
+function enterRebuilding(state: RecoveryState, streamGen: number, epoch: string, batch: number): RecoveryState {
+  return {
+    ...state,
+    phase: "rebuilding",
+    transportState: "closed",
+    streamGen,
+    observedEpoch: epoch,
+    epochVerified: true,
+    businessState: staleBusinessState(state),
+    batch,
+    attempt: 1,
+    finalTicketVerified: false,
+    pendingRecoveryTxn: true,
+    freshChannels: "unverified",
+    txnTicket: null,
+  };
+}
+
+/** T1/T2/T17: classify the first Welcome of a page or a fresh socket. */
+export function applyInitialWelcome(state: RecoveryState, welcome: WelcomeObservation): RecoveryState {
+  const epoch = readEpoch(welcome.epoch);
+  if (!epoch.ok) {
+    return {
+      ...state,
+      phase: "fatal",
+      transportState: "closed",
+      streamGen: welcome.streamGen,
+      observedEpoch: null,
+      epochVerified: false,
+      finalTicketVerified: false,
+      pendingRecoveryTxn: false,
+      freshChannels: "unverified",
+      integrity: unverifiedRecord(epoch.reason, "welcome", welcome.streamGen),
+    };
+  }
+
+  const channels = channelsFor(welcome.channels);
+  if (channels === "missingRequired") {
+    return {
+      ...state,
+      phase: "fatal",
+      transportState: "closed",
+      streamGen: welcome.streamGen,
+      observedEpoch: epoch.epoch,
+      epochVerified: true,
+      finalTicketVerified: false,
+      pendingRecoveryTxn: false,
+      freshChannels: "missingRequired",
+    };
+  }
+
+  if (welcome.resumeAfter === 0n && state.businessState.kind === "none") {
+    return {
+      ...state,
+      phase: "steady",
+      transportState: "open",
+      streamGen: welcome.streamGen,
+      observedEpoch: epoch.epoch,
+      epochVerified: true,
+      finalTicketVerified: true,
+      pendingRecoveryTxn: false,
+      freshChannels: channels,
+      businessState: {
+        kind: "valid",
+        epoch: epoch.epoch,
+        source: "memory",
+        since: null,
+        proof: null,
+      },
+      integrity: createIntegrityRecord({
+        kind: welcome.historyComplete ? "verified" : "unproven",
+        epoch: epoch.epoch,
+        gaps: [],
+        source: "welcome",
+        recordedAtStreamGen: welcome.streamGen,
+      }),
+    };
+  }
+
+  return enterRebuilding(state, welcome.streamGen, epoch.epoch, state.batch + 1);
+}
+
+export interface WelcomeApplyOptions {
+  readonly archiveSink?: (history: readonly IntegrityArchive[]) => void;
+}
+
+/** T3/T5/T14: process a Welcome on an already-live controller. */
+export function applyOrdinaryWelcome(
+  state: RecoveryState,
+  welcome: WelcomeObservation,
+  options: WelcomeApplyOptions = {},
+): RecoveryState {
+  if (state.phase !== "steady") {
+    return state;
+  }
+  const epoch = readEpoch(welcome.epoch);
+  if (!epoch.ok) {
+    return {
+      ...state,
+      phase: "fatal",
+      transportState: "closed",
+      streamGen: welcome.streamGen,
+      observedEpoch: null,
+      epochVerified: false,
+      finalTicketVerified: false,
+      pendingRecoveryTxn: false,
+      freshChannels: "unverified",
+      integrity: unverifiedRecord(epoch.reason, "welcome", welcome.streamGen),
+    };
+  }
+
+  if (state.observedEpoch !== null && state.observedEpoch !== epoch.epoch) {
+    return switchObservedEpoch({ ...state, streamGen: welcome.streamGen }, {
+      nextEpoch: epoch.epoch,
+      streamGen: welcome.streamGen,
+      historyComplete: welcome.historyComplete,
+      ...(options.archiveSink === undefined ? {} : { archiveSink: options.archiveSink }),
+    }).state;
+  }
+
+  const advanced: RecoveryState = {
+    ...state,
+    streamGen: welcome.streamGen,
+    transportState: "open",
+    observedEpoch: epoch.epoch,
+    epochVerified: true,
+  };
+
+  if (welcome.resyncRequired) {
+    return enterRebuilding(advanced, welcome.streamGen, epoch.epoch, state.batch + 1);
+  }
+
+  const integrity = advanced.integrity;
+  if (
+    welcome.resumeAfter > 0n &&
+    advanced.businessState.kind === "valid" &&
+    advanced.businessState.epoch === epoch.epoch &&
+    integrity !== null &&
+    integrity.epoch === epoch.epoch
+  ) {
+    const upgraded: IntegrityRecord =
+      welcome.historyComplete && integrity.kind === "unproven"
+        ? {
+            kind: "verified",
+            epoch: integrity.epoch,
+            gaps: [],
+            source: integrity.source,
+            recordedAtStreamGen: welcome.streamGen,
+          }
+        : integrity;
+    return {
+      ...advanced,
+      phase: "steady",
+      integrity: upgraded,
+      finalTicketVerified: true,
+      pendingRecoveryTxn: false,
+    };
+  }
+
+  return enterRebuilding(advanced, welcome.streamGen, epoch.epoch, state.batch + 1);
+}
+export interface EpochSwitchRequest {
+  readonly nextEpoch: string;
+  readonly streamGen: number;
+  readonly historyComplete: boolean;
+  /** Test/DI seam: throwing here simulates a failed archive write (F-19). */
+  readonly archiveSink?: (history: readonly IntegrityArchive[]) => void;
+}
+
+export type EpochSwitchStatus =
+  | "switched"
+  | "unchanged"
+  | "archive_failed"
+  | "epoch_unverified"
+  | "invalid_epoch";
+
+export interface EpochSwitchResult {
+  readonly state: RecoveryState;
+  readonly status: EpochSwitchStatus;
+}
+
+function upsertArchive(
+  history: readonly IntegrityArchive[],
+  epoch: string,
+  gaps: readonly GapInterval[],
+  streamGen: number,
+): readonly IntegrityArchive[] {
+  const index = history.findIndex((entry) => entry.epoch === epoch);
+  if (index < 0) {
+    return [...history, { epoch, gaps, archivedAtStreamGen: streamGen }];
+  }
+  const existing = history[index];
+  if (existing === undefined) {
+    return history;
+  }
+  const union = normalizeGaps([...existing.gaps, ...gaps]);
+  if (!union.ok) {
+    return history;
+  }
+  const next = [...history];
+  next[index] = { ...existing, gaps: union.gaps };
+  return next;
+}
+
+/**
+ * A-1/A-3/A-4/A-7: archive the old epoch, write the new record and switch in
+ * one pure transition. A failed archive leaves the old observation in place.
+ */
+export function switchObservedEpoch(
+  state: RecoveryState,
+  request: EpochSwitchRequest,
+): EpochSwitchResult {
+  const nextEpoch = readEpoch(request.nextEpoch);
+  if (!nextEpoch.ok) {
+    return { state, status: "invalid_epoch" };
+  }
+  if (state.integrity?.kind === "epoch_unverified") {
+    return { state, status: "epoch_unverified" };
+  }
+  if (state.observedEpoch === nextEpoch.epoch) {
+    return { state, status: "unchanged" };
+  }
+
+  const old = state.integrity;
+  const history =
+    old !== null && old.epoch !== null
+      ? upsertArchive(state.integrityHistory, old.epoch, old.gaps, state.streamGen)
+      : state.integrityHistory;
+
+  try {
+    request.archiveSink?.(history);
+  } catch {
+    return {
+      status: "archive_failed",
+      state: {
+        ...state,
+        phase: "fatal",
+        transportState: "closed",
+        streamGen: request.streamGen,
+        epochVerified: false,
+        finalTicketVerified: false,
+        pendingRecoveryTxn: false,
+        freshChannels: "unverified",
+        txnTicket: null,
+        integrity: unverifiedRecord("archive_failed", "welcome", request.streamGen),
+        integrityDiagnosticSnapshot: old,
+      },
+    };
+  }
+
+  const record = createIntegrityRecord({
+    kind: request.historyComplete ? "verified" : "unproven",
+    epoch: nextEpoch.epoch,
+    gaps: [],
+    source: "welcome",
+    recordedAtStreamGen: request.streamGen,
+  });
+  const observed: RecoveryState = {
+    ...state,
+    observedEpoch: nextEpoch.epoch,
+    epochVerified: true,
+    integrityHistory: history,
+    integrity: record,
+    integrityDiagnosticSnapshot: null,
+  };
+  return {
+    status: "switched",
+    state: enterRebuilding(observed, request.streamGen, nextEpoch.epoch, state.batch + 1),
+  };
+}
+
+export interface GapReport {
+  readonly epoch: string;
+  readonly gaps: readonly GapInterval[];
+  readonly fence: TransactionFence;
+}
+
+export type IntegrityUpdateStatus =
+  | "applied"
+  | "unchanged"
+  | "stale_fence"
+  | "not_steady"
+  | "missing_record"
+  | "epoch_unverified"
+  | "epoch_mismatch"
+  | "invalid_report";
+
+export interface IntegrityUpdateResult {
+  readonly state: RecoveryState;
+  readonly status: IntegrityUpdateStatus;
+}
+
+/** H-06/H-08: append a normalized gap set under the current epoch. */
+export function applyGapReport(state: RecoveryState, report: GapReport): IntegrityUpdateResult {
+  if (state.phase !== "steady") {
+    return { state, status: "not_steady" };
+  }
+  if (!isCurrentCallback(state, report.fence)) {
+    return { state, status: "stale_fence" };
+  }
+  const integrity = state.integrity;
+  if (integrity === null) {
+    return { state, status: "missing_record" };
+  }
+  if (integrity.kind === "epoch_unverified") {
+    return { state, status: "epoch_unverified" };
+  }
+  if (report.epoch !== integrity.epoch || report.epoch !== state.observedEpoch) {
+    return { state, status: "epoch_mismatch" };
+  }
+  const normalized = normalizeGaps(report.gaps);
+  if (!normalized.ok) {
+    return { state, status: "invalid_report" };
+  }
+  if (normalized.gaps.length === 0) {
+    return { state, status: "unchanged" };
+  }
+  const existing = integrity.kind === "local_gap" ? integrity.gaps : [];
+  const union = normalizeGaps([...existing, ...normalized.gaps]);
+  if (!union.ok) {
+    return { state, status: "invalid_report" };
+  }
+  return {
+    status: "applied",
+    state: {
+      ...state,
+      integrity: createIntegrityRecord({
+        kind: "local_gap",
+        epoch: integrity.epoch,
+        gaps: union.gaps,
+        source: integrity.source,
+        recordedAtStreamGen: integrity.recordedAtStreamGen,
+      }),
+    },
+  };
+}
+
+/** H-13: only a same-epoch, gap-free unproven record can become verified. */
+export function applyHistoryComplete(
+  state: RecoveryState,
+  epoch: string,
+  historyComplete: boolean,
+  fence: TransactionFence,
+): IntegrityUpdateResult {
+  if (!isCurrentCallback(state, fence)) {
+    return { state, status: "stale_fence" };
+  }
+  const integrity = state.integrity;
+  if (integrity === null) {
+    return { state, status: "missing_record" };
+  }
+  if (integrity.kind === "epoch_unverified") {
+    return { state, status: "epoch_unverified" };
+  }
+  if (epoch !== integrity.epoch || epoch !== state.observedEpoch) {
+    return { state, status: "epoch_mismatch" };
+  }
+  if (!historyComplete || integrity.kind !== "unproven") {
+    return { state, status: "unchanged" };
+  }
+  return {
+    status: "applied",
+    state: {
+      ...state,
+      integrity: {
+        kind: "verified",
+        epoch: integrity.epoch,
+        gaps: [],
+        source: integrity.source,
+        recordedAtStreamGen: integrity.recordedAtStreamGen,
+      },
+    },
+  };
+}
+
+export interface ArchiveRetryRequest {
+  readonly targetEpoch: string;
+  readonly gaps: readonly GapInterval[];
+  readonly fence: TransactionFence;
+  readonly origin: "controller" | "callback";
+  readonly archiveSink?: (history: readonly IntegrityArchive[]) => void;
+}
+
+export type ArchiveRetryStatus =
+  | "archived"
+  | "not_controller"
+  | "stale_fence"
+  | "no_existing_archive"
+  | "invalid_report"
+  | "archive_failed";
+
+export interface ArchiveRetryResult {
+  readonly state: RecoveryState;
+  readonly status: ArchiveRetryStatus;
+}
+
+/** A-8: an idempotent archive retry must not move the current record or phase. */
+export function retryArchiveForEpoch(
+  state: RecoveryState,
+  request: ArchiveRetryRequest,
+): ArchiveRetryResult {
+  if (request.origin !== "controller") {
+    return { state, status: "not_controller" };
+  }
+  if (!isCurrentCallback(state, request.fence)) {
+    return { state, status: "stale_fence" };
+  }
+  if (!state.integrityHistory.some((entry) => entry.epoch === request.targetEpoch)) {
+    return { state, status: "no_existing_archive" };
+  }
+  const normalized = normalizeGaps(request.gaps);
+  if (!normalized.ok || normalized.gaps.length === 0) {
+    return { state, status: "invalid_report" };
+  }
+  const history = upsertArchive(
+    state.integrityHistory,
+    request.targetEpoch,
+    normalized.gaps,
+    state.streamGen,
+  );
+  try {
+    request.archiveSink?.(history);
+  } catch {
+    return { state, status: "archive_failed" };
+  }
+  return { state: { ...state, integrityHistory: history }, status: "archived" };
+}
+
+export type FreshCommitStatus =
+  | "committed"
+  | "ignored_phase"
+  | "ticket_mismatch"
+  | "invalid_epoch"
+  | "epoch_changed"
+  | "resync_rejected"
+  | "required_channels_missing";
+
+export interface FreshCommitResult {
+  readonly state: RecoveryState;
+  readonly status: FreshCommitStatus;
+}
+
+/** V1 -> V2 -> V4 -> V3, then one atomic commit (T12/T13/T16). */
+export function commitFreshWelcome(
+  state: RecoveryState,
+  welcome: WelcomeObservation,
+): FreshCommitResult {
+  const ticket = state.txnTicket;
+  if (state.phase !== "freshConnecting" || ticket === null || !state.pendingRecoveryTxn) {
+    return { state, status: "ignored_phase" };
+  }
+  if (
+    welcome.streamGen !== state.streamGen ||
+    ticket.batch !== state.batch ||
+    ticket.attempt !== state.attempt
+  ) {
+    return { state, status: "ticket_mismatch" };
+  }
+
+  const epoch = readEpoch(welcome.epoch);
+  if (!epoch.ok) {
+    return {
+      status: "invalid_epoch",
+      state: {
+        ...state,
+        phase: "fatal",
+        transportState: "closed",
+        observedEpoch: null,
+        epochVerified: false,
+        finalTicketVerified: false,
+        pendingRecoveryTxn: false,
+        freshChannels: "unverified",
+        txnTicket: null,
+        integrity: unverifiedRecord(epoch.reason, "fresh", welcome.streamGen),
+      },
+    };
+  }
+  if (epoch.epoch !== ticket.epoch || epoch.epoch !== state.observedEpoch) {
+    return {
+      status: "epoch_changed",
+      state: {
+        ...enterRebuilding(state, welcome.streamGen, epoch.epoch, state.batch),
+        attempt: state.attempt + 1,
+        finalTicketVerified: false,
+        pendingRecoveryTxn: true,
+        freshChannels: "unverified",
+        txnTicket: null,
+      },
+    };
+  }
+  if (welcome.resyncRequired) {
+    return {
+      status: "resync_rejected",
+      state: {
+        ...state,
+        phase: "rebuildFailed",
+        transportState: "closed",
+        finalTicketVerified: false,
+        pendingRecoveryTxn: true,
+        freshChannels: "unverified",
+        txnTicket: null,
+      },
+    };
+  }
+
+  const channels = channelsFor(welcome.channels);
+  if (channels === "missingRequired") {
+    return {
+      status: "required_channels_missing",
+      state: {
+        ...state,
+        phase: "fatal",
+        transportState: "closed",
+        finalTicketVerified: false,
+        pendingRecoveryTxn: false,
+        freshChannels: "missingRequired",
+        txnTicket: null,
+      },
+    };
+  }
+
+  const preservedGaps =
+    state.integrity !== null &&
+    state.integrity.kind === "local_gap" &&
+    state.integrity.epoch === epoch.epoch
+      ? state.integrity.gaps
+      : [];
+  const integrity = createIntegrityRecord({
+    kind: welcome.historyComplete ? "verified" : "unproven",
+    epoch: epoch.epoch,
+    gaps: preservedGaps,
+    source: "fresh",
+    recordedAtStreamGen: welcome.streamGen,
+  });
+  return {
+    status: "committed",
+    state: {
+      ...state,
+      phase: "steady",
+      transportState: "open",
+      streamGen: welcome.streamGen,
+      observedEpoch: epoch.epoch,
+      epochVerified: true,
+      finalTicketVerified: true,
+      pendingRecoveryTxn: false,
+      freshChannels: channels,
+      txnTicket: null,
+      businessState: {
+        kind: "valid",
+        epoch: epoch.epoch,
+        source: "memory",
+        since: null,
+        proof: null,
+      },
+      integrity,
+      gen: state.gen + 1,
+    },
+  };
+}
+
+/** T4/T5/T17: create one new recovery transaction (batch +1, attempt = 1). */
+export function beginRecovery(state: RecoveryState): RecoveryState {
+  const epoch = state.observedEpoch;
+  if (epoch === null) {
+    return state;
+  }
+  return enterRebuilding(state, state.streamGen, epoch, state.batch + 1);
+}
+
+/** T7: all pre-confirmation evidence is frozen. */
+export function completeRecoveryEvidence(state: RecoveryState, fence: TransactionFence): RecoveryState {
+  if (state.phase !== "rebuilding" || !isCurrentCallback(state, fence)) {
+    return state;
+  }
+  return {
+    ...state,
+    phase: "awaitingConfirmation",
+    finalTicketVerified: false,
+    pendingRecoveryTxn: true,
+    freshChannels: "unverified",
+  };
+}
+
+/** T9/T10: retry inside the same batch, invalidating the old evidence. */
+export function retryRecovery(state: RecoveryState, fence: TransactionFence): RecoveryState {
+  if (
+    (state.phase !== "rebuildFailed" && state.phase !== "awaitingConfirmation") ||
+    !isCurrentCallback(state, fence)
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    phase: "rebuilding",
+    attempt: state.attempt + 1,
+    finalTicketVerified: false,
+    pendingRecoveryTxn: true,
+    freshChannels: "unverified",
+    txnTicket: null,
+  };
+}
+
+/** T11: confirmation opens exactly one Fresh connection; it proves no channel. */
+export function confirmRecovery(
+  state: RecoveryState,
+  fence: TransactionFence,
+): RecoveryState {
+  const epoch = state.observedEpoch;
+  if (!canConfirm(state, fence) || epoch === null) {
+    return state;
+  }
+  return {
+    ...state,
+    phase: "freshConnecting",
+    transportState: "closed",
+    finalTicketVerified: false,
+    pendingRecoveryTxn: true,
+    freshChannels: "unverified",
+    txnTicket: { batch: state.batch, attempt: state.attempt, epoch },
+  };
+}
+
+/** F-15: user stop isolates the controller without deleting business state. */
+export function stopRecovery(state: RecoveryState): RecoveryState {
+  return {
+    ...state,
+    phase: "stopped",
+    transportState: "closed",
+    finalTicketVerified: false,
+    pendingRecoveryTxn: false,
+    freshChannels: "unverified",
+    txnTicket: null,
+  };
+}
