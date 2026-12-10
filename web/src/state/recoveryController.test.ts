@@ -602,7 +602,7 @@ describe("consumption predicate (§5.5)", () => {
 });
 
 describe("recovery transitions", () => {
-  it("commits a first Fresh Welcome atomically (T1/B-02)", () => {
+  it("E-01 commits a first Fresh Welcome atomically (T1/B-02)", () => {
     const state = applyInitialWelcome(createRecoveryState(), welcome());
     expect(state.phase).toBe("steady");
     expect(state.gen).toBe(0);
