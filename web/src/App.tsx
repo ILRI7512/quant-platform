@@ -4,8 +4,10 @@ import { summarizeComponents, usePlatformConnection } from "./hooks/usePlatformC
 import type {
   BusinessStateRecord,
   ComponentHealth,
+  GapInterval,
   HealthEvent,
   HealthStatusName,
+  IntegrityRecord,
   PushEvent,
   PushState,
   RecoveryState,
@@ -204,14 +206,33 @@ function RecoveryPanel(props: {
     return null;
   }
   if (recovery.phase === "steady") {
-    if (recovery.freshChannels !== "degraded") {
+    const hasGap = recovery.integrity?.kind === "local_gap";
+    const hasArchivedHistory = recovery.integrityHistory.length > 0;
+    if (recovery.freshChannels !== "degraded" && !hasGap && !hasArchivedHistory) {
       return null;
     }
     return (
-      <p className="notice notice--warn">
-        The channel is usable, but the optional LOG channel is missing. Some
-        non-essential data may be unavailable; history completeness is unchanged.
-      </p>
+      <div className="notice notice--warn" role="status">
+        {recovery.freshChannels === "degraded" ? (
+          <p>
+            The channel is usable, but the optional LOG channel is missing. Some
+            non-essential data may be unavailable; history completeness is unchanged.
+          </p>
+        ) : null}
+        {hasGap ? (
+          <p>
+            <strong>Part of the history is no longer retained.</strong> The channel is
+            usable; only the sequences listed below cannot be recovered.
+          </p>
+        ) : null}
+        {hasArchivedHistory ? (
+          <p className="muted">
+            Integrity records from earlier epochs are archived. They are closed and do
+            not describe the current epoch.
+          </p>
+        ) : null}
+        <RecoverySummary recovery={recovery} />
+      </div>
     );
   }
 
@@ -339,8 +360,57 @@ function RecoverySummary({ recovery }: { recovery: RecoveryState }): JSX.Element
       </dd>
       <dt>Fresh channel</dt>
       <dd>{describeFreshChannels(recovery.freshChannels)}</dd>
+      <dt>Integrity</dt>
+      <dd>{describeIntegrity(recovery.integrity)}</dd>
+      {recovery.integrityHistory.length === 0 ? null : (
+        <>
+          <dt>Archived integrity</dt>
+          <dd>
+            <ul className="kv__list">
+              {recovery.integrityHistory.map((archive) => (
+                <li key={archive.epoch}>
+                  epoch {archive.epoch}:{" "}
+                  {archive.gaps.length === 0
+                    ? "no recorded gaps"
+                    : archive.gaps.map(formatGap).join(", ")}
+                </li>
+              ))}
+            </ul>
+          </dd>
+        </>
+      )}
+      {recovery.integrityDiagnosticSnapshot === null ? null : (
+        <>
+          <dt>Retained for diagnosis</dt>
+          <dd>{describeIntegrity(recovery.integrityDiagnosticSnapshot)}</dd>
+        </>
+      )}
     </dl>
   );
+}
+
+/** Half-open interval, formatted without inventing a lost-record count. */
+function formatGap(gap: GapInterval): string {
+  return `[${gap.fromSequence}, ${gap.toSequence})`;
+}
+
+/** Describes the four-valued integrity record; only intervals, never a count. */
+function describeIntegrity(record: IntegrityRecord | null): string {
+  if (record === null) {
+    return "Not established.";
+  }
+  switch (record.kind) {
+    case "unproven":
+      return `Unproven for epoch ${record.epoch ?? "unknown"}; this does not prove a gap.`;
+    case "verified":
+      return `Verified complete for epoch ${record.epoch}.`;
+    case "local_gap":
+      return `Partially recoverable for epoch ${record.epoch}: ${record.gaps
+        .map(formatGap)
+        .join(", ")}.`;
+    case "epoch_unverified":
+      return `Unverified (${record.reason}); consumption is closed.`;
+  }
 }
 
 /** Describes the four-valued business state without claiming more than it proves. */

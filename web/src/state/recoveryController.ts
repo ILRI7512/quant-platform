@@ -126,6 +126,69 @@ export function normalizeGaps(input: readonly GapInterval[]): GapNormalization {
   return { ok: true, gaps: merged };
 }
 
+/**
+ * G-1..G-4: the gap a refused position proves when the server says it has
+ * evicted everything before `firstAvailableSequence`.
+ *
+ * The interval is `[resumeAfter + 1, firstAvailableSequence)`. A missing or
+ * non-positive bound, or a request that starts at zero, proves nothing: an
+ * eviction notice is not evidence about a Fresh request or a cross-epoch
+ * refusal. The upper bound stays a uint64 value; the model cannot describe an
+ * interval containing 2^64-1 (N-2a).
+ */
+export function evictionGap(
+  resumeAfter: bigint,
+  firstAvailableSequence: bigint | null | undefined,
+): GapInterval | null {
+  if (resumeAfter <= 0n) {
+    return null;
+  }
+  if (firstAvailableSequence === null || firstAvailableSequence === undefined) {
+    return null;
+  }
+  const fromSequence = resumeAfter + 1n;
+  if (fromSequence > UINT64_MAX) {
+    return null;
+  }
+  if (firstAvailableSequence <= 0n || firstAvailableSequence > UINT64_MAX) {
+    return null;
+  }
+  if (fromSequence >= firstAvailableSequence) {
+    return null;
+  }
+  return { fromSequence, toSequence: firstAvailableSequence };
+}
+
+/**
+ * Add one proven interval to the current epoch's record. The record keeps its
+ * provenance and stream generation; only its gap set grows. An unverified
+ * record cannot absorb a gap (R-3), and an epoch mismatch is left untouched.
+ */
+function mergeEvictionGap(
+  record: IntegrityRecord | null,
+  epoch: string,
+  gap: GapInterval | null,
+): IntegrityRecord | null {
+  if (gap === null || record === null) {
+    return record;
+  }
+  if (record.kind === "epoch_unverified" || record.epoch !== epoch) {
+    return record;
+  }
+  const existing = record.kind === "local_gap" ? record.gaps : [];
+  const union = normalizeGaps([...existing, gap]);
+  if (!union.ok || union.gaps.length === 0) {
+    return record;
+  }
+  return createIntegrityRecord({
+    kind: "local_gap",
+    epoch,
+    gaps: union.gaps,
+    source: record.source,
+    recordedAtStreamGen: record.recordedAtStreamGen,
+  });
+}
+
 function nonEmptyGaps(gaps: readonly GapInterval[]): readonly [GapInterval, ...GapInterval[]] {
   const first = gaps[0];
   if (first === undefined) {
@@ -533,7 +596,14 @@ export function applyOrdinaryWelcome(
   };
 
   if (welcome.resyncRequired) {
-    return enterRebuilding(advanced, welcome.streamGen, epoch.epoch, state.batch + 1);
+    const rebuilding = enterRebuilding(advanced, welcome.streamGen, epoch.epoch, state.batch + 1);
+    // E-07/G-1..G-4: the Welcome that refuses the requested position carries
+    // both bounds, so the eviction gap is decided here, inside the same
+    // transition that leaves steady. It is never inferred from the business
+    // rollback and never generated for an epoch change (that branch returned
+    // above) or a Fresh request (resumeAfter is zero).
+    const gap = evictionGap(welcome.resumeAfter, welcome.firstAvailableSequence);
+    return { ...rebuilding, integrity: mergeEvictionGap(advanced.integrity, epoch.epoch, gap) };
   }
 
   const integrity = advanced.integrity;
@@ -892,6 +962,32 @@ export function commitFreshWelcome(
     };
   }
   if (epoch.epoch !== ticket.epoch || epoch.epoch !== state.observedEpoch) {
+    // V2 refuses the commit: this Welcome answers a new epoch, so the ticket
+    // belongs to a transaction that no longer exists. D33-E still has to keep
+    // the old epoch's gaps: they are archived before the record is rebound to
+    // the new epoch, otherwise the next Fresh commit would silently drop them
+    // (A-1/A-3/A-7, R-5).
+    const archivable =
+      state.integrity !== null &&
+      state.integrity.epoch !== null &&
+      state.integrity.epoch !== epoch.epoch;
+    const history = archivable
+      ? upsertArchive(
+          state.integrityHistory,
+          state.integrity.epoch,
+          state.integrity.gaps,
+          state.streamGen,
+        )
+      : state.integrityHistory;
+    const rebound = archivable
+      ? createIntegrityRecord({
+          kind: welcome.historyComplete ? "verified" : "unproven",
+          epoch: epoch.epoch,
+          gaps: [],
+          source: "welcome",
+          recordedAtStreamGen: welcome.streamGen,
+        })
+      : state.integrity;
     return {
       status: "epoch_changed",
       state: {
@@ -901,6 +997,9 @@ export function commitFreshWelcome(
         pendingRecoveryTxn: true,
         freshChannels: "unverified",
         txnTicket: null,
+        ...(archivable
+          ? { integrityHistory: history, integrity: rebound, integrityDiagnosticSnapshot: null }
+          : {}),
       },
     };
   }

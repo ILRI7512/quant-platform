@@ -264,6 +264,13 @@ export interface WelcomeObservation {
   readonly resyncRequired: boolean;
   readonly channels: readonly string[];
   readonly historyComplete: boolean;
+  /**
+   * Lowest sequence the server still retains, when the Welcome carries it.
+   * Together with `resumeAfter` it is the only evidence a same-epoch eviction
+   * gap (G-1..G-4) may use. Optional so fixtures that do not exercise
+   * eviction stay explicit about carrying no bound.
+   */
+  readonly firstAvailableSequence?: bigint | null;
 }
 
 /** The authoritative recovery controller snapshot. */

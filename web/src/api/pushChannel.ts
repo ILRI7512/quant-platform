@@ -641,6 +641,9 @@ export class PushChannel {
           resyncRequired: decoded.resyncRequired,
           channels: decoded.grantedChannels.map(channelName),
           historyComplete: decoded.historyComplete,
+          // Captured from the frame that will decide whether a same-epoch
+          // eviction is a proveable gap; the upper layer never re-reads it.
+          firstAvailableSequence: decoded.firstAvailableSequence,
         };
         const callbackFence = this.transactionFence();
         const accepted = this.options.onWelcome?.(welcome, callbackFence);

@@ -19,6 +19,7 @@ import {
   failFreshAttempt,
   createIntegrityRecord,
   createRecoveryState,
+  evictionGap,
   hasRecoveryEvidence,
   isCurrentCallback,
   isValidIntegrityRecord,
@@ -1297,5 +1298,319 @@ describe("D33-D Fresh handshake and channel validation (C/E/D/G)", () => {
     );
     expect(committed.status).toBe("committed");
     expect(canConsume(committed.state, { streamGen: 8 })).toBe(true);
+  });
+});
+
+describe("D33-E runtime integrity records and archive (E-02/E-07/E-08/H-01..H-05)", () => {
+  function steadyWithGap(gaps: readonly GapInterval[] = [interval(10n, 20n)], epoch = E1): RecoveryState {
+    return steadyState({
+      integrity: createIntegrityRecord({
+        kind: "local_gap",
+        epoch,
+        gaps,
+        source: "welcome",
+        recordedAtStreamGen: 7,
+      }),
+    });
+  }
+
+  it("E-07 records the same-epoch eviction interval when the position is refused", () => {
+    const next = applyOrdinaryWelcome(
+      steadyState(),
+      welcome({
+        streamGen: 8,
+        resumeAfter: 42n,
+        resyncRequired: true,
+        historyComplete: true,
+        firstAvailableSequence: 45n,
+      }),
+    );
+    expect(next.phase).toBe("rebuilding");
+    expect(next.observedEpoch).toBe(E1);
+    expect(next.integrity).toMatchObject({
+      kind: "local_gap",
+      epoch: E1,
+      gaps: [interval(43n, 45n)],
+    });
+    expect(next.integrityHistory).toEqual([]);
+    expect(canConsume(next, { streamGen: 8 })).toBe(false);
+  });
+
+  it("H-03 records nothing when the server still retains resume_after + 1", () => {
+    const next = applyOrdinaryWelcome(
+      steadyState(),
+      welcome({
+        streamGen: 8,
+        resumeAfter: 42n,
+        resyncRequired: true,
+        firstAvailableSequence: 43n,
+      }),
+    );
+    expect(next.phase).toBe("rebuilding");
+    expect(next.integrity?.kind).toBe("verified");
+    expect(next.integrity?.gaps).toEqual([]);
+  });
+
+  it("E-08 never derives a gap from a cross-epoch refusal", () => {
+    const next = applyOrdinaryWelcome(
+      steadyState(),
+      welcome({
+        streamGen: 8,
+        epoch: E2,
+        resumeAfter: 42n,
+        resyncRequired: true,
+        firstAvailableSequence: 45n,
+      }),
+    );
+    expect(next.phase).toBe("rebuilding");
+    expect(next.observedEpoch).toBe(E2);
+    expect(next.integrity).toMatchObject({ kind: "verified", epoch: E2, gaps: [] });
+  });
+
+  it("E-02 treats history_complete=false as unproven, not as a gap", () => {
+    const next = applyInitialWelcome(
+      createRecoveryState(),
+      welcome({ streamGen: 1, historyComplete: false }),
+    );
+    expect(next.phase).toBe("steady");
+    expect(next.integrity).toMatchObject({ kind: "unproven", epoch: E1, gaps: [] });
+    expect(canConsume(next, { streamGen: 1 })).toBe(true);
+  });
+
+  it("H-01 keeps an existing gap across a same-epoch reconnect that claims complete history", () => {
+    const next = applyOrdinaryWelcome(
+      steadyWithGap(),
+      welcome({ streamGen: 8, resumeAfter: 25n, firstAvailableSequence: 30n, historyComplete: true }),
+    );
+    expect(next.phase).toBe("steady");
+    expect(next.integrity).toMatchObject({
+      kind: "local_gap",
+      epoch: E1,
+      gaps: [interval(10n, 20n)],
+    });
+    expect(canConsume(next, { streamGen: 8 })).toBe(true);
+  });
+
+  it("H-05 never derives a new gap from history_complete=false and never clears the old one", () => {
+    const next = applyOrdinaryWelcome(
+      steadyWithGap(),
+      welcome({ streamGen: 8, resumeAfter: 25n, firstAvailableSequence: 26n, historyComplete: false }),
+    );
+    expect(next.phase).toBe("steady");
+    expect(next.integrity).toMatchObject({
+      kind: "local_gap",
+      epoch: E1,
+      gaps: [interval(10n, 20n)],
+    });
+    expect(next.integrityHistory).toEqual([]);
+  });
+
+  it("unions a second eviction interval into the existing record without collapsing provenance", () => {
+    const next = applyOrdinaryWelcome(
+      steadyWithGap(),
+      welcome({
+        streamGen: 8,
+        resumeAfter: 42n,
+        resyncRequired: true,
+        firstAvailableSequence: 45n,
+      }),
+    );
+    expect(next.integrity).toMatchObject({
+      kind: "local_gap",
+      epoch: E1,
+      source: "welcome",
+      recordedAtStreamGen: 7,
+      gaps: [interval(10n, 20n), interval(43n, 45n)],
+    });
+  });
+
+  it("H-04 archives the old epoch's gaps and starts the new epoch empty", () => {
+    const next = applyOrdinaryWelcome(
+      steadyWithGap(),
+      welcome({ streamGen: 8, epoch: E2, resumeAfter: 0n, historyComplete: true }),
+    );
+    expect(next.phase).toBe("rebuilding");
+    expect(next.observedEpoch).toBe(E2);
+    expect(next.integrityHistory).toEqual([
+      { epoch: E1, gaps: [interval(10n, 20n)], archivedAtStreamGen: 8 },
+    ]);
+    expect(next.integrity).toMatchObject({ kind: "verified", epoch: E2, gaps: [] });
+    expect(canConsume(next, { streamGen: 8 })).toBe(false);
+  });
+
+  it("archives exactly once when the observed epoch is switched repeatedly", () => {
+    const once = switchObservedEpoch(steadyWithGap(), {
+      nextEpoch: E2,
+      streamGen: 8,
+      historyComplete: true,
+    });
+    expect(once.status).toBe("switched");
+    const twice = switchObservedEpoch(once.state, {
+      nextEpoch: E2,
+      streamGen: 9,
+      historyComplete: true,
+    });
+    expect(twice.status).toBe("unchanged");
+    expect(twice.state.integrityHistory).toHaveLength(1);
+  });
+
+  it("F-19 fails closed and keeps the unarchived record for diagnosis", () => {
+    const state = steadyWithGap();
+    const failed = applyOrdinaryWelcome(
+      state,
+      welcome({ streamGen: 8, epoch: E2, resumeAfter: 0n, historyComplete: true }),
+      {
+        archiveSink: () => {
+          throw new Error("archive unavailable");
+        },
+      },
+    );
+    expect(failed.phase).toBe("fatal");
+    expect(failed.observedEpoch).toBe(E1);
+    expect(failed.integrity).toMatchObject({
+      kind: "epoch_unverified",
+      epoch: null,
+      reason: "archive_failed",
+      gaps: [],
+    });
+    expect(failed.integrityHistory).toEqual(state.integrityHistory);
+    expect(failed.integrityDiagnosticSnapshot).toMatchObject({
+      kind: "local_gap",
+      epoch: E1,
+      gaps: [interval(10n, 20n)],
+    });
+    expect(canConsume(failed, { streamGen: 8 })).toBe(false);
+  });
+
+
+  it("archives the old epoch's gaps when V2 refuses a Fresh commit for a new epoch", () => {
+    const gap = createIntegrityRecord({
+      kind: "local_gap",
+      epoch: E1,
+      gaps: [interval(10n, 20n)],
+      source: "welcome",
+      recordedAtStreamGen: 7,
+    });
+    const fresh = createRecoveryState({
+      phase: "freshConnecting",
+      streamGen: 7,
+      batch: 2,
+      attempt: 1,
+      observedEpoch: E1,
+      epochVerified: true,
+      pendingRecoveryTxn: true,
+      freshChannels: "unverified",
+      txnTicket: { batch: 2, attempt: 1, epoch: E1 },
+      integrity: gap,
+    });
+    const result = commitFreshWelcome(
+      fresh,
+      welcome({ streamGen: 7, epoch: E2, resumeAfter: 0n }),
+    );
+    expect(result.status).toBe("epoch_changed");
+    expect(result.state.phase).toBe("rebuilding");
+    expect(result.state.observedEpoch).toBe(E2);
+    expect(result.state.integrityHistory).toEqual([
+      { epoch: E1, gaps: [interval(10n, 20n)], archivedAtStreamGen: 7 },
+    ]);
+    expect(result.state.integrity).toMatchObject({ kind: "verified", epoch: E2, gaps: [] });
+    expect(result.state.integrityDiagnosticSnapshot).toBeNull();
+    expect(canConsume(result.state, { streamGen: 7 })).toBe(false);
+  });
+
+
+  it("bounds eviction gaps to the legal half-open uint64 range", () => {
+    expect(evictionGap(0n, 45n)).toBeNull();
+    expect(evictionGap(42n, null)).toBeNull();
+    expect(evictionGap(42n, 0n)).toBeNull();
+    expect(evictionGap(42n, 43n)).toBeNull();
+    expect(evictionGap(UINT64_MAX, UINT64_MAX)).toBeNull();
+    expect(evictionGap(UINT64_MAX - 2n, UINT64_MAX)).toEqual({
+      fromSequence: UINT64_MAX - 1n,
+      toSequence: UINT64_MAX,
+    });
+  });
+
+  it("H-02 refuses a changed-epoch Fresh commit while keeping the gap archived (V2 wins)", () => {
+    const fresh = createRecoveryState({
+      phase: "freshConnecting",
+      streamGen: 7,
+      batch: 2,
+      attempt: 1,
+      observedEpoch: E1,
+      epochVerified: true,
+      pendingRecoveryTxn: true,
+      freshChannels: "unverified",
+      txnTicket: { batch: 2, attempt: 1, epoch: E1 },
+      integrity: createIntegrityRecord({
+        kind: "local_gap",
+        epoch: E1,
+        gaps: [interval(10n, 20n)],
+        source: "welcome",
+        recordedAtStreamGen: 7,
+      }),
+    });
+    const result = commitFreshWelcome(
+      fresh,
+      welcome({ streamGen: 7, epoch: E2, resumeAfter: 0n, historyComplete: true }),
+    );
+    expect(result.status).toBe("epoch_changed");
+    expect(result.state.phase).toBe("rebuilding");
+    expect(result.state.integrityHistory).toEqual([
+      { epoch: E1, gaps: [interval(10n, 20n)], archivedAtStreamGen: 7 },
+    ]);
+    expect(result.state.integrity).toMatchObject({ kind: "verified", epoch: E2, gaps: [] });
+    expect(canConsume(result.state, { streamGen: 7 })).toBe(false);
+  });
+  it("H-02 keeps an archived gap as history across the Fresh commit instead of reporting it repaired", () => {
+    const fresh = createRecoveryState({
+      phase: "freshConnecting",
+      streamGen: 8,
+      batch: 2,
+      attempt: 1,
+      observedEpoch: E2,
+      epochVerified: true,
+      pendingRecoveryTxn: true,
+      freshChannels: "unverified",
+      txnTicket: { batch: 2, attempt: 1, epoch: E2 },
+      integrity: createIntegrityRecord({
+        kind: "unproven",
+        epoch: E2,
+        gaps: [],
+        source: "welcome",
+        recordedAtStreamGen: 8,
+      }),
+      integrityHistory: [
+        { epoch: E1, gaps: [interval(10n, 20n)], archivedAtStreamGen: 7 },
+      ],
+    });
+    const result = commitFreshWelcome(
+      fresh,
+      welcome({ streamGen: 8, epoch: E2, resumeAfter: 0n, historyComplete: true }),
+    );
+    expect(result.status).toBe("committed");
+    expect(result.state.phase).toBe("steady");
+    expect(result.state.integrity).toMatchObject({ kind: "verified", epoch: E2, gaps: [] });
+    expect(result.state.integrityHistory).toEqual([
+      { epoch: E1, gaps: [interval(10n, 20n)], archivedAtStreamGen: 7 },
+    ]);
+    expect(canConsume(result.state, { streamGen: 8 })).toBe(true);
+  });
+  it("a stale Welcome fence cannot write a gap into the current transaction", () => {
+    const state: RecoveryState = steadyState({ streamGen: 7, batch: 2, attempt: 3 });
+    const staleFence: TransactionFence = { streamGen: 6, batch: 2, attempt: 3 };
+    const result = applyWelcomeCallback(
+      state,
+      welcome({
+        streamGen: 8,
+        resumeAfter: 42n,
+        resyncRequired: true,
+        firstAvailableSequence: 45n,
+      }),
+      staleFence,
+    );
+    expect(result.action).toBe("dropped");
+    expect(result.state).toBe(state);
+    expect(state.integrity?.kind).toBe("verified");
   });
 });
