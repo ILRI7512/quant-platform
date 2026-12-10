@@ -623,23 +623,13 @@ export class PushChannel {
     switch (decoded.kind) {
       case "welcome": {
         const requested = this.lastSequence;
-        this.clearHandshakeTimer();
         // A position is only comparable within the process that issued it. If
         // the server's epoch changed, everything cached is stale: the number
         // must be dropped before it can be compared with the new stream, and
-        // the consumer is told to resynchronise.
+        // the consumer is told to resynchronise. Only a candidate is computed
+        // here: the application must classify the Welcome before the transport
+        // commits any of these consequences.
         const restarted = this.epoch !== "" && decoded.epoch !== this.epoch;
-        if (restarted) {
-          this.lastSequence = 0n;
-          this.grantedChannels = [];
-          this.log(
-            "warn",
-            `server epoch changed (${this.epoch} -> ${decoded.epoch}); ` +
-              "cached sequence dropped and a resync is required",
-          );
-          this.options.onResync?.(decoded.epoch, frameFence);
-        }
-        this.epoch = decoded.epoch;
 
         // Caption the Welcome with the recovery transaction in force when it
         // arrived. The upper layer decides whether that generation is current;
@@ -667,14 +657,30 @@ export class PushChannel {
         if (accepted === false) {
           // S7: the application refused this Welcome (a recovery transaction is
           // in progress, a Fresh ticket no longer matches, or the stream is
-          // stale). The transport must not advance the position or open the
-          // consumption gate on its behalf.
+          // stale). The transport must not advance the position, clear the
+          // handshake timeout, or open the consumption gate on its behalf: the
+          // application's verdict precedes every transport-side effect.
           this.log(
             "warn",
             "discarded a Welcome the application refused; transport stays closed to consumption",
           );
           return;
         }
+
+        // From here the Welcome is accepted (either explicitly or by the
+        // legacy void return). Only now may the transport act on it.
+        this.clearHandshakeTimer();
+        if (restarted) {
+          this.lastSequence = 0n;
+          this.grantedChannels = [];
+          this.log(
+            "warn",
+            `server epoch changed (${this.epoch} -> ${decoded.epoch}); ` +
+              "cached sequence dropped and a resync is required",
+          );
+          this.options.onResync?.(decoded.epoch, frameFence);
+        }
+        this.epoch = decoded.epoch;
 
         // A refused recovery is not a connection: entering `open` here is what
         // let the client keep re-offering the same dead position.

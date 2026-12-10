@@ -53,6 +53,8 @@ function harness(
     readonly maxResyncAttempts?: number;
     readonly backoff?: { initialMs: number; factor: number; maxMs: number; jitterMs: number };
     readonly freshTicket?: RecoveryTicket;
+    /** Per-Welcome application verdicts; omitted entries accept by returning void. */
+    readonly welcomeDecisions?: (boolean | void)[];
   } = {},
 ) {
   const clock = new FakeClock();
@@ -102,6 +104,7 @@ function harness(
     onFreshFailure: (reason, fence) => freshFailures.push({ reason, fence }),
     onWelcome: (welcome, fence) => {
       welcomes.push({ welcome, fence });
+      return options.welcomeDecisions?.shift();
     },
     ...(recovery === null
       ? {}
@@ -1413,4 +1416,101 @@ describe("PushChannel recovery rejection", () => {
     expect(log.some((entry) => entry.message.includes("no recovery ticket"))).toBe(true);
   });
 
+});
+
+describe("Welcome ordering", () => {
+  /**
+   * A Fresh connection carrying a position from an older epoch. The application
+   * has not yet answered the Welcome, so the timer is the only thing protecting
+   * the socket from hanging.
+   */
+  function primeRefusedFreshWelcome(options: {
+    readonly decisions?: (boolean | void)[];
+  } = {}) {
+    const h = harness({
+      pingIntervalMs: 0,
+      handshakeTimeoutMs: 500,
+      backoff: { initialMs: 10, factor: 1, maxMs: 10, jitterMs: 0 },
+      freshTicket: { batch: 1, attempt: 1, epoch: "epoch-a" },
+      welcomeDecisions: options.decisions ?? [false],
+    });
+    const view = h.channel as unknown as {
+      epoch: string;
+      lastSequence: bigint;
+      grantedChannels: readonly Channel[];
+    };
+    // Authorise a ticket-bound Fresh connection, then give the transport a
+    // position from before it: the next Welcome belongs to an older epoch.
+    h.channel.resumeConsumption();
+    const socket = h.factory.latest;
+    view.epoch = "epoch-a";
+    view.lastSequence = 7n;
+    view.grantedChannels = [Channel.HEALTH, Channel.LOG];
+    socket.open();
+    return { ...h, view, socket };
+  }
+
+  it("a refused Fresh Welcome changes no epoch, position, grant or resync state", () => {
+    const { channel, view, epochs, states, socket } = primeRefusedFreshWelcome();
+
+    socket.deliver(welcomeFrame({ sequence: 9, epoch: "epoch-b", channels: 5 }));
+
+    expect(view.epoch).toBe("epoch-a");
+    expect(channel.sequence).toBe(7n);
+    expect(view.grantedChannels).toEqual([Channel.HEALTH, Channel.LOG]);
+    expect(epochs).toHaveLength(0);
+    expect(states).not.toContain("open");
+    expect(channel.currentState).not.toBe("open");
+  });
+
+  it("a refused Fresh Welcome cannot clear the live handshake timeout", () => {
+    const { clock, factory, freshFailures, socket } = primeRefusedFreshWelcome();
+
+    socket.deliver(welcomeFrame({ sequence: 9, epoch: "epoch-b", channels: 5 }));
+    // The refused Welcome must not have cancelled the timer: this is the socket
+    // the application refused, and it still needs its timeout.
+    clock.advance(500);
+
+    expect(freshFailures).toHaveLength(1);
+    expect(freshFailures[0]?.reason).toContain("handshake timeout");
+    expect(factory.count).toBe(1);
+  });
+
+  it("an accepted Fresh Welcome still opens and consumes its first batched Event", () => {
+    const { channel, events, factory } = harness({
+      pingIntervalMs: 0,
+      freshTicket: { batch: 1, attempt: 1, epoch: "test-epoch" },
+      welcomeDecisions: [true],
+    });
+
+    channel.resumeConsumption();
+    const socket = factory.latest;
+    socket.open();
+    socket.deliver(welcomeFrame({ sequence: 1, epoch: "test-epoch", channels: 5 }));
+    socket.deliver(logFrame(2, "first frame after the rebuild"));
+
+    expect(channel.currentState).toBe("open");
+    expect(events).toHaveLength(1);
+    expect(channel.sequence).toBe(2n);
+  });
+
+  it("an accepted epoch change still drops the cached position and notifies once", () => {
+    const { channel, epochs, factory } = harness({ pingIntervalMs: 0 });
+    const view = channel as unknown as {
+      epoch: string;
+      lastSequence: bigint;
+    };
+    view.epoch = "epoch-a";
+    view.lastSequence = 7n;
+
+    channel.connect();
+    const socket = factory.latest;
+    socket.open();
+    socket.deliver(welcomeFrame({ sequence: 9, epoch: "epoch-b", channels: 5 }));
+
+    expect(epochs).toEqual(["epoch-b"]);
+    expect(view.epoch).toBe("epoch-b");
+    expect(channel.sequence).toBe(9n);
+    expect(channel.currentState).toBe("open");
+  });
 });
