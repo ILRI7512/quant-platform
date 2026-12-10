@@ -800,12 +800,13 @@ v2 的 C-18 改为两层证明：
 
 允许修改：
 
-- web/src/hooks/usePlatformConnection.ts
-- web/src/hooks/pushChannel.ts
-- web/src/hooks/models.ts
-- web/src/hooks/recoveryController.ts（新增）
-- web/src/hooks/reconcile.ts（新增，事务与证据）
-- web/src/hooks/*.test.ts（新增/修改）
+- web/src/api/pushChannel.ts（传输层事件分发，仅增加 epoch/完整性回调）
+- web/src/models.ts（RecoveryPhase、IntegrityState、RebuildSummary 类型）
+- web/src/hooks/usePlatformConnection.ts（接线、事务、generation）
+- web/src/hooks/recoveryController.ts（新增，九态 reducer 与消费门）
+- web/src/hooks/reconcile.ts（新增，事务执行与证据汇聚）
+- web/src/api/pushChannel.test.ts（修改）
+- web/src/hooks/*.test.ts、web/src/api/*.test.ts（新增/修改）
 - web/src/App.tsx（仅状态呈现与按钮门控）
 - web/src/components/*（仅恢复相关展示）
 - web/package.json（仅允许新增 1 个 happy-dom devDependency）
