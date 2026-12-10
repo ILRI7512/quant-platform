@@ -44,6 +44,7 @@ import {
   completeRecoveryEvidence,
   confirmRecovery,
   createRecoveryState,
+  failFreshAttempt,
   failRebuildEvidence,
   isCurrentCallback,
   isFreshFrame,
@@ -79,7 +80,7 @@ export interface ConnectionView {
 
 /** The reason a rebuild stopped before it could ask for confirmation. */
 export interface RecoveryFailure {
-  readonly kind: "probe_failed" | "probe_timeout" | "evidence_incomplete";
+  readonly kind: "probe_failed" | "probe_timeout" | "evidence_incomplete" | "fresh_failed";
   readonly detail: string;
 }
 
@@ -639,6 +640,21 @@ export function usePlatformConnection(
           message: `server refused the recovery (${request.source}); rebuilding application state`,
         });
         requestProbe();
+      },
+      onFreshFailure: (detail, fence) => {
+        const next = failFreshAttempt(recoveryRef.current, fence);
+        if (next === recoveryRef.current) {
+          return;
+        }
+        probeGate.cancel();
+        setRecoveryFailure({ kind: "fresh_failed", detail });
+        publishRecovery(next);
+        appendLog({
+          at: new Date(),
+          level: "warn",
+          source: "websocket",
+          message: `Fresh connection failed before Welcome: ${detail}`,
+        });
       },
       onFatal: (detail, fence) => {
         const next = applyFatalCallback(recoveryRef.current, fence);

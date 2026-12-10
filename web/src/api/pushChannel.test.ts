@@ -21,7 +21,12 @@ import {
   createIntegrityRecord,
   createRecoveryState,
 } from "../state/recoveryController";
-import type { GapInterval, RecoveryState, WelcomeObservation } from "../models";
+import type {
+  GapInterval,
+  RecoveryState,
+  RecoveryTicket,
+  WelcomeObservation,
+} from "../models";
 import {
   FakeClock,
   FakeSocket,
@@ -47,6 +52,7 @@ function harness(
     readonly handshakeTimeoutMs?: number;
     readonly maxResyncAttempts?: number;
     readonly backoff?: { initialMs: number; factor: number; maxMs: number; jitterMs: number };
+    readonly freshTicket?: RecoveryTicket;
   } = {},
 ) {
   const clock = new FakeClock();
@@ -58,6 +64,18 @@ function harness(
   const incomplete: HistoryIncomplete[] = [];
   const fatal: string[] = [];
   const epochs: string[] = [];
+  const welcomes: { welcome: WelcomeObservation; fence: import("../models").TransactionFence }[] = [];
+  const freshFailures: { reason: string; fence: import("../models").TransactionFence }[] = [];
+  let recovery: RecoveryState | null =
+    options.freshTicket === undefined
+      ? null
+      : createRecoveryState({
+          phase: "freshConnecting",
+          transportState: "closed",
+          pendingRecoveryTxn: true,
+          freshChannels: "unverified",
+          txnTicket: options.freshTicket,
+        });
 
   const channel = new PushChannel({
     url: "/ws",
@@ -81,9 +99,34 @@ function harness(
     onResynchronisationRequired: (request) => resyncRequests.push(request),
     onHistoryIncomplete: (info) => incomplete.push(info),
     onFatal: (reason) => fatal.push(reason),
+    onFreshFailure: (reason, fence) => freshFailures.push({ reason, fence }),
+    onWelcome: (welcome, fence) => {
+      welcomes.push({ welcome, fence });
+    },
+    ...(recovery === null
+      ? {}
+      : {
+          readRecoveryState: () => recovery as RecoveryState,
+          onStreamOpen: (fence: { readonly streamGen: number }) => {
+            recovery = { ...(recovery as RecoveryState), streamGen: fence.streamGen };
+          },
+        }),
   });
 
-  return { channel, clock, factory, events, log, states, resyncRequests, incomplete, fatal, epochs };
+  return {
+    channel,
+    clock,
+    factory,
+    events,
+    log,
+    states,
+    resyncRequests,
+    incomplete,
+    fatal,
+    epochs,
+    welcomes,
+    freshFailures,
+  };
 }
 
 /** A steady, fully verified controller snapshot bound to one epoch. */
@@ -688,7 +731,10 @@ describe("PushChannel recovery rejection", () => {
   });
 
   it("C-16 resumes with a fresh position instead of the refused one", () => {
-    const { channel, factory } = harness({ pingIntervalMs: 0 });
+    const { channel, factory } = harness({
+      pingIntervalMs: 0,
+      freshTicket: { batch: 1, attempt: 1, epoch: "epoch-a" },
+    });
     channel.connect();
     const first = factory.latest;
     first.open();
@@ -749,7 +795,12 @@ describe("PushChannel recovery rejection", () => {
     const factory = new SocketFactory();
     const opened: number[] = [];
     const welcomes: number[] = [];
-    let recovery = createRecoveryState();
+    let recovery = createRecoveryState({
+      phase: "freshConnecting",
+      pendingRecoveryTxn: true,
+      freshChannels: "unverified",
+      txnTicket: { batch: 1, attempt: 1, epoch: "epoch-a" },
+    });
 
     const channel = new PushChannel({
       url: "/ws",
@@ -1036,7 +1087,10 @@ describe("PushChannel recovery rejection", () => {
   });
 
   it("C-19 resumes consumption only after the upper layer confirms", () => {
-    const { channel, factory, events } = harness({ pingIntervalMs: 0 });
+    const { channel, factory, events } = harness({
+      pingIntervalMs: 0,
+      freshTicket: { batch: 1, attempt: 1, epoch: "epoch-a" },
+    });
     channel.connect();
     refuse(factory.latest);
     expect(events).toHaveLength(0);
@@ -1080,6 +1134,7 @@ describe("PushChannel recovery rejection", () => {
     const { channel, clock, factory, fatal, resyncRequests } = harness({
       pingIntervalMs: 0,
       maxResyncAttempts: 2,
+      freshTicket: { batch: 1, attempt: 1, epoch: "epoch-a" },
     });
     channel.connect();
 
@@ -1160,7 +1215,10 @@ describe("PushChannel recovery rejection", () => {
   });
 
   it("ignores frames from a socket that has been replaced", () => {
-    const { channel, factory, states } = harness({ pingIntervalMs: 0 });
+    const { channel, factory, states } = harness({
+      pingIntervalMs: 0,
+      freshTicket: { batch: 1, attempt: 1, epoch: "epoch-a" },
+    });
     channel.connect();
     const stale = factory.latest;
     refuse(stale);
@@ -1176,4 +1234,183 @@ describe("PushChannel recovery rejection", () => {
     expect(channel.currentState).toBe("open");
     expect(states.at(-1)).toBe("open");
   });
+
+  it("D-06 consumes the first Event delivered in the same batch as the Fresh Welcome", () => {
+    const factory = new SocketFactory();
+    const events: PushEvent[] = [];
+    const fences: import("../models").TransactionFence[] = [];
+    let recovery: RecoveryState = createRecoveryState({
+      phase: "freshConnecting",
+      transportState: "closed",
+      batch: 1,
+      attempt: 1,
+      gen: 3,
+      streamGen: 0,
+      observedEpoch: "test-epoch",
+      epochVerified: true,
+      pendingRecoveryTxn: true,
+      freshChannels: "unverified",
+      txnTicket: { batch: 1, attempt: 1, epoch: "test-epoch" },
+      businessState: {
+        kind: "stale",
+        epoch: "test-epoch",
+        source: "memory",
+        since: null,
+        proof: null,
+      },
+    });
+    const channel = new PushChannel({
+      url: "/ws",
+      pingIntervalMs: 0,
+      socketFactory: factory.factory,
+      onEvent: (event) => events.push(event),
+      readRecoveryState: () => recovery,
+      onStreamOpen: (fence) => {
+        recovery = { ...recovery, streamGen: fence.streamGen };
+      },
+      onWelcome: (welcome, fence) => {
+        fences.push(fence);
+        const result = applyWelcomeCallback(recovery, welcome, fence);
+        recovery = result.state;
+        return result.accept;
+      },
+    });
+
+    channel.resumeConsumption();
+    const socket = factory.latest;
+    socket.open();
+    socket.deliver(welcomeFrame({ sequence: 1, epoch: "test-epoch", channels: 5 }));
+    // Delivered in the same synchronous batch as the commit, with no yield.
+    socket.deliver(logFrame(2, "first frame after the rebuild"));
+
+    expect(fences[0]).toEqual({ streamGen: 1, batch: 1, attempt: 1 });
+    expect(channel.currentState).toBe("open");
+    expect(events).toHaveLength(1);
+    expect(channel.sequence).toBe(2n);
+    expect(canConsume(recovery, { streamGen: 1 })).toBe(true);
+
+    const [hello] = sentMessages(socket);
+    if (hello?.body.case !== "hello") {
+      throw new Error("expected Hello");
+    }
+    expect(hello.body.value.resumeAfter).toBe(0n);
+    expect(hello.body.value.resumeScope).toHaveLength(0);
+  });
+
+  it("G-03 freezes the Fresh ticket so a later attempt cannot be borrowed", () => {
+    const factory = new SocketFactory();
+    const events: PushEvent[] = [];
+    const fences: import("../models").TransactionFence[] = [];
+    let recovery: RecoveryState = createRecoveryState({
+      phase: "freshConnecting",
+      transportState: "closed",
+      batch: 1,
+      attempt: 1,
+      gen: 3,
+      streamGen: 0,
+      observedEpoch: "test-epoch",
+      epochVerified: true,
+      pendingRecoveryTxn: true,
+      freshChannels: "unverified",
+      txnTicket: { batch: 1, attempt: 1, epoch: "test-epoch" },
+      businessState: {
+        kind: "stale",
+        epoch: "test-epoch",
+        source: "memory",
+        since: null,
+        proof: null,
+      },
+    });
+    const channel = new PushChannel({
+      url: "/ws",
+      pingIntervalMs: 0,
+      socketFactory: factory.factory,
+      onEvent: (event) => events.push(event),
+      readRecoveryState: () => recovery,
+      onStreamOpen: (fence) => {
+        recovery = { ...recovery, streamGen: fence.streamGen };
+      },
+      onWelcome: (welcome, fence) => {
+        fences.push(fence);
+        const result = applyWelcomeCallback(recovery, welcome, fence);
+        recovery = result.state;
+        return result.accept;
+      },
+    });
+
+    channel.resumeConsumption();
+    const socket = factory.latest;
+    socket.open();
+    // The application moved on to a newer attempt while this socket was in flight.
+    recovery = {
+      ...recovery,
+      attempt: 2,
+      txnTicket: { batch: 1, attempt: 2, epoch: "test-epoch" },
+    };
+    socket.deliver(welcomeFrame({ sequence: 1, epoch: "test-epoch", channels: 5 }));
+
+    expect(fences[0]).toEqual({ streamGen: 1, batch: 1, attempt: 1 });
+    expect(recovery.phase).toBe("freshConnecting");
+    expect(recovery.attempt).toBe(2);
+    expect(channel.currentState).not.toBe("open");
+    expect(events).toHaveLength(0);
+    expect(canConsume(recovery, { streamGen: 1 })).toBe(false);
+  });
+
+  it("closes a Fresh handshake that times out without arming a retry", () => {
+    const { channel, clock, factory, freshFailures } = harness({
+      pingIntervalMs: 0,
+      handshakeTimeoutMs: 500,
+      backoff: { initialMs: 10, factor: 1, maxMs: 10, jitterMs: 0 },
+      freshTicket: { batch: 1, attempt: 1, epoch: "epoch-a" },
+    });
+    channel.connect();
+    refuse(factory.latest);
+    channel.resumeConsumption();
+    const fresh = factory.latest;
+    fresh.open();
+
+    clock.advance(500);
+    expect(freshFailures).toHaveLength(1);
+    expect(freshFailures[0]?.fence).toEqual({ streamGen: 2, batch: 1, attempt: 1 });
+    expect(channel.currentState).toBe("closed");
+    expect(factory.count).toBe(2);
+
+    clock.advance(60_000);
+    expect(factory.count).toBe(2);
+  });
+
+  it("closes a Fresh connection that drops before Welcome without reconnecting", () => {
+    const { channel, clock, factory, freshFailures } = harness({
+      pingIntervalMs: 0,
+      backoff: { initialMs: 10, factor: 1, maxMs: 10, jitterMs: 0 },
+      freshTicket: { batch: 1, attempt: 1, epoch: "epoch-a" },
+    });
+    channel.connect();
+    refuse(factory.latest);
+    channel.resumeConsumption();
+    const fresh = factory.latest;
+    fresh.open();
+    fresh.drop(1006);
+
+    expect(freshFailures).toHaveLength(1);
+    expect(channel.currentState).toBe("closed");
+    expect(factory.count).toBe(2);
+
+    clock.advance(60_000);
+    expect(factory.count).toBe(2);
+  });
+
+  it("refuses to open a Fresh socket without a recovery ticket", () => {
+    const { channel, factory, log } = harness({ pingIntervalMs: 0 });
+    channel.connect();
+    factory.latest.open();
+    factory.latest.deliver(welcomeFrame({ sequence: 1 }));
+
+    channel.resumeConsumption();
+
+    expect(factory.count).toBe(1);
+    expect(log.some((entry) => entry.message.includes("no recovery ticket"))).toBe(true);
+  });
+
 });

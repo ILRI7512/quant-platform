@@ -40,6 +40,7 @@ import type {
   PushEvent,
   PushState,
   RecoveryState,
+  RecoveryTicket,
   ResyncRequest,
   StreamFence,
   TransactionFence,
@@ -173,6 +174,15 @@ export interface PushChannelOptions {
   /** Called when the channel cannot recover by retrying at all. */
   readonly onFatal?: (reason: string, fence: StreamFence) => void;
   /**
+   * Called once when a ticket-bound Fresh connection fails before its Welcome
+   * is committed (socket closed, handshake timeout, refused frame).
+   *
+   * A Fresh attempt is never retried automatically: only the upper layer, after
+   * the human authorises another attempt, may open one. The channel therefore
+   * stops instead of scheduling a retry.
+   */
+  readonly onFreshFailure?: (reason: string, fence: TransactionFence) => void;
+  /**
    * How many consecutive refusals to tolerate.
    *
    * Each refusal already stops automatic retrying; this bound catches the case
@@ -283,6 +293,14 @@ export class PushChannel {
   private resyncNotified = false;
   /** Consecutive refusals, reset by any successful recovery. */
   private resyncAttempts = 0;
+  /**
+   * Ticket frozen when this Fresh connection was authorised.
+   *
+   * It must never be re-read from the recovery snapshot when a Welcome or a
+   * failure arrives: doing that would caption an old socket with a newer
+   * attempt, which is exactly the confusion G-03 exists to prevent.
+   */
+  private freshTicket: RecoveryTicket | null = null;
   private readonly maxResyncAttempts: number;
 
   public constructor(private readonly options: PushChannelOptions = {}) {
@@ -337,6 +355,12 @@ export class PushChannel {
 
   /** The fencing key for a recovery callback current at this moment. */
   private transactionFence(): TransactionFence {
+    const ticket = this.freshTicket;
+    if (ticket !== null) {
+      // A Fresh connection is captioned with the identity frozen when the
+      // human authorised it, not with whatever the controller says now.
+      return { streamGen: this.streamGen, batch: ticket.batch, attempt: ticket.attempt };
+    }
     const state = this.recoveryState();
     return {
       streamGen: this.streamGen,
@@ -387,6 +411,7 @@ export class PushChannel {
    */
   public close(): void {
     this.stopped = true;
+    this.freshTicket = null;
     this.resyncNotified = false;
     this.clearTimers();
     this.setState("closed");
@@ -411,7 +436,19 @@ export class PushChannel {
    * that the application's state is consistent with any later position.
    */
   public resumeConsumption(): void {
-    this.rebuildFresh("upper layer confirmed its state was rebuilt");
+    // The ticket was frozen by the controller when the human confirmed. If the
+    // snapshot carries none, this is not a ticket-bound Fresh connection and it
+    // must not be opened as one.
+    const ticket = this.recoveryState()?.txnTicket ?? null;
+    if (ticket === null) {
+      this.log("warn", "Fresh connection refused locally: no recovery ticket is in force");
+      return;
+    }
+    this.freshTicket = ticket;
+    // A previous Fresh attempt ended in `closed`; this explicit, human-confirmed
+    // call is the only thing allowed to reopen it.
+    this.stopped = false;
+    this.rebuildFresh("upper layer confirmed its state was rebuilt", true);
   }
 
   /**
@@ -425,10 +462,10 @@ export class PushChannel {
   }
 
   /** Drops every cached position and opens a fresh connection. */
-  private rebuildFresh(reason: string): void {
+  private rebuildFresh(reason: string, allowClosed = false): void {
     // `failed` is terminal for automation: retrying is what the bound was there
     // to stop, and a human deciding to start over means a new channel.
-    if (this.stopped || this.state === "failed" || this.state === "closed") {
+    if (this.stopped || this.state === "failed" || (!allowClosed && this.state === "closed")) {
       return;
     }
     this.discardSocket();
@@ -537,6 +574,11 @@ export class PushChannel {
         this.setState("closed");
         return;
       }
+      // A Fresh attempt is never retried automatically: a lost socket means
+      // the upper layer must decide whether to authorise another one.
+      if (this.failFresh(`socket closed (code ${event.code ?? 0}) before Welcome`)) {
+        return;
+      }
       // Nothing to retry towards: the position was refused, or the failure is
       // one that repeating cannot fix. Reconnecting here is what produced the
       // one-connection-per-second loop this state exists to stop.
@@ -612,6 +654,16 @@ export class PushChannel {
         };
         const callbackFence = this.transactionFence();
         const accepted = this.options.onWelcome?.(welcome, callbackFence);
+        // The ticket is spent once the upper layer has moved off
+        // `freshConnecting`, whether it committed, refused or went fatal. A
+        // dropped Welcome on the same attempt keeps it so a retried frame is
+        // still captioned with the identity that authorised this socket.
+        const phaseAfter = this.recoveryState()?.phase ?? null;
+        const leftFreshConnecting =
+          phaseAfter !== null && phaseAfter !== "freshConnecting";
+        if (accepted === true || leftFreshConnecting) {
+          this.freshTicket = null;
+        }
         if (accepted === false) {
           // S7: the application refused this Welcome (a recovery transaction is
           // in progress, a Fresh ticket no longer matches, or the stream is
@@ -855,8 +907,40 @@ export class PushChannel {
     this.options.onFatal?.(detail, fence);
   }
 
+  /**
+   * Ends a ticket-bound Fresh attempt without scheduling another one.
+   *
+   * Returns false when no Fresh attempt is in flight, so ordinary reconnect
+   * failures keep their normal backoff behaviour.
+   */
+  private failFresh(reason: string): boolean {
+    const ticket = this.freshTicket;
+    if (ticket === null) {
+      return false;
+    }
+    const fence: TransactionFence = {
+      streamGen: this.streamGen,
+      batch: ticket.batch,
+      attempt: ticket.attempt,
+    };
+    this.freshTicket = null;
+    this.stopped = true;
+    this.clearTimers();
+    this.discardSocket(reason);
+    this.setState("closed");
+    this.log("warn", `Fresh connection failed before Welcome: ${reason}; not retrying`);
+    this.options.onFreshFailure?.(reason, fence);
+    return true;
+  }
+
   /** Closes the current attempt and schedules the next one. */
   private failCurrent(reason: string, overrideDelayMs?: number): void {
+    // Failures during a ticket-bound Fresh attempt are reported upwards and stop
+    // the channel; scheduling the normal retry would re-offer the refused
+    // position (or reopen Fresh) without the human's authorisation.
+    if (this.failFresh(reason)) {
+      return;
+    }
     this.clearTimers();
     this.discardSocket(reason);
     if (this.stopped) {

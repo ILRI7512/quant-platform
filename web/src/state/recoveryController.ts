@@ -493,6 +493,12 @@ export function applyOrdinaryWelcome(
   if (state.phase !== "steady") {
     return state;
   }
+  // D-07: a second Welcome on the stream that is already committed is a repeat,
+  // not a new transaction. It may not reset integrity, advance gen or start a
+  // rebuild.
+  if (welcome.streamGen === state.streamGen) {
+    return state;
+  }
   const epoch = readEpoch(welcome.epoch);
   if (!epoch.ok) {
     return {
@@ -833,6 +839,7 @@ export type FreshCommitStatus =
   | "committed"
   | "ignored_phase"
   | "ticket_mismatch"
+  | "resume_after_mismatch"
   | "invalid_epoch"
   | "epoch_changed"
   | "resync_rejected"
@@ -858,6 +865,12 @@ export function commitFreshWelcome(
     ticket.attempt !== state.attempt
   ) {
     return { state, status: "ticket_mismatch" };
+  }
+  // V1: a Fresh connection is only valid if the server also treated it as
+  // fresh. A non-zero resume_after means this Welcome answers a resumption we
+  // never requested; it must not be committed as the rebuild's result.
+  if (welcome.resumeAfter !== 0n) {
+    return { state, status: "resume_after_mismatch" };
   }
 
   const epoch = readEpoch(welcome.epoch);
@@ -1038,6 +1051,31 @@ export function applyProbeOutcome(
  */
 export function failRebuildEvidence(state: RecoveryState, fence: TransactionFence): RecoveryState {
   if (state.phase !== "rebuilding" || !isCurrentCallback(state, fence)) {
+    return state;
+  }
+  return {
+    ...state,
+    phase: "rebuildFailed",
+    transportState: "closed",
+    finalTicketVerified: false,
+    pendingRecoveryTxn: true,
+    freshChannels: "unverified",
+    txnTicket: null,
+  };
+}
+
+/**
+ * §7.4: a Fresh attempt that fails before its Welcome is committed (socket
+ * lost, handshake timeout, protocol failure) fails closed.
+ *
+ * It is retryable only through the explicit user action that starts a new
+ * attempt; nothing here schedules a retry, and consumption stays impossible.
+ */
+export function failFreshAttempt(
+  state: RecoveryState,
+  fence: TransactionFence,
+): RecoveryState {
+  if (state.phase !== "freshConnecting" || !isCurrentCallback(state, fence)) {
     return state;
   }
   return {

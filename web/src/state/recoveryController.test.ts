@@ -16,6 +16,7 @@ import {
   commitFreshWelcome,
   completeRecoveryEvidence,
   confirmRecovery,
+  failFreshAttempt,
   createIntegrityRecord,
   createRecoveryState,
   hasRecoveryEvidence,
@@ -1104,5 +1105,197 @@ describe("D33-C rebuild evidence, business state and confirmation (C/B/S)", () =
     expect(result.state.gen).toBe(state.gen);
     expect(result.state.businessState.kind).toBe("stale");
     expect(canConsume(result.state, { streamGen: reopened.streamGen })).toBe(false);
+  });
+});
+
+describe("D33-D Fresh handshake and channel validation (C/E/D/G)", () => {
+  function freshState(overrides: Partial<RecoveryState> = {}): RecoveryState {
+    return createRecoveryState({
+      phase: "freshConnecting",
+      transportState: "closed",
+      batch: 1,
+      attempt: 1,
+      gen: 3,
+      streamGen: 5,
+      observedEpoch: E1,
+      epochVerified: true,
+      pendingRecoveryTxn: true,
+      freshChannels: "unverified",
+      txnTicket: { batch: 1, attempt: 1, epoch: E1 },
+      businessState: { kind: "stale", epoch: E1, source: "memory", since: null, proof: null },
+      ...overrides,
+    });
+  }
+
+  it("E-12 treats a first, complete Welcome as a steady connection", () => {
+    const result = applyInitialWelcome(createRecoveryState(), welcome());
+    expect(result.phase).toBe("steady");
+    expect(result.finalTicketVerified).toBe(true);
+    expect(result.freshChannels).toBe("verified");
+    expect(result.gen).toBe(0);
+    expect(canConsume(result, { streamGen: result.streamGen })).toBe(true);
+  });
+
+  it("E-13 makes a first Welcome without an epoch fatal", () => {
+    const result = applyInitialWelcome(createRecoveryState(), welcome({ epoch: "" }));
+    expect(result.phase).toBe("fatal");
+    expect(result.epochVerified).toBe(false);
+    expect(result.integrity?.kind).toBe("epoch_unverified");
+    expect(canConsume(result, { streamGen: result.streamGen })).toBe(false);
+  });
+
+  it("E-14 makes a first Welcome without HEALTH fatal and advances no generation", () => {
+    const result = applyInitialWelcome(
+      createRecoveryState(),
+      welcome({ channels: ["SYSTEM", "LOG"] }),
+    );
+    expect(result.phase).toBe("fatal");
+    expect(result.freshChannels).toBe("missingRequired");
+    expect(result.finalTicketVerified).toBe(false);
+    expect(result.gen).toBe(0);
+    expect(canConsume(result, { streamGen: result.streamGen })).toBe(false);
+  });
+
+  it("E-16 accepts a first Welcome without the optional LOG channel as degraded", () => {
+    const result = applyInitialWelcome(
+      createRecoveryState(),
+      welcome({ channels: ["SYSTEM", "HEALTH"] }),
+    );
+    expect(result.phase).toBe("steady");
+    expect(result.freshChannels).toBe("degraded");
+    expect(canConsume(result, { streamGen: result.streamGen })).toBe(true);
+  });
+
+  it("C-03 commits a Fresh Welcome with a matching ticket, required channels and no resync", () => {
+    const state = freshState();
+    const result = commitFreshWelcome(state, welcome({ streamGen: 5, epoch: E1 }));
+    expect(result.status).toBe("committed");
+    expect(result.state.phase).toBe("steady");
+    expect(result.state.gen).toBe(state.gen + 1);
+    expect(result.state.freshChannels).toBe("verified");
+    expect(result.state.txnTicket).toBeNull();
+    expect(canConsume(result.state, { streamGen: 5 })).toBe(true);
+  });
+
+  it("C-04 keeps a Fresh Welcome without HEALTH fatal, stale and unconsumable", () => {
+    const state = freshState();
+    const result = commitFreshWelcome(
+      state,
+      welcome({ streamGen: 5, epoch: E1, channels: ["SYSTEM", "LOG"] }),
+    );
+    expect(result.status).toBe("required_channels_missing");
+    expect(result.state.phase).toBe("fatal");
+    expect(result.state.freshChannels).toBe("missingRequired");
+    expect(result.state.gen).toBe(state.gen);
+    expect(result.state.pendingRecoveryTxn).toBe(false);
+    expect(canConsume(result.state, { streamGen: 5 })).toBe(false);
+  });
+
+  it("C-05 commits a Fresh Welcome without LOG as degraded and consumable", () => {
+    const state = freshState();
+    const result = commitFreshWelcome(
+      state,
+      welcome({ streamGen: 5, epoch: E1, channels: ["SYSTEM", "HEALTH"] }),
+    );
+    expect(result.status).toBe("committed");
+    expect(result.state.phase).toBe("steady");
+    expect(result.state.freshChannels).toBe("degraded");
+    expect(result.state.gen).toBe(state.gen + 1);
+    expect(canConsume(result.state, { streamGen: 5 })).toBe(true);
+  });
+
+  it("V1 rejects a Fresh Welcome that resumed rather than starting fresh", () => {
+    const state = freshState();
+    const result = commitFreshWelcome(state, welcome({ streamGen: 5, epoch: E1, resumeAfter: 9n }));
+    expect(result.status).toBe("resume_after_mismatch");
+    expect(result.state).toBe(state);
+    expect(canConsume(result.state, { streamGen: 5 })).toBe(false);
+  });
+
+  it("V4 turns a Fresh Welcome that demands a resync into rebuildFailed", () => {
+    const state = freshState();
+    const result = commitFreshWelcome(
+      state,
+      welcome({ streamGen: 5, epoch: E1, resyncRequired: true }),
+    );
+    expect(result.status).toBe("resync_rejected");
+    expect(result.state.phase).toBe("rebuildFailed");
+    expect(result.state.pendingRecoveryTxn).toBe(true);
+    expect(result.state.txnTicket).toBeNull();
+    expect(canConsume(result.state, { streamGen: 5 })).toBe(false);
+  });
+
+  it("D-07 ignores a repeated Welcome on the stream that is already committed", () => {
+    const steady = steadyState();
+    const repeated = applyOrdinaryWelcome(
+      steady,
+      welcome({ streamGen: steady.streamGen, epoch: E1, resumeAfter: 0n }),
+    );
+    expect(repeated).toBe(steady);
+    expect(repeated.gen).toBe(steady.gen);
+    expect(repeated.phase).toBe("steady");
+    expect(repeated.integrity).toBe(steady.integrity);
+
+    const viaCallback = applyWelcomeCallback(
+      steady,
+      welcome({ streamGen: steady.streamGen, epoch: E1, resumeAfter: 0n }),
+      fenceOf(steady),
+    );
+    expect(viaCallback.state.phase).toBe("steady");
+    expect(viaCallback.state.gen).toBe(steady.gen);
+  });
+
+  it("G-03 drops a Fresh Welcome from an older attempt and keeps the ticket check honest", () => {
+    const older = freshState();
+    const newer: RecoveryState = {
+      ...older,
+      attempt: 2,
+      txnTicket: { batch: 1, attempt: 2, epoch: E1 },
+    };
+    const viaCallback = applyWelcomeCallback(
+      newer,
+      welcome({ streamGen: 5, epoch: E1 }),
+      fenceOf(older),
+    );
+    expect(viaCallback.action).toBe("dropped");
+    expect(viaCallback.state).toBe(newer);
+    expect(viaCallback.state.phase).toBe("freshConnecting");
+
+    const mismatched = commitFreshWelcome(
+      { ...newer, txnTicket: { batch: 1, attempt: 1, epoch: E1 } },
+      welcome({ streamGen: 5, epoch: E1 }),
+    );
+    expect(mismatched.status).toBe("ticket_mismatch");
+    expect(mismatched.state.phase).toBe("freshConnecting");
+  });
+
+  it("failFreshAttempt freezes a retryable failure and ignores an older attempt", () => {
+    const state = freshState();
+    const failed = failFreshAttempt(state, fenceOf(state));
+    expect(failed.phase).toBe("rebuildFailed");
+    expect(failed.attempt).toBe(state.attempt);
+    expect(failed.pendingRecoveryTxn).toBe(true);
+    expect(failed.txnTicket).toBeNull();
+    expect(canConsume(failed, { streamGen: 5 })).toBe(false);
+
+    const newer: RecoveryState = { ...state, attempt: 2 };
+    expect(failFreshAttempt(newer, fenceOf(state))).toBe(newer);
+  });
+
+  it("C-19 keeps consumption closed between confirmation and the Fresh commit", () => {
+    const steady = steadyState();
+    const rebuilding = beginRecovery(steady);
+    const fence = fenceOf(rebuilding);
+    const awaiting = applyProbeOutcome(rebuilding, fence, "success");
+    const freshConnecting = confirmRecovery(awaiting, fence);
+    expect(freshConnecting.phase).toBe("freshConnecting");
+    expect(canConsume(freshConnecting, { streamGen: freshConnecting.streamGen })).toBe(false);
+
+    const committed = commitFreshWelcome(
+      { ...freshConnecting, streamGen: 8 },
+      welcome({ streamGen: 8, epoch: E1 }),
+    );
+    expect(committed.status).toBe("committed");
+    expect(canConsume(committed.state, { streamGen: 8 })).toBe(true);
   });
 });
