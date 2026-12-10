@@ -403,7 +403,7 @@ public resumeConsumption(options?: { appliedThrough?: number }): void;
 | C-17 | ✅ 通过（先红后绿） | 红：61 个 socket；绿：1 个 |
 | C-20 | ✅ 通过 | 复用既有「断线后按已处理位置重连」用例，未退化 |
 | C-26 | ✅ 通过（D33-F 补齐） | `web/src/App.c26.test.ts` 以文件级 `// @vitest-environment happy-dom` 在真实 DOM 中渲染 `App`，断言 rebuilding 下 stale/unknown 业务状态分别显示为不可用，且不出现 `Valid for epoch` / `continuous`。`happy-dom` 仅为 devDependency，未进入生产依赖或 bundle |
-| C-27 / C-28 | ❌ **未编写** | 需要 `journal_capacity` 很小的专用引擎配置才能在一次测试里触发淘汰；现有 `scripts/integration.sh` 用的是开发配置，跑不出淘汰窗口。本轮以 C-17 的 unit 级证据替代，端到端用例留待 D-30-A 验收时补。**不得读作已通过** |
+| C-27 / C-28 | ✅ 通过（2026-12-10） | `web/src/api/liveJournal.test.ts` 在专用 `config/journal-small.toml`（`journal_capacity = 4`）下以真实引擎、真实 WebSocket 与真实 gRPC 请求执行两条独立用例。C-27 先消费一条 LOG 记录位置，关闭连接后用真实 `GetHealth` 审计事件填满 journal，再以新鲜 `PushProbe` 读到 `first_available_sequence > lastSequence + 1` 后重连，观察到一次 `resync_required` 且不再创建 socket。C-28 第一次只订 `LOG`，重连时请求 `LOG+HEALTH` 而恢复范围仍为 `LOG`，服务端拒绝后同样只通知一次并停止握手。`scripts/integration.ps1` / `integration.sh` 增加独立阶段并在结束后恢复调用方原配置。 |
 
 ### 9.3 D33-F 定点收尾（2026-12-10）
 
@@ -412,9 +412,9 @@ public resumeConsumption(options?: { appliedThrough?: number }): void;
 | 测试矩阵 70 条（E/H/C/D/B/S/G） | ✅ 全部有可追溯的 `it` 标题与断言，分布在 `web/src/state/recoveryController.test.ts`、`web/src/state/recoveryMatrix.test.ts`、`web/src/api/pushChannel.test.ts` |
 | C-26 | ✅ 真实 DOM（`happy-dom`，devDependency），见 §9.2 |
 | C-10 / D-09 / D-02 行为偏差 | ✅ 按冻结设计 v8 §17 修正，并补充状态迁移、integrity 与消费门断言 |
-| C-27 / C-28 | ❌ 仍需 `journal_capacity` 很小的专用引擎配置，未执行 |
+| C-27 / C-28 | ✅ 已由专用 live 阶段执行，见 §9.2 |
 
-**D-30-D 结论不变：仍为 Conditional Pass。** D33-F 只补齐客户端测试矩阵与 C-26，不构成 D-30-D 正式通过；C-27/C-28 的端到端证据仍缺。
+**D-30-D 结论不变：仍为 Conditional Pass。** D33-F 只补齐客户端测试矩阵与 C-26；C-27/C-28 已于 2026-12-10 由真实引擎 live 测试通过（见 §9.2），但 D-30-D 是否转正式通过仍须人工验收，不由本轮自行判定。
 
 **C-21 与规则的冲突及取舍**：本表原写「epoch 变化 → 触发 `onResynchronisationRequired({reason:"epoch_changed"})`」，但任务书规则 D 要求「保留原有 epoch 变化处理兼容性」。实现按任务书执行：epoch 变化仍走既有路径（丢弃旧位置、把新 epoch 交给上层、连接保持 `open`），**不进入 `resync_required`**，也不覆盖 `sequence = 0`。因此 C-21 的断言改为「`onEpochChange` 恰好 1 次、`sequence === 0n`、状态为 `open`、`onResynchronisationRequired` 零调用」。协议没有细分拒绝原因，客户端也不猜。
 
@@ -465,7 +465,7 @@ public resumeConsumption(options?: { appliedThrough?: number }): void;
 | D-30-C | Gap / ReplayComplete / `resync_required` 三条路径统一 | D-30-B、D-13-C | 4 |
 | D-13-C | `Gap` 帧与 `contains_gap` | — | 可与 D-30-D 并行 |
 
-D-30-D 的完成条件：C-11…C-26 全绿（`live` 两条 C-27/C-28 可随 D-30-A 一起验收），且 C-17 在修复前必须被证明为红。
+D-30-D 的完成条件：C-11…C-28 全绿，且 C-17 在修复前必须被证明为红。C-27/C-28 已由专用 live 阶段执行；D-30-D 仍待人工验收。
 
 ---
 

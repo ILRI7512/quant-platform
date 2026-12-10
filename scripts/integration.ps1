@@ -23,6 +23,9 @@ $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $root
 
 $config = if ($env:QUANT_CONFIG) { $env:QUANT_CONFIG } else { 'config/dev.toml' }
+# Remember what the caller asked for. Dedicated stages below switch the
+# configuration and must return to this value, not to a hard-coded default.
+$originalConfig = $config
 $grpcPort = if ($env:QUANT_GRPC_PORT) { $env:QUANT_GRPC_PORT } else { 50051 }
 $pushPort = if ($env:QUANT_PUSH_PORT) { $env:QUANT_PUSH_PORT } else { 50052 }
 $engineUrl = "http://127.0.0.1:$grpcPort"
@@ -113,6 +116,40 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Web suite failed' }
     }
     finally { Pop-Location }
+
+    # -----------------------------------------------------------------------
+    # Journal eviction and scope expansion (D-30-D C-27/C-28)
+    #
+    # A dedicated engine with a four-frame journal is the only deterministic
+    # way to force eviction. The normal engine is stopped first and the
+    # caller's configuration is restored afterwards, whether the stage passes
+    # or fails, so the test-only config cannot leak into the crash recovery or
+    # authentication stages.
+    # -----------------------------------------------------------------------
+    Write-Stage 'Web journal eviction and scope expansion'
+    Stop-Engine
+
+    $config = 'config/journal-small.toml'
+    $env:QUANT_JOURNAL_TEST = '1'
+    try {
+        Start-Engine
+        Push-Location 'web'
+        try {
+            $env:QUANT_ENGINE_URL = $engineUrl
+            $env:QUANT_PUSH_URL = $pushUrl
+            npx vitest run src/api/liveJournal.test.ts
+            if ($LASTEXITCODE -ne 0) { throw 'Web journal suite failed' }
+        }
+        finally { Pop-Location }
+    }
+    finally {
+        Remove-Item Env:QUANT_JOURNAL_TEST -ErrorAction SilentlyContinue
+        Stop-Engine
+        $config = $originalConfig
+    }
+
+    Start-Engine
+    Write-Host "restored the configured engine as pid $($script:engine.Id)"
 
     # Crash and recovery: a hard kill leaves no chance to run cleanup, which is
     # the case a graceful-restart test would hide.
@@ -230,9 +267,9 @@ try {
 
     Remove-Item Env:QUANT_AUTH_TOKEN -ErrorAction SilentlyContinue
     Stop-Engine
-    $config = 'config/dev.toml'
+    $config = $originalConfig
     Start-Engine
-    Write-Host "restored the open-policy engine as pid $($script:engine.Id)"
+    Write-Host "restored the configured engine as pid $($script:engine.Id)"
 
     Write-Stage 'All integration stages passed'
 }

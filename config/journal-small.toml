@@ -1,0 +1,119 @@
+# Quant Platform — journal-eviction integration configuration
+#
+# A copy of config/dev.toml whose only setting change is a tiny
+# [websocket] journal_capacity, so the C-27 stage can force eviction.
+#
+# This file is safe to commit: it contains no credentials. Secrets are read
+# from the environment (see SECURITY.md) and never from TOML.
+
+mode = "core"
+
+[server]
+host = "127.0.0.1"
+port = 50051
+# Empty list = no CORS origins are allowed. Add the Vite dev origin here when
+# a browser client must reach the engine directly instead of via the proxy.
+allowed_origins = []
+max_message_bytes = 4194304
+
+[websocket]
+# Independent push channel for market data, order state and log streaming.
+# gRPC-Web covers request/response and server streaming; this channel carries
+# what a request cannot: server-initiated frames on a long-lived socket.
+enabled = true
+host = "127.0.0.1"
+port = 50052
+path = "/ws"
+# Browser origins allowed to open the socket. The Vite dev server is added by
+# the Web dev proxy, which rewrites Origin; empty means "no browser origin is
+# allowed", which is the safe default for a headless deployment.
+allowed_origins = []
+max_frame_bytes = 4194304
+event_buffer = 256
+# Frames retained for replay after a reconnect. Deliberately tiny in this
+# test-only configuration: the C-27 stage fills the ring and then proves that a
+# reconnect older than it is refused instead of silently trusted.
+journal_capacity = 4
+heartbeat_ms = 5000
+
+[logging]
+level = "info"
+json = false
+
+[safety]
+# Runtime guard, not the only guard: the risk layer (M1) re-checks every
+# order. Live trading stays off for the whole M0–M2 scope.
+live_trading_enabled = false
+read_only_account = true
+
+[auth]
+# Shared-secret gate for both transports. Off by default so a fresh checkout
+# runs without setup; turn it on for anything shared.
+#
+# The token is never written here. This block names the *environment variable*
+# that holds it, so this file stays safe to commit (SECURITY.md §4).
+enabled = false
+token_env = "QUANT_AUTH_TOKEN"
+# The liveness probe must answer before a caller has a credential, or a load
+# balancer cannot check the process at all. Keep this list to that one method.
+exempt_methods = ["/quant.v1.system.SystemService/Ping"]
+
+[tls]
+# Off by default, so a fresh checkout needs no certificates. Not merely a
+# convenience: `Config::validate` refuses to start when either listener binds a
+# non-loopback address with this false, so opening the engine to the network is
+# a two-setting change and the compiler of the config rejects the half of it
+# that leaks (SECURITY.md §4, ADR-0014).
+enabled = false
+
+# PEM certificate chain, leaf first. Paths, never inline PEM: a private key
+# pasted into this file ends up committed.
+cert_path = ""
+# PEM private key matching the leaf. Read once at startup; the bytes are never
+# logged.
+key_path = ""
+
+# Uncomment to require client certificates. A browser cannot present one, so
+# leave it unset unless every caller is a process you control; the token in
+# [auth] already authenticates callers either way.
+# client_ca_path = "certs/client-ca.pem"
+
+# ---------------------------------------------------------------------------
+# Supervised worker processes (M3, ADR-0015)
+# ---------------------------------------------------------------------------
+# Nothing here runs yet: M3.1 shipped the schema and its validation only, the
+# supervisor arrives in M3.2..M3.8. The block is left commented out on purpose
+# so that a checkout behaves exactly as it did in M2.
+#
+# Six rules are enforced at load time (`crates/engine/src/config/workers.rs`),
+# and a violation is a startup error naming both the worker and the rule:
+#
+#   name            lowercase letters, digits and '-'; unique across workers
+#   heartbeat-window  heartbeat_timeout_ms > heartbeat_interval_ms
+#   start-timeout     start_timeout_ms >= 1000
+#   command         non-empty and resolvable *when enabled = true*
+#   restart-bounds  max_attempts >= 1, budget_window_ms >= base_delay_ms
+#   credentials     no -password / -token / -api-key shaped flag on the argv
+#
+# `enabled = false` is exempt from the command rule and looks at no filesystem,
+# so keeping a stale entry switched off is always safe. Credentials belong in
+# `env`, never on the command line (SECURITY.md §4).
+#
+# [[workers]]
+# name = "python-runtime"
+# enabled = false
+# command = "python"
+# args = ["-m", "quant_runtime", "worker"]
+# start_timeout_ms = 5000
+# heartbeat_interval_ms = 1000
+# heartbeat_timeout_ms = 3000
+# grace_shutdown_ms = 5000
+# grace_terminate_ms = 2000
+# [workers.env]
+# QUANT_WORKER_MODE = "stdio"
+# [workers.restart]
+# base_delay_ms = 1000
+# max_delay_ms = 60000
+# max_attempts = 5
+# budget_window_ms = 300000
+# stable_reset_ms = 60000

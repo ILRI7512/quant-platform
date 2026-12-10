@@ -17,6 +17,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 CONFIG="${QUANT_CONFIG:-config/dev.toml}"
+# Remember what the caller asked for. Dedicated stages below switch the
+# configuration and must return to this value, not to a hard-coded default.
+ORIGINAL_CONFIG="$CONFIG"
 GRPC_PORT="${QUANT_GRPC_PORT:-50051}"
 PUSH_PORT="${QUANT_PUSH_PORT:-50052}"
 ENGINE_URL="http://127.0.0.1:${GRPC_PORT}"
@@ -115,6 +118,40 @@ say "Web transports against a live engine"
   node scripts/gen-proto.mjs --if-needed || fail "Web protocol generation"
   QUANT_ENGINE_URL="$ENGINE_URL" QUANT_PUSH_URL="$PUSH_URL" npx vitest run
 ) || fail "Web suite"
+
+# ---------------------------------------------------------------------------
+# Journal eviction and scope expansion (D-30-D C-27/C-28)
+#
+# A dedicated engine with a four-frame journal is the only deterministic way
+# to force eviction. The normal engine is stopped first and the caller's
+# configuration is restored afterwards, whether the stage passes or fails, so
+# this test-only config cannot leak into the crash recovery or authentication
+# stages below.
+# ---------------------------------------------------------------------------
+say "Web journal eviction and scope expansion"
+stop_engine
+
+CONFIG="config/journal-small.toml"
+export QUANT_JOURNAL_TEST=1
+start_engine
+echo "journal-eviction engine pid $ENGINE_PID, log $LOG_FILE"
+
+journal_status=0
+(
+  cd web
+  QUANT_ENGINE_URL="$ENGINE_URL" QUANT_PUSH_URL="$PUSH_URL" \
+    npx vitest run src/api/liveJournal.test.ts
+) || journal_status=$?
+
+unset QUANT_JOURNAL_TEST
+stop_engine
+CONFIG="$ORIGINAL_CONFIG"
+if (( journal_status != 0 )); then
+  fail "Web journal suite"
+fi
+
+start_engine
+echo "restored the configured engine as pid $ENGINE_PID"
 
 # ---------------------------------------------------------------------------
 # Crash and recovery
@@ -250,7 +287,7 @@ alive="$(probe_grpc_status Ping)"
 
 unset QUANT_AUTH_TOKEN
 stop_engine
-CONFIG="config/dev.toml" start_engine
-echo "restored the open-policy engine as pid $ENGINE_PID"
+CONFIG="$ORIGINAL_CONFIG" start_engine
+echo "restored the configured engine as pid $ENGINE_PID"
 
 say "All integration stages passed"
