@@ -1,14 +1,16 @@
-# D-33 客户端恢复边界修复——正式方案设计（v6）
+# D-33 客户端恢复边界修复——正式方案设计（v7）
 
 - 文档：docs/D33_CLIENT_RECOVERY_BOUNDARY_DESIGN.md
-- 版本：**v6（第六轮定点修订；替代 v1–v5，全文单一规范）**
-- 状态：**v6 定点修订完成，等待人工独立审查**（未实施）
-- 基线：main @ 5b64b5dbc3c8c72e44a135ff77c17f10f629e1ce（v5 提交），父提交 bd09fe77722937e7ff2e873de1daa408e16f28eb
-- 证据 HEAD：5b64b5d（v5 只改本文档，代码与 v2 提交 cf7cce9 相同；所有 文件:行 已在 v6 逐项重新核对）
+- 版本：**v7（第七轮定点修订；替代 v1–v6，全文单一规范）**
+- 状态：**v7 定点修订完成，等待人工独立审查**（未实施）
+- 基线：main @ 93a236c9fb25072d1d5751a4603973aa6cae8e73（v6 提交），父提交 5b64b5dbc3c8c72e44a135ff77c17f10f629e1ce
+- 证据 HEAD：93a236c（v6 只改本文档，代码与 v2 提交 cf7cce9 相同；所有 文件:行 已在 v7 逐项复核）
 - 修订日期：2026-12-10
 - 前置：D-30-D（Conditional Pass，未关闭）、D-13-B（服务端基线）、D-30-A（Blocked，本轮不启动）
 - 上游：docs/D30_CLIENT_RESYNC_DESIGN.md
-- 本轮授权：只改本文档 + 提交推送 + **只读** CI 失败调查；不改生产代码、测试代码、proto、生成物、依赖、锁文件、CI（v6 与 v5 相同）
+- 本轮授权：只改本文档 + 提交推送 + 只读核验 CI；不改生产代码、测试代码、proto、生成物、依赖、锁文件、CI
+
+> v7 修订目标：只修复最终人工审查发现的两个数据模型问题——（1）`IntegrityRecord.epoch` 的 `string` 必填定义与 `epoch_unverified` 迁移的「epoch 置 null」直接矛盾；（2）`gap` 只能表达单个区间，无法表示多缺口并集、无法完整归档历史缺口。v7 将完整性记录改为**按 kind 判别的联合类型**（每个 kind 有唯一合法字段组合），把单缺口改为**规范化缺口集合**（`gaps: GapInterval[]`，半开区间、排序、去重、重叠/相邻合并、幂等），并补齐归档规则、消费谓词审计与 13 条数据模型测试。v1–v6 的全部模型定义由本版覆盖替换，不存在两套完整性模型或两种缺口表示。
 
 > v6 修订目标：修复 v5 最终审查的三项 P1，定位 CI 失败——（1）T1 没有初始化消费谓词的全部必要条件，且首次 Fresh / 恢复 Fresh / 普通续传三条路径没有各自的完整迁移定义；（2）epoch 相等被当成序列空间与安全证明，未逐项审计依赖它的推导；（3）完整性记录未在消费谓词里绑定当前 observedEpoch，旧 epoch 异步结果可能污染新状态；（4）CI run 48463673769 的 Python job 失败需定位。v1–v5 的定义全部由本版覆盖替换，不存在两套状态、两套代次、两套完整性模型、两套通道模型或两套测试预期。
 
@@ -57,9 +59,9 @@
 | P1-1 | epoch 数据类型与比较契约未定义（文档写 `number \| null`，proto 与客户端均为 `string`） | 全文统一为 `string \| null`（与 `Welcome.epoch` 一致）；**只允许逐字节相等比较**，不得解析、排序或假设单调；空串视为缺失；新增 §11.0「epoch 的真实契约」，逐条区分可保证/不可保证的性质；epoch 变化使旧位置、旧通道授权、旧完整性记录、旧恢复证据失效，但**不**据此推断数据丢失 | `proto/quant/v1/events.proto:225`；`crates/engine-server/src/ws/hub.rs:36-53`、`:196`、`:342-355`；`web/src/api/frames.ts:33`、`web/src/api/pushChannel.ts:218`、`:486-497` | §11.0、§11.1、§1.3、§8.4 |
 | P1-2 | Fresh 通道状态四词混用，消费权限不一致 | 唯一四态模型 `unverified / verified / degraded / missingRequired`（§5.1.1）；**只有 `verified` 与 `degraded` 允许消费**；`unverified` 只允许出现在 awaitingConfirmation 与 freshConnecting；`missingRequired` 永不提交、永不开门；`degraded` 只表示可选通道缺失，不得解释为历史不完整 | `crates/engine-server/src/ws/channels.rs:17-33`、`:41-53`；`proto/quant/v1/events.proto:213-214`；`web/src/api/pushChannel.ts:199-200` | §5.1.1、§5.5、§7.3、§10.5、§13、§14、§17 |
 | P1-3 | epoch 相同/不同被当成业务状态安全结论；V-2 用了不可满足的验收标准 | 新增 §11.0.4：**相同 ≠ 业务状态有效；不同 ≠ 已证明丢失**。epoch 只用于排除「旧进程的位置/授权/证据」，业务状态是否有效只由 `BusinessStateRecord`（§11）判定；epoch 缺失或不可验证 → `epoch_unverified` → fatal（F-17）。V-2 拆成 **V-2a（可核验：同进程互异、同机重启高概率互异）** 与 **V-2b（不可证明：PID 复用 + 时钟回退 + 跨主机碰撞，客户端不可检测）**；不虚构解决能力 | `hub.rs:36-53`（PID + 纳秒 + 计数器，无主机标识、不持久化）；`hub.rs:39-45` 注释自述「uniqueness only has to hold across restarts on one machine」；`hub.rs:968-974`（两个 journal 的 epoch 必不同） | §11.0、§22.2、§22.3、§17 E 组 |
-| P2 | B-01/B-04 被标注为「持久化业务状态」场景，但当前禁止持久化（§11.6） | 复核后二者均为**页面内存残留**（断开重连后 React state 仍在），不依赖持久化，保留在当前矩阵；真正的持久化场景拆为未来扩展 `P-01/P-02`（D-10 前置，**不计入当前矩阵（57 条）**）；覆盖对照第 9 类改称「页面内存仍持有业务状态且 `resume_after=0`」；新增 E-09–E-11 三条 epoch 契约测试 | `web/src/hooks/usePlatformConnection.ts:78-89`（全内存）；全仓无业务状态 localStorage/IndexedDB | §17.5、§17.8、§17.9、§18 D-11 |
+| P2 | B-01/B-04 被标注为「持久化业务状态」场景，但当前禁止持久化（§11.6） | 复核后二者均为**页面内存残留**（断开重连后 React state 仍在），不依赖持久化，保留在当前矩阵；真正的持久化场景拆为未来扩展 `P-01/P-02`（D-10 前置，**不计入当前矩阵（70 条）**）；覆盖对照第 9 类改称「页面内存仍持有业务状态且 `resume_after=0`」；新增 E-09–E-11 三条 epoch 契约测试 | `web/src/hooks/usePlatformConnection.ts:78-89`（全内存）；全仓无业务状态 localStorage/IndexedDB | §17.5、§17.8、§17.9、§18 D-11 |
 
-### 0.4 v6 修订结论（本轮核心）
+### 0.4 v6 修订结论（保留，已被 v7 结果接续）
 
 | 编号 | 问题 | 本轮结论 | 依据 | 落点 |
 | --- | --- | --- | --- | --- |
@@ -92,6 +94,18 @@
 - 「业务状态持久化」当前不存在；本版只把它作为**未来扩展的前置条件**写进判据，不声称已具备检测能力（§11.6、§17.9）。
 - v6 的三项 P1 已闭合：三条连接路径各自初始化全部谓词字段（§5.4.1）；epoch 相等只在协议标签层面成立（§11.0.4.1 逐项审计）；完整性记录必须绑定当前 epoch 且旧结果无法写入（§10.1.1、I-27）。
 - v6 CI 调查有明确结论：Python job 失败于 runner 上 `127.0.0.1:50051` bind（os error 10013），非代码回归（§0.4 CI-1、D-12）。
+- v7 的两个数据模型缺陷已闭合：`IntegrityRecord` 改为按 `kind` 判别的联合类型（`epoch` 仅在 `epoch_unverified` 为 `null` 且 `reason` 必填）；`local_gap` 携带规范化缺口集合 `gaps: GapInterval[]`（半开区间、排序去重、重叠/相邻合并、幂等），归档保存该 epoch 的全部区间（§10.1.1–§10.1.3）。
+- v7 **不改变**任何消费权限语义：唯一消费谓词仍是 §5.5，`local_gap` 仍允许消费，`epoch_unverified` 仍唯一阻断；V-7 仍为未决（数据模型存在 ≠ 已实现）。
+
+### 0.7 v7 修订结论（本轮核心）
+
+| 编号 | 问题 | 本轮结论 | 依据 | 落点 |
+| --- | --- | --- | --- | --- |
+| P1-1 | `IntegrityRecord.epoch` 类型与 `epoch_unverified` 迁移矛盾 | 改为**判别联合**：`unproven/verified/local_gap` 的 `epoch` 必须是**非空** `EpochTag`（空串永不合法）；`epoch_unverified` 的 `epoch` 必须是 `null` 且 `reason` 必填（missing/empty/decode_error/mismatch/archive_failed）；`gaps` 在三种合法 kind 为空、在 `local_gap` 非空；禁止空串、默认值、历史 epoch 冒充（R-1..R-9、I-29） | §10.1.1、§10.2、§11.0.1 | 【决策】 |
+| P1-2 | `gap` 只能表达单个区间 | 改为 `gaps: GapInterval[]`；区间半开 `[from,to)`、`Sequence = bigint`、`0n ≤ from < to ≤ 2^64−1`；规范化算法 N-1..N-7（校验、排序、去重、合并重叠、合并相邻、禁止跨空洞合并、输出有序不重叠、幂等）；`integrityHistory` 按 epoch 唯一归档全部区间（A-1..A-7） | §10.1.1–§10.1.3、§12.5 H-4、I-30 | 【决策】 |
+| P1-3 | 消费谓词与新模型的一致性 | §5.5 保持**唯一**且语义不变：`epoch_unverified` 因 `epoch=null` 同时被 epoch 与 kind 两项阻断；`gaps` 数量/是否为空**不参与**谓词，`local_gap` 仍允许消费但不得声称完整；不允许出现第二套消费判断 | §5.5、§10.1.1 R-8、I-29 | 【决策】 |
+| P2-1 | 测试矩阵未覆盖类型合法性与多缺口 | 57 → **70 条**：新增 E-17（非法 `unproven` 记录被拒绝）、E-18（`epoch_unverified` 不得转 unproven/verified）、H-06..H-10（多缺口规范化）、H-11..H-14（归档完整/不继承/不清除/幂等）、H-15（旧回调不得改归档）、H-16（归档失败 F-19）；均映射到既有 D33-A/B 阶段 | §17.10、§17.8 | 【决策】 |
+| 保持 | V-1、V-2b、V-7、D-30-D | V-1/V-2b 仍阻断 D33-A；V-7（完整性类型尚未实现）仍未决；D-30-D 仍 Conditional Pass；未实施任何 D33-A..F | §22.2、§22.3、§24 | 【决策】 |
 
 ---
 
@@ -286,8 +300,10 @@
 | **P-20** | **`BusinessStateRecord.epoch` 写成 `number \| null`，与 proto/客户端的 `string` 不一致；全篇无 epoch 比较契约** | `proto/quant/v1/events.proto:225`；`web/src/api/frames.ts:33`；`web/src/api/pushChannel.ts:218`；v4 §11.1 | 实现者可能按数字比较/排序，或在空值时伪造 epoch | **D33-A**（类型）、D33-C（判定） |
 | **P-21** | **`freshChannels` 在 unverified/verified/degraded/missingRequired 间混用；`degraded` 曾被写入 `freshChannels` 而状态定义只承认三值** | v4 §5.1、§5.5、§7.3、§10.5、§13 | 实现者会得到两套消费门，可选通道缺失可能被当成阻断或反之 | **D33-A**（类型）、D33-D（校验） |
 | **P-22** | **V-2 把「重启后严格单调递增」当作验收标准，但 `new_epoch()` 不持久化、不单调、无主机标识** | `hub.rs:36-53`、`:39-45` | 该验收标准永远无法通过；或诱导实现伪造 epoch 序列 | **运维/服务端**（V-2b） |
+| **P-23** | **`IntegrityRecord.epoch` 定义为必填 `string`，但迁移表要求 epoch 缺失/解码失败时置 `null`** | v6 §10.1.1 R-1 与 §10.2 第 7 行直接矛盾；当前代码无该类型 | 实现者二选一：空串冒充 epoch，或 `epoch_unverified` 无法表示；两者都会破坏 §11.0.2 | **D33-A**（类型） |
+| **P-24** | **完整性缺口只能表示单个区间** | v6 §10.1.1 `gap?: {fromSequence,toSequence}`；§12.5 H-4 要求多缺口取并集 | 多条缺口只能保留首条或错误合并成虚假大区间；历史归档丢失区间 | **D33-A**（类型与规范化）、D33-E（判定） |
 
-优先级：P-15/P-16/P-17/P-19（事务与门）> P-18/P-03/P-04（完整性）> P-05/P-13（通道）> P-14/P-07（提示与诊断）。P-06/P-10/P-11 不在 D-33 实施范围内；P-20/P-21 属于本版类型与状态收敛，P-22 转入 V-2b。
+优先级：P-15/P-16/P-17/P-19（事务与门）> P-18/P-03/P-04（完整性）> P-05/P-13（通道）> P-14/P-07（提示与诊断）。P-06/P-10/P-11 不在 D-33 实施范围内；P-20/P-21 属于本版类型与状态收敛，P-22 转入 V-2b，P-23/P-24 由 v7 收敛为判别联合 + 规范化缺口集合。
 
 ---
 
@@ -520,7 +536,7 @@ freshConnecting ──必需通道缺失/绑定失败──▶ fatal
 | final ticket 校验 | 无票据需求 → `finalTicketVerified=true`（§5.1 语义） | Welcome 所在 socket 必须就是票据绑定的 Fresh socket：`streamGen`、`batch`、`attempt` 与 `txnTicket` 全部一致（三者均为客户端字段，Welcome 不回显；§7.3 V1/V4）；否则 → `rebuilding` | 无票据需求 → 保持既有 `true`；不得因重连把它置假 |
 | 通道校验 | 用**本 Welcome** 的 `channels`；必需 `{SYSTEM, HEALTH}` 缺失 → `missingRequired` → fatal（不提交、不消费）；`LOG` 缺失 → `degraded` | 同 P-1（仅此一次，C-4） | 不重新强校验（C-4）；只记录 diff，沿用同 epoch 既有 `freshChannels` |
 | `businessState` | `none`（§11.2 已证明）→ 提交 `valid(newEpoch)` | 确认前为 `stale` → 提交 `valid(newEpoch)` | 保持 `valid(cur)`；不重建、不重放业务快照 |
-| `integrity` | 新建 `IntegrityRecord{epoch=observedEpoch}`：`history_complete=true` → `verified`，`false` → `unproven`；无既有缺口 | 同 P-1，但必须**先归档旧 epoch 记录再写新记录**（I-27 原子） | 仅同 epoch：`history_complete=true` 可把 `unproven→verified`；不得清除 `local_gap` |
+| `integrity` | 构造 `IntegrityRecord{kind: unproven\|verified, epoch: observedEpoch 非空, gaps: []}`（§10.1.1）：`history_complete=true` → `verified`，`false` → `unproven`；不得带旧缺口 | 同 P-1，但必须**先归档旧 epoch 记录（含全部缺口区间）再写新记录**（I-27 原子） | 仅同 epoch：`history_complete=true` 可把 `unproven→verified`（`gaps` 必须为空）；不得清除 `local_gap` 或其中任一区间 |
 | `batch` / `attempt` | `0 / 0`（无事务） | 沿用事务内值；提交后**不归零**（B-4） | 全部不变 |
 | `gen` | `0` | **`g→g+1`**（提交时） | 不变 |
 | `streamGen` | socket 建立时已 `+1` | Fresh socket 建立时已 `+1` | 重连 socket 建立时已 `+1` |
@@ -564,6 +580,10 @@ canConsume(event, controller) =
 - `unverified` **永远不满足**：它只出现在 awaitingConfirmation 与 freshConnecting，而这两态 phase 不是 steady，故门本身也不开。
 - `missingRequired` 也不满足，但它本应已迁移到 fatal（§5.1.1 F-5）；若在 steady 观察到它，视为实现缺陷（I-10、I-25）。
 - 任何新增的非完整来源，必须先在 §10 登记再实现；通道状态与完整性状态互不推导（§10.5）。
+- `integrity.epoch === observedEpoch` 在 `epoch_unverified` 上恒为 `false`（`epoch=null`，§10.1.1），因此该 kind 同时被 epoch 条件与 kind 条件双重阻断；实现不得把其中任一条件删成「靠另一个分支兜底」。
+- **缺口集合不参与谓词**：`local_gap` 无论 `gaps` 含 1 个还是 N 个区间，消费权限都与 `unproven` 相同；禁止以「gaps 为空/非空/区间数」作为第二套消费判断（§10.1.1 R-8、I-29）。
+- `epoch_unverified` **不得被任何 Welcome/ReplayComplete/history_complete 就地修复**；唯一恢复路径是用户手动重连产生新 Welcome（F-17），且恢复后必须新建合法记录（§10.1.1 R-3）。
+- **记录不存在时不消费**：`controller.integrity` 为 `undefined`/`null` 时谓词为 `false`（`integrity.epoch` 与 `kind` 条件都不成立）。Fresh 初始化必须在同一临界区写入业务状态、完整性记录、票据与通道字段（§13），不允许「先 steady 再补记录」。
 
 ### 5.6 用户停止、断开与取消重建
 
@@ -575,7 +595,7 @@ canConsume(event, controller) =
 
 ---
 
-## 6. 不变量（I-1 – I-28）
+## 6. 不变量（I-1 – I-30）
 
 以下不变量是设计契约，任何实现与测试必须可追溯到至少一条。
 
@@ -609,6 +629,8 @@ canConsume(event, controller) =
 | I-26 | `epoch` 相等只表示**协议标签匹配**：不得据此推出实例身份、序列空间唯一、业务状态有效或历史完整（§11.0.4、§11.0.4.1）；任何一处推导越界都是缺陷 | 伪造安全证明 |
 | I-27 | `integrity` 必须是 `IntegrityRecord` 且携带 `epoch`；记录只能绑定当前 `observedEpoch`，epoch 变化时必须**先归档旧记录、再写新记录**（同一临界区），旧记录的异步结果（ReplayComplete/完整性回调）不得写入当前状态 | 实例/代次污染 |
 | I-28 | 消费谓词必须同时检查 `integrity.epoch === observedEpoch` 与 `epochVerified`、`finalTicketVerified`、`pendingRecoveryTxn`；`phase=steady` 不得单独作为消费依据（§5.5、§5.4.1 P-4） | 提前消费 |
+| I-29 | `IntegrityRecord` 的 `kind` 与 `epoch` 是判别联合：`unproven/verified/local_gap` 的 `epoch` 必须是**非空** `EpochTag`（空串永不合法）；`epoch_unverified` 的 `epoch` 必须是 `null` 且 `reason` 必填；`epoch_unverified` 不得被转换为 `unproven/verified`，缺口集合不参与消费判定 | 空串冒充 epoch、静默恢复、第二套消费门 |
+| I-30 | `local_gap.gaps` 与 `integrityHistory[].gaps` 必须是 §10.1.2 的规范形：有序、互不重叠、互不相邻；规范化幂等；只允许合并重叠/相邻区间，禁止把不连续区间扩大合并；归档必须保留该 epoch 的全部区间 | 丢失缺口、伪造缺口、历史不一致 |
 
 ---
 
@@ -709,14 +731,14 @@ isCurrentBusiness(r) = isFresh(r) && r.gen === gen
 | Welcome | `streamGen, batch, attempt` | phase、`observedEpoch`、通道结论 | 任一不匹配 |
 | GoingAway | `streamGen` | 触发事务/致命 | 不匹配 |
 | Event | `streamGen` | 业务追加、sequence | 不匹配或 phase≠steady |
-| ReplayComplete | `streamGen` | 完整性记录（仅当 `integrity.epoch === observedEpoch`） | 不匹配；或写入前发现 epoch 已变（§10.2） |
+| ReplayComplete | `streamGen` | 完整性记录（仅当现有记录 `epoch === observedEpoch` 且结果为合法 kind） | 不匹配；写入前 epoch 已变；或构造出的记录 `epoch` 为空/非法（§10.1.1 R-1） |
 | unary 预检 | `streamGen, batch, attempt` | 证据资格 | 任一不匹配 |
-| 健康流结果 / 完整性回调 | `streamGen` | 完整性记录（仅当 `integrity.epoch === observedEpoch`）或健康视图 | 不匹配；或 phase 非 steady；或 epoch 已变 |
+| 健康流结果 / 完整性回调 | `streamGen` | 完整性记录（仅当现有记录 `epoch === observedEpoch`）或健康视图；只允许 `gaps` 集合的并集追加 | 不匹配；或 phase 非 steady；或 epoch 已变；或会减少/覆盖既有区间 |
 | 提交动作 | `streamGen, batch, attempt, gen` 全量比较 + `txnTicket.epoch` | phase、`gen`、`businessState`、`integrity` | 任一不匹配；epoch 与票据不一致（V2） |
 
 ### 8.4 新 epoch 如何使旧证据失效
 
-1. Welcome 携带新 `epoch` → **同一临界区**归档旧 epoch 完整性记录并初始化新记录（I-27），旧 `businessState` 立即 `stale`（不得继续 valid）；归档失败不得静默继续（F-19）。
+1. Welcome 携带新 `epoch` → **同一临界区**把旧 epoch 完整性记录连同**全部缺口区间**归档到 `integrityHistory`（按 epoch 唯一、并集合并），再初始化新记录（`epoch=新值`、`gaps=[]`）；旧 `businessState` 立即 `stale`（不得继续 valid）；归档失败不得静默继续（F-19、§10.1.3 A-4）。
 2. 事务内 `attempt+1`，E1–E5 全部重新采集；旧 attempt 的预检/回调一律丢弃（I-11）。
 3. 旧 `grantedChannels` 只保留为历史展示，不得用于 V3 判定。
 4. 已在 `freshConnecting` 等待的票据若遇到 epoch 再变：票据对应的提交必须失败（V2），回到 `rebuilding`。
@@ -773,53 +795,185 @@ isCurrentBusiness(r) = isFresh(r) && r.gen === gen
 | 记录态 | 含义 | 产生 | 消费影响 |
 | --- | --- | --- | --- |
 | `unproven` | 服务端未证明完整（`history_complete=false`），客户端也未发现可证明的丢失 | Fresh 或 `history_complete=false` 的恢复 | 允许消费；UI 显示「完整性未证明」（degraded） |
-| `local_gap` | 客户端有**可证明**的丢失（§12 前置条件全部成立） | §12 判定成立 | 允许消费；UI 永久显示缺口区间；不得声称完整 |
-| `epoch_unverified` | 记录无法归属到当前 epoch（epoch 未知或与记录不一致且未归档） | epoch 缺失/校验失败 | **阻断消费**（唯一阻断态） |
-| `verified` | 服务端 `history_complete=true`，且同 epoch 下无 `local_gap` | 同 epoch 服务端证明 | 允许消费 |
+| `local_gap` | 客户端有**可证明**的丢失（§12 前置条件全部成立；可包含一个或多个不连续区间） | §12 判定成立 | 允许消费；UI 永久显示**全部**缺口区间；不得声称完整 |
+| `epoch_unverified` | 记录无法归属到任何 epoch（`epoch=null`，`reason` 为 missing/empty/decode_error/mismatch/archive_failed） | epoch 缺失/空串/解码失败/不一致/归档失败 | **阻断消费**（唯一阻断态；`epoch` 为 `null` 是该 kind 的合法形态） |
+| `verified` | 服务端 `history_complete=true`，且同 epoch 下无 `local_gap`（当前 `gaps` 必须为空） | 同 epoch 服务端证明 | 允许消费 |
 
-#### 10.1.1 `IntegrityRecord` 的数据模型（本设计要求，新增）
+四种记录态与 §10.1.1 的判别联合一一对应：`unproven`/`verified`/`local_gap` 必须携带非空 epoch（`local_gap` 另带非空规范形 `gaps`），`epoch_unverified` 必须携带 `epoch:null` 与 `reason`。不存在第五种记录态，也不存在「epoch=null 但 kind=unproven」的记录。
 
-当前实现只有连接层的布尔 `historyIncomplete`（`web/src/hooks/usePlatformConnection.ts:42`），**没有完整性记录类型**；本节定义实施必须落地的模型，**不得**把它描述成已存在的能力。
+#### 10.1.1 `IntegrityRecord` 的数据模型（本设计要求，v7 判别联合）
+
+当前实现只有连接层的布尔 `historyIncomplete`（`web/src/hooks/usePlatformConnection.ts:42`），**没有完整性记录类型，也没有缺口集合类型**；本节定义实施必须落地的模型（v7 起为按 `kind` 判别的联合类型，替代 v6 的「`epoch: string` 必填 + 单个 `gap?`」），**不得**把它描述成已存在的能力。
 
 ~~~text
-type IntegrityRecord = {
-  epoch: string;        // 必填：该记录归属的服务端 epoch（与 observedEpoch 逐字节可比）
-  kind: "unproven" | "local_gap" | "epoch_unverified" | "verified";
-  gap?: { fromSequence: number; toSequence: number };   // 仅 local_gap 存在
-  source: "fresh" | "welcome" | "replay_complete";      // 记录来源，用于审计
-  recordedAtStreamGen: number;                          // 写入时的 streamGen，回调 fencing 证据
+type Sequence = bigint;                  // 协议为 uint64；客户端现状以 bigint 承载（lastSequence=0n，pushChannel.ts:488）
+type EpochTag = string;                  // 非空、已解码、可逐字节比较的 Welcome.epoch（§11.0）
+
+type GapInterval = {
+  fromSequence: Sequence;                // 半开区间上界：包含；0n ≤ fromSequence < toSequence
+  toSequence: Sequence;                  // 半开区间下界：不包含；≤ 2^64-1
 };
+
+type IntegrityUnverifiedReason =
+  | "missing"        // Welcome 未携带 epoch（None）
+  | "empty"          // epoch 为空串
+  | "decode_error"   // 非字符串/解码失败
+  | "mismatch"       // 记录缺失/损坏，或标签与 observedEpoch 不一致（实现缺陷，出现即隔离）
+  | "archive_failed";// F-19：旧 epoch 记录无法原子归档
+
+type IntegritySource = "fresh" | "welcome" | "replay_complete";
+
+type IntegrityRecord =
+  | {
+      kind: "unproven";
+      epoch: EpochTag;                  // 必填且非空
+      gaps: [];                         // 恒为空；有缺口即 kind=local_gap
+      source: IntegritySource;
+      recordedAtStreamGen: number;      // 写入时 streamGen，回调 fencing 证据
+    }
+  | {
+      kind: "verified";
+      epoch: EpochTag;                  // 必填且非空
+      gaps: [];                         // 恒为空；§10.4
+      source: IntegritySource;
+      recordedAtStreamGen: number;
+    }
+  | {
+      kind: "local_gap";
+      epoch: EpochTag;                  // 必填且非空
+      gaps: [GapInterval, ...GapInterval[]]; // 规范化后非空（§10.1.2）
+      source: IntegritySource;
+      recordedAtStreamGen: number;
+    }
+  | {
+      kind: "epoch_unverified";
+      epoch: null;                      // 唯一允许 null 的 kind
+      reason: IntegrityUnverifiedReason;
+      gaps: [];                         // 不携带缺口：缺口必须归属到某个 epoch
+      source: IntegritySource;
+      recordedAtStreamGen: number;
+    };
 ~~~
 
-- **R-1** `epoch` 必填且不可为空：没有 epoch 的记录不允许进入 `unproven/verified`，只能是 `epoch_unverified`（F-17）。
-- **R-2** 记录**唯一驻留**在 `controller.integrity`；历史归档放在 `controller.integrityHistory`，只读、不参与消费判定。
-- **R-3** 写入/归档必须与 epoch 变化在同一 reducer 临界区完成（I-27）：不允许「先改 observedEpoch、稍后归档」。
-- **R-4** 记录不可变更新：每次迁移生成新对象，禁止原地修改 `gap`。
-- **R-5** `local_gap` 一旦写入，只能随 epoch 变化进入历史归档，不能在当前 epoch 内被 `verified` 覆盖（I-22）。
+每个 `kind` 的合法字段组合（**唯一**权威表）：
 
-### 10.2 迁移表
+| kind | `epoch` | `gaps` | 额外字段 | 允许消费 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `unproven` | 非空 `EpochTag` | 空数组 | — | 由 §5.5 决定 | 服务端未证明完整，客户端也无可证明丢失 |
+| `verified` | 非空 `EpochTag` | 空数组 | — | 由 §5.5 决定 | 同 epoch `history_complete=true` 且当前 epoch 无缺口 |
+| `local_gap` | 非空 `EpochTag` | **非空**规范化数组 | — | 由 §5.5 决定 | 客户端有可证明丢失；UI 必须显示全部区间 |
+| `epoch_unverified` | **`null`** | 空数组 | `reason` 必填 | **永不** | 唯一阻断态；不得携带缺口 |
 
-| 从 | 事件 | 到 | 说明 |
-| --- | --- | --- | --- |
-| 初始 | Welcome（任一，epoch 合法） | `unproven` 或 `verified` | 新建 `IntegrityRecord{epoch=observedEpoch}`；Fresh 且 `history_complete=false` → `unproven`；`true` → `verified` |
-| `unproven` | 客户端发现可证明丢失 | `local_gap` | §12 前置条件全满足 |
-| `unproven` | 普通重连拿到 `history_complete=true` | `verified` | 仅同一 epoch |
-| `local_gap` | 任何事件 | **保持 `local_gap`** | I-22，不得清除 |
-| 任意 | epoch 变化 | 旧记录原子归档到 `integrityHistory`；新记录 = `unproven`（或 Fresh 时按 `history_complete`） | I-21、I-27；旧 epoch 的 `history_complete=true` 不得清除旧 `local_gap` 的历史归属 |
-| 任意 | epoch 缺失 / 解码失败 | `epoch_unverified`（epoch 置 null） | 阻断消费；F-17 |
-| 任意 | 旧记录无法归档（写历史失败） | `epoch_unverified` + fatal（F-19） | 禁止「丢弃旧记录继续」 |
-| `integrityHistory` 存在旧 `local_gap` | 新 epoch `history_complete=true` | 新记录 `verified`；旧缺口仍在历史 | 不得把历史缺口写成本 epoch 缺口，也不得声称历史完整（H-05） |
-| 任意 | 旧 epoch 完整性回调迟到 | 丢弃（§8.3） | `streamGen` 已变，`isFresh=false`；即使 streamGen 未变，写入前 epoch 不等也必须丢弃（I-27） |
+规则：
+
+- **R-1（构造即校验）** `kind ∈ {unproven, verified, local_gap}` 时 `epoch` 必须是**非空字符串**；空串 `""` 不是合法 `EpochTag`，不得用空串代替缺失。违反者是构造器/实现缺陷：不得构造该记录，按 `epoch_unverified{epoch:null, reason:"empty"}` 处理并走 F-17。
+- **R-2（null 的唯一合法位置）** 只有 `kind=epoch_unverified` 允许 `epoch=null`，且 `reason` 必须取自上述五值；不得把「归档失败」「非法区间」等其它失败塞进该 kind 的其它语义，也不得省略 `reason`。
+- **R-3（不可静默恢复）** `epoch_unverified` **不得**被转换为 `unproven`/`verified`：后续任何 Welcome、`ReplayComplete`、`history_complete=true`、健康回调都不得「修复」它；唯一恢复路径是用户手动重连并产生新的合法 Welcome（F-17）；恢复时必须新建合法记录，不得把旧记录就地改写。禁止 `epoch_unverified → unproven` 的静默迁移（I-29；测试 E-18）。
+- **R-4（不可变）** 每次迁移产生新对象；`gaps` 数组及其中每个 `GapInterval` 都不得原地修改；写入前必须通过 §10.1.2 的规范化。
+- **R-5（缺口只增不减）** `local_gap` 一旦写入，当前 epoch 内只能**并集追加**区间，不得被 `verified` 覆盖、清空或缩减；只能随 epoch 归档（I-22、I-27）。
+- **R-6（重复报告幂等）** 同一 epoch 重复报告缺口时：`gaps ← normalize(gaps_current ∪ gaps_report)`；结果与报告顺序无关，重复报告不得产生重复/乱序/重叠区间，也不得增加「丢失条数」等未证明统计。
+- **R-7（归档完整）** 当前记录与 `integrityHistory` 中的每条记录都必须携带该 epoch 的**全部**缺口区间；不得只归档首条/首尾两条，也不得把多个 epoch 的缺口合并到一条（§10.1.3）。
+- **R-8（谓词不读缺口）** 消费谓词（§5.5）只读 `kind` 与 `epoch`，不以 `gaps` 是否为空、区间数量或区间大小做任何额外判断；`local_gap` 的消费权限与 `unproven` 相同。
+- **R-9（不存在 ≠ 合法记录）** Fresh 初始化完成前 `controller.integrity` 可以不存在；`undefined`/`null` **不满足** §5.5，也不得被视作 `unproven`/`verified`。进入 `steady` 前必须已原子写入一条合法记录（§5.5、§13）；若在 `steady` 观察到不存在或字段损坏，视为实现缺陷 → F-17 `epoch_unverified{epoch:null, reason:"mismatch"}`，不得就地补一条默认记录。
+
+#### 10.1.2 缺口集合的区间语义与规范化算法（新增，唯一权威）
+
+**区间语义（N-1）**：
+
+| # | 规则 |
+| --- | --- |
+| N-1 | 统一使用**半开区间** `[fromSequence, toSequence)`：`fromSequence` 包含、`toSequence` 不包含；必须 `fromSequence < toSequence` |
+| N-2 | 序列号类型为协议 `uint64`（`events.proto:231`）；客户端以 `bigint` 承载，合法范围 `0n ≤ fromSequence < toSequence ≤ 18446744073709551615n`（2^64−1）。不得用 `number` 承载（超过 2^53−1 会丢精度），不得出现负数、`NaN`、非整数、溢出 |
+| N-3 | 区间只表达「这一段序列没有证据」；**不得**把不连续的两段合并成一段，否则会把有证据的序列误报为丢失 |
+
+**规范化算法（N-4，纯函数，输入任意、输出规范形）**：
+
+1. **校验**：逐条检查 N-2；任一非法 → **整次报告拒绝**，不得部分写入（§14 F-20）。空输入返回空数组。
+2. **排序**：按 `fromSequence` 升序；相同 `fromSequence` 按 `toSequence` 升序。
+3. **去重**：完全相同的区间只保留一个。
+4. **合并重叠**：`next.fromSequence < cur.toSequence` → 合并为 `[cur.fromSequence, max(cur.toSequence, next.toSequence))`。
+5. **合并相邻**：`next.fromSequence === cur.toSequence` → 合并为 `[cur.fromSequence, next.toSequence)`。这是**表示选择**：相邻区间的数学并集与合并前完全相同（`[10,20) ∪ [20,30) = [10,30)`），不改变缺口集合语义。
+6. **禁止跨越空洞合并**：`next.fromSequence > cur.toSequence` 时必须保留为两个区间；示例 `[10,20) ∪ [30,40)` 的规范形是 `[[10,20), [30,40)]`，**不得**写成 `[10,40)`。
+
+**输出不变式（N-5）**：有序、互不重叠、互不相邻；`normalize(normalize(S)) === normalize(S)`（幂等）；`normalize` 不引入/不丢失任何序列号；结果与输入顺序无关（测试 H-06..H-10）。`local_gap.gaps` 与 `integrityHistory[].gaps` 必须始终处于规范形。
+
+**空集合（N-6）**：`gaps=[]` 只允许出现在 `unproven`、`verified`、`epoch_unverified`；一旦出现至少一个合法区间，`kind` 必须是 `local_gap`。
+
+**示例（N-7）**：
+
+~~~text
+输入（乱序、含重叠与相邻）
+  [30,40)  [10,20)  [15,25)  [10,20)  [20,30)
+排序去重
+  [10,20)  [10,20)→重复丢弃  [15,25)  [20,30)  [30,40)
+合并
+  [10,20) ∪ [15,25) = [10,25)
+  [10,25) ∪ [20,30) = [10,30)      // 相邻/重叠
+  [10,30) ∪ [30,40) = [10,40)      // 相邻
+规范形
+  [[10,40)]
+
+反例（禁止）
+  [10,20) 与 [30,40) ⇒ 不得输出 [[10,40)]（中间 [20,30) 没有被证明丢失）
+~~~
+
+#### 10.1.3 历史归档模型 `integrityHistory`（新增）
+
+~~~text
+type IntegrityArchive = {
+  epoch: EpochTag;                 // 该归档归属的 epoch（非空，不复制当前记录）
+  gaps: GapInterval[];             // 该 epoch 的完整缺口集合（规范形；无缺口时为空数组）
+  archivedAtStreamGen: number;     // 归档时的 streamGen，仅供诊断
+};
+
+controller.integrityHistory: IntegrityArchive[];  // 按归档先后排列；epoch 唯一
+~~~
+
+| # | 规则 |
+| --- | --- |
+| A-1 | **每个 epoch 最多一条归档记录**（键为 `epoch`）。重复归档同一 epoch 时按 `gaps ← normalize(gaps ∪ 新报告)` 并集合并，不新增第二条、不覆盖成「最后一条」、不丢失旧区间 |
+| A-2 | 归档必须保留该 epoch 的**全部**缺口区间；不得只保留首个、首尾或合并成首尾大区间 |
+| A-3 | 新 epoch 创建**不得**删除/修改旧归档；旧缺口也不得被复制进当前 epoch 的 `gaps`（当前记录只表达当前 epoch 的缺口） |
+| A-4 | 归档失败（写 `integrityHistory` 抛错、校验失败、或与 epoch 切换不在同一临界区）→ 整个切换不生效：**不写入** `integrityHistory`、**不切换** `observedEpoch`、**不产生**新 epoch 记录；当前记录置 `epoch_unverified{epoch:null, reason:"archive_failed"}` 并进入 **fatal**（F-19）。失败归档的旧记录（含**全部**缺口区间）作为诊断快照保留在 `controller.integrityDiagnosticSnapshot`，直到用户手动重连；禁止清空该快照、禁止把它当作可消费记录或历史归档 |
+| A-5 | 新 epoch 的 `history_complete=true` 只能写新归档的 `verified`（`gaps=[]`），不得清除、缩减或改写旧 epoch 的归档；也不得据此声称「历史完整」 |
+| A-6 | `integrityHistory` 只读、不参与 §5.5 消费判定；不得用历史缺口推断当前缺口，也不得用当前无缺口证明历史完整 |
+| A-7 | 归档与 `observedEpoch` 切换必须在**同一 reducer 临界区**原子完成（I-27）：顺序固定为「先归档旧 epoch 全部区间 → 再写新记录 → 再切换 epoch」；旧 epoch 回调（§8.3）无论 `streamGen` 是否变化都不得改写当前记录或归档（H-15） |
+
+当前实现**没有** `integrityHistory`；A-1..A-7 是 D33-A 骨架的必交付项，不得因「当前无该字段」而降级为可选。
+
+`controller.integrityDiagnosticSnapshot?: IntegrityRecord` 只用于 A-4 的失败取证：它不参与 §5.5、不进入 `integrityHistory`、不显示为常规完整性状态；F-19 的 UI 文案 8 必须提示「完整性记录无法归属」。诊断快照是 A-4「不得静默丢弃」的落点，但不构成恢复依据——恢复仍需 F-17 的手动重连。
+
+### 10.2 迁移表（唯一权威；字段级）
+
+下表同时取代 v6 的「`epoch` 置 null」表述：`epoch_unverified` 的 `epoch:null` 是类型定义的一部分（§10.1.1），不是对必填字段的临时置空。
+
+| 从（当前记录） | 事件 | 到 | `IntegrityRecord` 字段变化 | 说明 |
+| --- | --- | --- | --- | --- |
+| 初始（无记录） | Welcome，epoch 合法 | `unproven` 或 `verified` | `{kind, epoch=observedEpoch, gaps:[], source}` | Fresh/`history_complete=false` → `unproven`；`true` 且无既有缺口 → `verified` |
+| `unproven` | 客户端发现可证明丢失（§12 全部成立） | `local_gap` | `epoch` 不变；`gaps=normalize([[from,to)])` | 第一个区间也必须是规范形 |
+| `verified` | 同 epoch 发现可证明丢失 | `local_gap` | 同上 | `verified` 不豁免客户端新证据 |
+| `local_gap` | 同 epoch 又发现一个或多个缺口区间 | **保持 `local_gap`** | `gaps ← normalize(gaps ∪ 新区间)`；只增不减 | H-4、R-6；不得只保留首条 |
+| `local_gap` | 任意同 epoch 事件（`history_complete=true`、`verified` 声明、Fresh/重连） | 保持 `local_gap` | `gaps` 不变 | I-22；不得清空任一区间 |
+| `unproven` | 同 epoch `history_complete=true` 且 `gaps=[]` | `verified` | `kind` 改；`epoch`、`gaps=[]` 不变 | 仅同 epoch |
+| 任意合法记录 | epoch 变化（新 Welcome） | 旧记录归档；新记录按 §10.3 | 旧记录连同**全部 `gaps`** 原子写入 `integrityHistory`；新记录 `epoch=新值`、`gaps=[]` | I-21、I-27、§10.1.3 A-1..A-7；旧缺口只在历史 |
+| 任意 | epoch 缺失（`None`） | `epoch_unverified` | `{epoch:null, reason:"missing", gaps:[], source}` | 阻断消费；F-17 |
+| 任意 | epoch 为空串 `""` | `epoch_unverified` | `{epoch:null, reason:"empty", gaps:[]}` | 空串**不是**合法 epoch；F-17 |
+| 任意 | epoch 解码失败/非字符串 | `epoch_unverified` | `{epoch:null, reason:"decode_error", gaps:[]}` | F-17 |
+| 任意 | 现有记录 `kind/epoch` 与 `observedEpoch` 不一致（实现缺陷） | `epoch_unverified` | `{epoch:null, reason:"mismatch", gaps:[]}`；旧记录作为诊断快照隔离 | 不得继续使用旧记录；若涉及归档写入则 F-19 |
+| 任意 | 旧 epoch 归档失败（写 `integrityHistory` 失败/非原子） | `epoch_unverified` + fatal | `{epoch:null, reason:"archive_failed", gaps:[]}`；不切换 `observedEpoch`、不替换归档 | F-19、§10.1.3 A-4 |
+| `integrityHistory` 存在旧 `local_gap` | 新 epoch `history_complete=true` | 新记录 `verified` | 新记录 `gaps=[]`；旧归档不变（全部区间仍在） | 不得把历史缺口写成本 epoch 缺口，也不得声称历史完整（H-05、A-5） |
+| 任意 | 旧 epoch 完整性回调/迟到 ReplayComplete | 丢弃 | 不改当前记录、不改 `integrityHistory` | §8.3、§8.4、A-7（H-15） |
 
 ### 10.3 Fresh 驱逐不适用于客户端（修正 v3 的含糊）
 
-服务端的 Fresh 路径从最旧保留记录回放且**不判保留**（`hub.rs:335-388` 的 `fresh` 分支），所以 Fresh 握手本身既不能产生也不能证明客户端 `local_gap`。客户端 Fresh 初始化必须把完整性记为 `unproven`（若 `history_complete=false`）或 `verified`（若 `true` 且无既有缺口），并保留任何既有 `local_gap` 的历史归属。
+服务端的 Fresh 路径从最旧保留记录回放且**不判保留**（`hub.rs:335-388` 的 `fresh` 分支），所以 Fresh 握手本身既不能产生也不能证明客户端 `local_gap`。客户端 Fresh 初始化必须把完整性记为 `unproven`（若 `history_complete=false`）或 `verified`（若 `true` 且当前 epoch 无既有缺口），并保留任何既有 `local_gap` 的**全部区间**及其历史归属；Fresh 不得把旧区间复制到新 epoch，也不得删除旧归档。
 
 ### 10.4 与 `history_complete` 的关系
 
-- `history_complete=true` **只**能推进同 epoch 的 `unproven → verified`，不能清除 `local_gap`，不能跨 epoch 生效。
+- `history_complete=true` **只**能推进同 epoch 的 `unproven → verified`（要求当前 `gaps=[]`），不能清除 `local_gap`（也不能清除其中任一区间），不能跨 epoch 生效。
 - `history_complete=false` 只能产生 `unproven`，不能证明有缺口，也不能证明无缺口。
-- `ReplayComplete.contains_gap` 恒为 `false`（`events.proto:169-173`），必须忽略该字段，不得据此判断完整。
+- `ReplayComplete.contains_gap` 恒为 `false`（`events.proto:169-173`），必须忽略该字段，不得据此判断完整，也不得据此生成缺口。
+- `verified` 的 `gaps` 必须为空：若当前 epoch 已记录任一缺口，kind 只能是 `local_gap`；`unproven`/`verified` 携带非空 `gaps` 是构造违例（R-1、N-6）。
 
 ### 10.5 通道契约（修正 C-2）
 
@@ -852,6 +1006,8 @@ type IntegrityRecord = {
 | `web/src/api/pushChannel.ts:218` | `private epoch = ""` | 空串 = 尚无已知 epoch（缺失） |
 | `BusinessStateRecord.epoch`（§11.1） | `string \| null` | `kind=valid` 时必填；`stale` 时为旧 epoch；`none`/`unknown` 为 `null` |
 | `observedEpoch`、`txnTicket` 中的 epoch | `string \| null` | 与上面同类型 |
+| `IntegrityRecord.epoch`（§10.1.1，D33-A 新增） | `string \| null` | `kind=unproven/verified/local_gap` 时必须为**非空**字符串；仅 `kind=epoch_unverified` 允许 `null`；空串在任何位置都不合法 |
+| `IntegrityArchive.epoch`（§10.1.3） | `string` | 非空；历史归档的归属标签 |
 
 **禁止**把 epoch 写成 `number`、`bigint`、`Date` 或 `{pid,nanos,seq}` 结构；客户端不得解析其内部格式（v4 的 `number | null` 是缺陷，见 P-20）。
 
@@ -861,7 +1017,7 @@ type IntegrityRecord = {
 | --- | --- | --- |
 | `a === b`（逐字节相等，含大小写与分隔符） | 相同 epoch（**仅标签匹配**） | 只允许得出「标签未变」，从而沿用同标签既有记录；**不得**据此断言实例身份、序列空间唯一、业务状态有效或历史完整（§11.0.4.1） |
 | `a !== b` 且二者均非空 | 不同 epoch | 视为进程已更换：旧位置、旧通道授权、旧完整性记录、旧恢复证据失效；`businessState` 立即 `stale` |
-| 任一侧为 `null` 或空串 | **缺失** | 不得比较、不得推断「相同」或「不同」；置 `epoch_unverified`（§10.1）→ fatal（F-17） |
+| 任一侧为 `null` 或空串 | **缺失** | 不得比较、不得推断「相同」或「不同」；置 `epoch_unverified`（§10.1）→ fatal（F-17）；对 `IntegrityRecord` 而言，`null` 只允许出现在 `epoch_unverified`，空串永不合法（§10.1.1 R-1） |
 | 非字符串 / 解码失败 | **非法** | 与缺失同等处理（`epoch_unverified`）；不得用默认值补一个 epoch（测试替身 `testing.ts:179` 的 `"test-epoch"` 只能存在于测试） |
 | 需要排序 / 新旧判断 | **不支持** | 契约中不存在「更大/更新」；禁止 `< >`、`localeCompare`、`parseInt` |
 
@@ -896,10 +1052,10 @@ type IntegrityRecord = {
 | --- | --- | --- | --- | --- | --- |
 | A-1 | 普通续传可用（`W1`，T3） | 同标签下的位置被服务端接受（`session.rs:481-620`）；标签匹配只说明「同一次 journal 生命周期内的自述」 | 单实例 + 同机重启（V-1） | 跨主机标签碰撞 → 位置语义错位 | **是**（碰撞无法区分） |
 | A-2 | `local_gap` 生成（§12） | 位置合法性只依赖同标签的 `first_available_sequence`（`hub.rs:246`）与本次回放连续性 | 单实例 | 旧实例的 `first_available` 被误认为当前实例 | **是** |
-| A-3 | `integrity` 迁移（§10） | 只有 `IntegrityRecord.epoch === observedEpoch` 才允许同 epoch 迁移 | 单实例 | 记录归属错实例（已由 I-27 结构上排除跨 epoch 写入） | 否（结构性约束）；但标签碰撞仍可让两个实例的记录被当成同一归属 |
+| A-3 | `integrity` 迁移（§10） | 只有 `IntegrityRecord.epoch === observedEpoch` 才允许同 epoch 迁移；`epoch_unverified` 的 `null` 不参与比较且恒不匹配 | 单实例 | 记录归属错实例（已由 I-27 结构上排除跨 epoch 写入） | 否（结构性约束）；但标签碰撞仍可让两个实例的记录被当成同一归属 |
 | A-4 | `BusinessStateRecord` 有效性（§11.2） | 「`resume_after>0`」只说明存在旧 journal 位置；`kind=none` 的证明（N-1..N-4）不依赖 epoch | 单实例 + 未发生碰撞 | 碰撞时「有位置」被当成当前实例的位置 | **是** |
 | A-5 | 旧 Welcome/异步回调有效性（§8.3、§8.4） | 隔离由 `streamGen` 与 `batch/attempt/gen` 完成，**不**依赖 epoch 比较 | 无额外前提 | 无（epoch 不参与 fencing） | 否 |
-| A-6 | 历史记录归属（§10.1.1、`integrityHistory`） | 归档时携带 epoch 字符串，可审计「这段历史自称属于哪个标签」 | 单实例 | 归档标签碰撞 → 历史归属错实例 | **是** |
+| A-6 | 历史记录归属（§10.1.3、`integrityHistory`） | 归档时携带 epoch 字符串与**全部缺口区间**，可审计「这段历史自称属于哪个标签、丢了哪些段」 | 单实例 | 归档标签碰撞 → 历史归属错实例 | **是** |
 
 审计结论：**A-1/A-2/A-4/A-6 的安全性完全由 V-2b 承担**——只要发生碰撞，客户端没有任何字段能识别。因此 V-2b 继续**阻断 D33-A**（§22.2），不得用本节措辞把它降级为「已接受风险」。
 #### 11.0.5 epoch 变化时失效的对象（唯一清单）
@@ -908,7 +1064,7 @@ type IntegrityRecord = {
 | --- | --- | --- |
 | `lastSequence`（恢复位置） | 清空；必须走重建证据（§7.1） | — |
 | `grantedChannels` / `freshChannels` | 旧值只作历史展示；`freshChannels` 回到 `unverified` | — |
-| 完整性记录 | 原子归档为「历史」；新 epoch 初始 `unproven`（I-27） | `local_gap` 只随 epoch 归档，不被清除（I-22） |
+| 完整性记录 | 旧记录连同**全部缺口区间**原子归档；新 epoch 初始 `unproven`/`verified`、`gaps=[]`（I-27） | `local_gap` 及其所有区间只随 epoch 归档，不被清除（I-22） |
 | 恢复证据（E1–E5、V1–V5 结论） | 全部作废；票据 `(batch, attempt)` 不得跨 epoch 提交 | — |
 | `businessState` | 置 `stale`（仍可在 UI 展示为旧纪元） | `kind=none` 的证明不受 epoch 影响（§11.2 N-1） |
 
@@ -1028,12 +1184,12 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 
 | # | 规则 |
 | --- | --- |
-| H-1 | 区间统一使用半开区间 `[from, to)`，`from = resume_after + 1`，`to = first_available_sequence` |
-| H-2 | 缺口一旦记录，**永不清除**（I-22）；只能随 epoch 归档为历史 |
+| H-1 | 区间统一使用半开区间 `[from, to)`，`from = resume_after + 1`，`to = first_available_sequence`；区间合法性、类型与规范化见 §10.1.2 N-1..N-7 |
+| H-2 | 缺口一旦记录，**永不清除**（I-22）；只能随 epoch 归档为历史；同一 epoch 的多条缺口以集合保存，不得只保留首条 |
 | H-3 | Fresh Welcome、普通重连、unary 预检、`history_complete=true` 均不得清除缺口 |
-| H-4 | 多条缺口按 epoch + 区间合并（取并集），不得丢弃 |
+| H-4 | 多条缺口按 epoch + 区间取并集（§10.1.2 N-4 规范化）：仅合并重叠/相邻区间，**不得**把不连续区间扩大合并；输出有序、互不重叠、互不相邻且幂等；历史归档保留全部区间（§10.1.3 A-1..A-2） |
 | H-5 | UI 只显示区间与「部分历史不可恢复」，不得显示具体丢失条数（除非区间可计算且测试覆盖） |
-| H-6 | 缺口不得阻止消费（除 `epoch_unverified` 外），但必须永久可见 |
+| H-6 | 缺口集合（无论区间数量）不得阻止消费（除 `epoch_unverified` 外），但必须永久可见；`gaps` 不参与 §5.5 |
 | H-7 | 缺口判定失败时按 `unproven` 处理，不得乐观地记为 `verified` |
 
 ---
@@ -1073,7 +1229,7 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 
 ---
 
-## 14. 失败路径（F-01 – F-19）
+## 14. 失败路径（F-01 – F-20）
 
 | # | 触发 | 目标 phase | 可否重试 | 是否消费 | UI |
 | --- | --- | --- | --- | --- | --- |
@@ -1093,9 +1249,10 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | F-14 | 协议/版本不兼容（`UNAUTHORIZED/PROTOCOL_ERROR`） | fatal | 否 | 否 | 文案 8 |
 | F-15 | 用户主动停止/页面卸载 | stopped | 手动重连 | 否 | 文案 5 |
 | F-16 | `stopped/fatal` 后迟到帧或回调 | 不迁移 | — | 否 | 不变 |
-| F-17 | epoch 缺失、空串或解码失败（无法归属业务状态） | **fatal** | 否（仅手动重连） | 否 | 文案 8 +「纪元无法验证」 |
+| F-17 | epoch 缺失、空串、解码失败，或完整性记录缺失/标签与 `observedEpoch` 不一致（无法归属业务状态/完整性记录）→ `epoch_unverified{epoch:null, reason:missing\|empty\|decode_error\|mismatch}` | **fatal** | 否（仅手动重连） | 否 | 文案 8 +「纪元无法验证」 |
 | F-18 | steady 下 `freshChannels` 出现 `unverified`/`missingRequired`（实现缺陷/协议违例） | fatal | 否 | 否 | 文案 8 |
-| F-19 | 旧 epoch 完整性记录无法归档（写 `integrityHistory` 失败）或新记录写入不在同一临界区 | **fatal**（`epoch_unverified`） | 否 | 否 | 文案 8 +「完整性记录无法归属」 |
+| F-19 | 旧 epoch 完整性记录（含全部缺口区间）无法原子归档，或新记录写入不在同一临界区：当前记录置 `epoch_unverified{epoch:null, reason:"archive_failed"}`，`observedEpoch` 不切换、归档不替换 | **fatal** | 否 | 否 | 文案 8 +「完整性记录无法归属」 |
+| F-20 | 缺口区间非法（`from ≥ to`、负数、非整数、超过 `2^64−1`）导致整次报告被拒绝 | steady 保持原状态并记录协议违例；若发生在 epoch 切换/归档临界区 → 同 F-19 **fatal** | 报告可修正后重试；临界区失败否 | 依原记录状态（不得因拒绝而清缺口） | 文案 8（临界区）或仅日志 |
 
 失败通用规则：任何失败都不得把 `businessState` 从 `none` 改为非 `none`，也不得 `gen+1`；失败原因必须保留可展示字段（`reason`、`evidence`、`attempts`）。
 
@@ -1150,6 +1307,8 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 
 **v6 补充**：E-12/E-13/E-14/E-16 属 Fresh 握手字段初始化与通道校验 → **D33-D**；E-15 属 epoch 语义 → **D33-A**；C-10 属确认授权 → **D33-C**；C-11/D-08/D-09 属状态机与回调 fencing → **D33-B**；H-05 属缺口不清除 → **D33-E**；S-08 属状态机丢弃 → **D33-B**。以上 11 条不重复计入其他阶段。
 
+**v7 补充**：E-17/E-18 属记录类型合法性与 `epoch_unverified` 不可恢复 → **D33-A**；H-06..H-14 属缺口集合规范化与 `integrityHistory` 归档（纯 reducer，不接线运行时）→ **D33-A**；H-15 属旧回调/旧 `streamGen` fencing → **D33-B**；H-16 属归档原子性与 F-19 → **D33-A**。共 13 条，不改变 §16.2 的组默认归属，只按 §16.3 裁决到「失败时最先需要修改的模块」。
+
 ### 16.3 归属冲突的裁决
 
 若某测试同时涉及两个阶段：**以「该测试失败时最先需要修改的模块」为归属**，并在 §17 的「迁移号」列标注对应迁移；冲突时由 §20 的阶段验收条件裁决，不得两处都写「交付」。
@@ -1157,9 +1316,11 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 
 ---
 
-## 17. 测试矩阵（57 条 + 2 条未来扩展，15 字段）
+## 17. 测试矩阵（70 条 + 2 条未来扩展，15 字段）
 
 记法：`epoch: same/changed/n-a`；`batch: n→n+1` 等；`streamGen: sg→sg+1`；业务状态列取 `none/valid/stale/unknown/epoch_unverified`；「消费」= 是否允许业务消费；「迁移号」对应 §5.4。每条必须能在 §5.4 找到对应迁移，或在 §10/§12/§14 找到规则编号。
+
+v7 说明：`17.1–17.7` 的 57 条沿用原有 15 字段；v7 新增的 13 条集中在 **§17.10**，使用任务书要求的扩展字段（`observedEpoch`、`IntegrityRecord`、`gaps`、`integrityHistory`、唯一阶段）。两组同属一个矩阵，编号唯一、不重复计入。
 
 ### 17.1 E 组：epoch 与位置合法性
 
@@ -1253,7 +1414,7 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | G-02 | freshConnecting | Fresh Welcome 超时 | same | 不变 | 不变 | 不变 | 不变 | stale | rebuildFailed | 否 | 不变 | 文案 4 | I-8 | F-07 |
 | G-03 | freshConnecting | Fresh Welcome 票据不匹配（`attempt` 旧） | same | 不变 | 1→2 | 不变 | 不变 | stale | freshConnecting（丢弃）→ 超时 rebuildFailed | 否 | 不变 | 不变 | I-9、I-14 | T16 |
 
-### 17.8 覆盖对照（任务书 §七 的 24 类 + v6 增补 7 条）
+### 17.8 覆盖对照（任务书 §七 的 24 类 + v5 增补 2 条 + v6 增补 4 条 + v7 增补 2 条 = 32 类）
 
 | 要求类别 | 覆盖测试 |
 | --- | --- |
@@ -1287,8 +1448,10 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | 28（v6 增补）人工确认前不得提前开消费门 | C-10（及 C-02→C-06 顺序） |
 | 29（v6 增补）完整性记录 epoch 绑定、记录归属不一致、旧回调迟到、新 epoch 不清除旧缺口 | D-08、D-09、H-05、（E-15 的同标签风险） |
 | 30（v6 增补）乱序/事务期普通 Welcome 与所有消费条件满足前不得进入业务状态 | S-08、S-01、S-07、C-06、C-11 |
+| 31（v7 增补）记录类型合法性：正常记录 epoch 必须非空、缺失/空串/解码失败 → `epoch_unverified`、该态不可静默恢复 | E-17、E-18、E-09、E-10 |
+| 32（v7 增补）多缺口集合与历史归档：不连续区间保留、重叠/相邻合并、非法区间拒绝、新 epoch 隔离归档、归档失败 F-19、旧回调丢弃 | H-06、H-07、H-08、H-09、H-10、H-11、H-12、H-13、H-14、H-15、H-16 |
 
-### 17.9 未来扩展（依赖 D-10，不计入当前 57 条）
+### 17.9 未来扩展（依赖 D-10，不计入当前 70 条）
 
 以下两条**只**在「业务状态持久化」被独立授权（D-10 前置条件满足）后才进入矩阵；当前实现无持久化，故不以它们作为本阶段的验收条件，也不删除该风险。
 
@@ -1296,6 +1459,27 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | P-01 | idle（持久化状态存在） | 页面装载 + 装载校验 epoch 失败 | changed | 不变 | 不变 | 不变 | n-a | stale | rebuilding → awaitingConfirmation | 否 | 清空 | 文案 2 + 3 | I-21、§11.6 | T2 |
 | P-02 | idle（持久化状态存在） | 页面装载 + 装载校验 epoch 一致 | same | 不变 | 不变 | 不变 | n-a | valid | steady（经 Welcome 判定） | 是 | 从持久化位置续传（需服务端接受） | 无 | I-16、§11.6 | T3 |
+
+
+### 17.10 v7 新增：完整性记录与缺口集合（13 条，扩展 15 字段）
+
+字段说明：`epoch` 列表示输入事件的 epoch；`observedEpoch` 是事件处理后的当前标签；`IntegrityRecord` 只写 `kind/epoch/reason`；`gaps` 一律为**规范化后**的区间（`n` = `bigint` 字面量）；`integrityHistory` 写该事件的归档变化；「阶段」是唯一主要实施阶段。
+
+| ID | 初始phase | 输入事件 | epoch | observedEpoch | IntegrityRecord（kind/epoch/reason） | gaps | integrityHistory | streamGen | 预期phase | 消费 | 预期UI/回调 | 不变量 | 规则/迁移 | 阶段 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| E-17 | steady | 实现违例：构造 `kind=unproven` 但 `epoch=""` 的记录 | empty | E1 | 拒绝构造 → `epoch_unverified / null / "empty"` | `[]` | 不变 | sg | fatal | 否 | 文案 8 +「纪元无法验证」 | I-29、I-24 | R-1、F-17 | D33-A |
+| E-18 | steady（已有 `epoch_unverified`） | 同 epoch 普通重连 + `history_complete=true` + `ReplayComplete` | same | E1 | 保持 `epoch_unverified / null / "empty"`；**不得**转 `unproven/verified` | `[]` | 不变 | sg→sg+1 | fatal（保持） | 否 | 文案 8；不得显示「完整性已恢复」 | I-29、I-24 | R-3、F-17 | D33-A |
+| H-06 | steady（`local_gap`） | 同 epoch 报告第二段缺口 `[30n,40n)`，与既有 `[10n,20n)` 不连续 | same | E1 | `local_gap / E1 / —` | `[[10n,20n),[30n,40n)]`（两段保留） | 不变 | sg | steady | 是 | 文案 9：两段区间均显示 | I-22、I-30 | H-4、R-6、N-4/N-5 | D33-A |
+| H-07 | steady（`local_gap`，`[[10n,20n)]`） | 报告 `[15n,25n)`、`[25n,30n)`、重复 `[10n,20n)`；随后完全重放同一报告 | same | E1 | `local_gap / E1 / —` | 第一次 `[[10n,30n)]`；重放后不变（幂等） | 不变 | sg | steady | 是 | 文案 9：一段区间 | I-30 | N-4、N-5、R-6 | D33-A |
+| H-08 | steady（`unproven`） | 乱序报告 `[50n,60n)`、`[10n,20n)`、`[30n,40n)` | same | E1 | `local_gap / E1 / —` | `[[10n,20n),[30n,40n),[50n,60n)]`（有序、互不相邻） | 不变 | sg | steady | 是 | 文案 9：三段区间 | I-30 | N-4、N-5 | D33-A |
+| H-09 | steady（`local_gap`，`[[10n,20n)]`） | 报告非法区间 `[20n,20n)`、`[30n,20n)`、`[-1n,5n)`（同一批含一条合法 `[40n,50n)`） | same | E1 | `local_gap / E1 / —`（原记录不变） | `[[10n,20n)]`：**整次报告拒绝**，合法项也不得部分写入 | 不变 | sg | steady | 是（原记录） | 不显示文案 8；记录协议违例日志 | I-30 | N-1、F-20 | D33-A |
+| H-10 | steady（`unproven`） | 报告边界：`[0n,1n)`、`[2^64−2,2^64−1)` 合法；`[2^64−1,2^64)` 溢出、`[-1n,0n)` 负数 | same | E1 | `unproven / E1 / —`（整次拒绝） | `[]`：合法项因同批非法项一并拒绝；单独重报合法项则接受 | 不变 | sg | steady | 是 | 不显示文案 8；记录协议违例日志 | I-30 | N-2、N-4、F-20 | D33-A |
+| H-11 | steady（`local_gap` 属 E1，`[[10n,20n),[30n,40n)]`） | Welcome，epoch 变为 E2 | changed | E2 | 新记录 `unproven / E2 / —`（或 Fresh `verified`） | `[]` | 新增 `{epoch:E1, gaps:[[10n,20n),[30n,40n)]}` | sg→sg+1 | rebuilding | 否 | 文案 2+3；历史显示两段缺口 | I-21、I-27、I-30 | A-1、A-2、T5 | D33-A |
+| H-12 | steady（`local_gap` 属 E1，同上） | Welcome，epoch 变为 E2（`history_complete=false`） | changed | E2 | 新记录 `unproven / E2 / —`；**不得**继承 E1 缺口 | 新记录 `[]`；E1 区间只在 `integrityHistory` | 新增 E1 归档（两段） | sg→sg+1 | rebuilding | 否 | 文案 2+3；当前纪元无缺口、历史有缺口 | I-21、I-30 | A-3、H-4 | D33-A |
+| H-13 | steady（`verified`，E2；历史有 E1 `[[10n,20n)]`） | 同 epoch 再次 `ReplayComplete{history_complete=true}` | same | E2 | 保持 `verified / E2 / —` | `[]` | **不变**（E1 归档不清除/不缩减） | sg | steady | 是 | 不得显示「历史完整」；E1 缺口仍可见 | I-21 | A-5、H-05、§10.4 | D33-A |
+| H-14 | steady（E2；历史有 E1 `[[10n,20n)]`） | epoch 切换临界区内对 E1 的第二份归档报告 `[15n,25n)` | changed（归档旧 epoch） | E2 | 当前记录不变（本次只归档） | 当前 `[]` | 仍**只有一条** E1，`gaps:[[10n,25n)]`（并集合并） | sg→sg+1 | steady | 是 | 历史一段合并区间；不得出现两条 E1 | I-27、I-30 | A-1、R-6 | D33-A |
+| H-15 | steady（E2，`verified`；历史 E1 `[[10n,20n)]`） | 旧 `streamGen`/旧 `batch,attempt` 的 `ReplayComplete`（自称 E1，`[[50n,60n)]`） | E1（迟到） | E2 | 保持 `verified / E2 / —` | `[]` | **不变**：不得新增/修改 E1 归档 | sg（旧帧） | steady | 是 | 不变；仅丢弃日志 | I-11、I-27 | §8.3、A-7、B-1 | D33-B |
+| H-16 | steady（E1，`local_gap` `[[10n,20n)]`） | Welcome，epoch 变为 E2；归档写 `integrityHistory` 失败（注入） | changed | **E1（不切换）** | `epoch_unverified / null / "archive_failed"` | `[]`（当前记录；E1 区间保留在 `integrityDiagnosticSnapshot`，不得作为可消费的 `local_gap`） | 不变（不替换、不新增） | sg→sg+1 | fatal | 否 | 文案 8 +「完整性记录无法归属」 | I-27、I-29 | F-19、A-4 | D33-A |
 
 
 ---
@@ -1407,8 +1591,8 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | --- | --- |
 | 输入 | §17 全矩阵、C-18/C-20/C-26 |
 | 修改白名单 | 测试文件、`web/src/api/testing.ts`、本设计文档状态 |
-| 实施任务 | 57 条测试落地（P-01/P-02 不计入，待 D-10）；C-26 需 DOM 环境（引入方案须另行授权）；更新 D-30-D 条件清单（**不得自行判定 D-30-D 通过**） |
-| 测试任务 | 全矩阵；覆盖率对齐 24 类 + v5 增补 2 类 |
+| 实施任务 | 70 条测试落地（P-01/P-02 不计入，待 D-10）；C-26 需 DOM 环境（引入方案须另行授权）；更新 D-30-D 条件清单（**不得自行判定 D-30-D 通过**） |
+| 测试任务 | 全矩阵；覆盖率对齐 32 类（24 + v5 2 + v6 4 + v7 2） |
 | 验收条件 | 全部条目可追溯；C-18/C-20/C-26 归属唯一且通过 |
 | 前置依赖 | D33-A..E |
 | 阻断条件 | 引入 DOM 测试框架需新依赖（**当前产品决策：有趣地限制依赖，最多 1 个 devDependency，且须单独批准**） |
@@ -1454,7 +1638,7 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | V-4 | 确认阶段无法预知通道 | 可能出现「确认后才发现通道缺失」 | 已接受（文案 3/6） |
 | V-5 | CI 结果核验依赖凭据：本仓库私有，匿名 API 403；v6 已用本机 git 凭据读取 Actions API（只读），可核验 run/job/日志 | 交付仍可能因凭据缺失而只能写「未核验」；不得据「无代码变更」推断 CI 无关（v6 已证伪该推断：同代码 CI 亦失败） | 持续（已缓解，未关闭） |
 | V-6 | C-26 需 DOM 环境 | D33-F 可能受阻 | 未决 |
-| V-7 | 完整性记录模型为本设计**新增**（当前无类型）；若实施时先做通道/状态而暂不做记录，谓词永远无法满足 | D33-A 骨架必须先落 `IntegrityRecord` 与 `integrityHistory`，否则 D33-D/E 无法验收 | 未决（由 §20.1 验收条件约束） |
+| V-7 | 完整性记录与缺口集合模型为本设计**新增**（当前无类型、无 `integrityHistory`）；若实施时先做通道/状态而暂不做记录，谓词永远无法满足 | D33-A 骨架必须先落 `IntegrityRecord`（判别联合）与 `integrityHistory`（按 epoch 唯一、保留全部区间），否则 D33-D/E 无法验收 | 未决（由 §20.1 验收条件约束） |
 
 ### 22.3 D33-A 的启动结论
 
@@ -1503,7 +1687,7 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 
 ### 23.3 统计
 
-章节 0–24 连续；状态 8；迁移 T1–T21；不变量 I-1–I-28；失败 F-01–F-19；测试 **57 条**（E16 / H5 / C11 / D9 / B5 / S8 / G3，另有 P-01/P-02 未来扩展 2 条不计入）；阶段 6 个；债务 12 项；协议限制 9 条；风险 7 条（V-1、V-2a、V-2b、V-3..V-6）。
+章节 0–24 连续；状态 8；迁移 T1–T21；不变量 I-1–I-30；失败 F-01–F-20；测试 **70 条**（E18 / H16 / C11 / D9 / B5 / S8 / G3，另有 P-01/P-02 未来扩展 2 条不计入）；阶段 6 个；债务 12 项；协议限制 9 条；风险 7 条（V-1、V-2a、V-2b、V-3..V-6）。
 
 ### 23.4 v4 → v5 修订对照
 
@@ -1527,18 +1711,28 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | 5 | §1.2.1 的 Welcome 六类只在 v4 正文被引用，v5 未定义 | 保留并强化 §1.2.1 W1–W6 与 W-1..W-4；三条路径分别绑定 W2/W4/W1 | §1.2.1、§5.4.1、§17 |
 | 6 | CI 失败未定位（v5 交付只写「未核验」） | 用本机 git 凭据只读读取 Actions API 与完整日志，定位为 runner 端口绑定 10013；登记 D-12 | §18 D-12、§0.4 CI-1 |
 
+### 23.6 v6 → v7 修订对照
+
+| # | v6 问题 | v7 处理 | 落点 |
+| --- | --- | --- | --- |
+| 1 | `IntegrityRecord.epoch: string` 必填，但迁移表写「epoch 缺失/解码失败 → epoch 置 null」 | 判别联合：三种合法 kind 的 `epoch` 必须非空；`epoch_unverified` 的 `epoch:null` + `reason` 必填；空串永不合法；禁止默认值与历史 epoch 冒充；`epoch_unverified` 不可静默恢复 | §10.1.1 R-1..R-3、§10.2、I-29、E-17/E-18 |
+| 2 | `gap` 只能表达单个区间，与 H-4 多缺口并集/归档不一致 | `gaps: GapInterval[]`（`bigint` 半开区间）+ 规范化算法 N-1..N-7 + 归档 A-1..A-7；只合并重叠/相邻，禁止跨空洞合并；幂等 | §10.1.1–§10.1.3、§12.5 H-1/H-2/H-4/H-6、I-30、H-06..H-14 |
+| 3 | 消费谓词未说明 `epoch=null` 与多区间的影响 | §5.5 语义不变，补三项说明：null 双重阻断、区间不参与谓词、`epoch_unverified` 不可就地修复 | §5.5、R-8 |
+| 4 | 测试矩阵未覆盖类型合法性与缺口集合 | 新增 E-17/E-18、H-06..H-14、H-15/H-16 共 13 条（57→70），新增 §17.10 专用 15 字段表 | §17.10、§17.8 |
+
 ---
 
 ## 24. 停止声明
 
-本文件为 D-33 v6 设计修订交付物。完成提交与推送后，工作**立即停止**：
+本文件为 D-33 v7 设计修订交付物。完成提交与推送后，工作**立即停止**：
 
-- **最终状态：`D-33 v6 文档修订完成，等待人工独立审查。`**
+- **最终状态：`D-33 v7 文档修订完成，等待人工独立审查。`**
 - 未实施 D33-A～F 的任何代码改动。
 - 未修改生产代码、测试、Proto、依赖、CI。
 - 未启动 D-30-A、D-34、D-35、D-36。
 - 未改变 D-30-D 验收结论（仍为 Conditional Pass，**不得视为关闭**）。
 - 未宣布 D-33 Design Pass；未解除 V-1 或 V-2b。
-- 未将 CI 结果解释为设计正确；v5 提交对应的 CI Run `48463673769` 为 failure，本轮已定位为 CI 环境端口冲突（D-12），**未**据此修改任何代码或工作流。
+- 未将任何 CI 结果解释为设计正确；v7 只修改本文档，不新增行为，也不以「无代码变更」推断 CI 无关（v6 已证伪该推断）。
+- 未实施 `IntegrityRecord`/`integrityHistory`（V-7 仍未决）；未解除 V-1、V-2b；未宣布 D-33 Design Pass。
 
 等待人工审查与明确批准。
