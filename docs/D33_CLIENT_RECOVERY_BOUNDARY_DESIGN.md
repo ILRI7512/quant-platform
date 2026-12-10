@@ -1,16 +1,16 @@
-# D-33 客户端恢复边界修复——正式方案设计（v4）
+# D-33 客户端恢复边界修复——正式方案设计（v5）
 
 - 文档：docs/D33_CLIENT_RECOVERY_BOUNDARY_DESIGN.md
-- 版本：**v4（第四轮最终设计修订；替代 v1、v2、v3，全文单一规范）**
-- 状态：**设计定稿，待人工审查**（未实施）
-- 基线：main @ 99bf3877c2092edf1872325971259f1e0ab1fcc9（v3 提交），父提交 cf7cce900d531b2d29f2feeda6250ce343ab5f64
-- 证据 HEAD：99bf387（v3 只改本文档，代码与 v2 提交 cf7cce9 相同；所有 文件:行 已在本版重新核对）
+- 版本：**v5（第五轮最终一致性修订；替代 v1–v4，全文单一规范）**
+- 状态：**v5 最终一致性修订完成，等待人工独立审查**（未实施）
+- 基线：main @ bd09fe77722937e7ff2e873de1daa408e16f28eb（v4 提交），父提交 99bf3877c2092edf1872325971259f1e0ab1fcc9
+- 证据 HEAD：bd09fe7（v4 只改本文档，代码与 v2 提交 cf7cce9 相同；所有 文件:行 已在 v5 逐项重新核对）
 - 修订日期：2026-12-10
 - 前置：D-30-D（Conditional Pass，未关闭）、D-13-B（服务端基线）、D-30-A（Blocked，本轮不启动）
 - 上游：docs/D30_CLIENT_RESYNC_DESIGN.md
-- 本轮授权：只改本文档 + 提交推送；不改生产代码、测试代码、proto、生成物、依赖、锁文件、CI
+- 本轮授权：只改本文档 + 提交推送；不改生产代码、测试代码、proto、生成物、依赖、锁文件、CI（v5 与 v4 相同）
 
-> v4 修订目标：修复 v3 独立审查发现的四项 P1 设计缺陷——（1）人工确认与通道验证的循环依赖；（2）普通 Welcome 绕过恢复事务；（3）resume_after=0 被当成「没有旧业务状态」的证据；（4）local_gap 脱离 epoch 计算——并把 batch/attempt/gen/streamGen 统一为**一个 fencing key**、把 C-18/C-20/C-26 与 D33-A…F 的测试归属改为**每个测试只有一个主要责任阶段**。v1–v3 的全部定义已被本版覆盖替换，不存在两套状态、两套代次、两套完整性模型或两套测试预期。
+> v5 修订目标：修复 v4 复核发现的三个 P1 与一个 P2 一致性缺陷——（1）epoch 数据类型与比较契约全篇不统一，且把源码无法保证的「持久化/严格单调/全局唯一」写成当前能力；（2）Fresh 通道状态在 unverified/verified/degraded/missingRequired 之间混用，消费权限不一致；（3）epoch 相同/不同被当成业务状态安全结论，V-2 使用了当前实现无法满足的验收标准；（4）B-01/B-04 把页面内存残留误标为持久化场景。v1–v4 的全部定义已被本版覆盖替换，不存在两套状态、两套代次、两套完整性模型、两套通道模型或两套测试预期。
 
 - 本文事实标签：【代码】【协议】【配置】【文档】【假设】【决策】。标签缺失的陈述不构成设计依据。
 - 本文所有「行号」均指 99bf387 下的工作树内容；引用格式为 `路径:行` 或 `路径:起-止`。
@@ -34,8 +34,10 @@
 | 确认文案 | 必须写明「通道有效性仍待 Fresh 握手验证」，不得暗示已恢复 |
 | D-30-A / D-34 | 本轮不启动 |
 | D-35 / D-36 | 独立排期，不进入 D-33 实施范围 |
+| epoch 语义 | opaque 字符串，**只做逐字节相等比较**；只用于排除旧进程的位置/授权/证据，**不证明**业务状态有效（§11.0） |
+| Fresh 通道缺失 | 必需通道缺失 → fatal（不提交、不消费）；可选通道缺失 → degraded（可消费、显式提示）；不得把 degraded 当作历史不完整（§5.1.1） |
 
-### 0.2 六项修订结论（本轮核心）
+### 0.2 六项修订结论（v4 遗留，v5 复核后仍然有效）
 
 | 编号 | 问题 | 本轮结论 | 关键证据 | 落点 |
 | --- | --- | --- | --- | --- |
@@ -46,7 +48,16 @@
 | P1-5 | fencing 代次不统一（两键/三键混用） | 统一为**一个 fencing key**：`(epoch, batch, attempt, gen, streamGen)`；异步回调必须携带 `(streamGen, batch, attempt)`，业务结果必须携带 `(streamGen, gen)`，完整性记录按 `epoch` 归属（§8.2 的用途子集，五元组是同一 key 空间）；**不得只用 batch** 区分同一事务的不同 attempt | 本版推导；旧矛盾见 v3 §8.3「`(batch, streamGen)` 双键」与 §12.1 SF-6「`(batch, streamGen, attempt)` 三键」 | §8 |
 | P1-6 | C-18/C-20/C-26 与 D33-A…F 归属不清 | 每个测试只有一个**主要**责任阶段：C-18 → **D33-B**，C-20 → **D33-C**，C-26 → **D33-F**；其余按 §16.2 的组归属（E/D → B，H → E，C 确认 → C、C 通道 → D，B/S/G → C，测试基础设施 → F）；每个阶段补齐输入/白名单/实施/测试/验收/前置/阻断/回滚八项 | `web/src/api/pushChannel.test.ts:671-684`（C-18 伪覆盖）；`docs/D30_CLIENT_RESYNC_DESIGN.md:369-405`（C-19…C-28） | §16、§20 |
 
-### 0.3 与 v3 的差异（只列会改变实施的）
+### 0.3 v5 修订结论（三项 P1 + 一项 P2，本轮核心）
+
+| 编号 | 问题 | 本轮结论 | 关键证据 | 落点 |
+| --- | --- | --- | --- | --- |
+| P1-1 | epoch 数据类型与比较契约未定义（文档写 `number \| null`，proto 与客户端均为 `string`） | 全文统一为 `string \| null`（与 `Welcome.epoch` 一致）；**只允许逐字节相等比较**，不得解析、排序或假设单调；空串视为缺失；新增 §11.0「epoch 的真实契约」，逐条区分可保证/不可保证的性质；epoch 变化使旧位置、旧通道授权、旧完整性记录、旧恢复证据失效，但**不**据此推断数据丢失 | `proto/quant/v1/events.proto:225`；`crates/engine-server/src/ws/hub.rs:36-53`、`:196`、`:342-355`；`web/src/api/frames.ts:33`、`web/src/api/pushChannel.ts:218`、`:486-497` | §11.0、§11.1、§1.3、§8.4 |
+| P1-2 | Fresh 通道状态四词混用，消费权限不一致 | 唯一四态模型 `unverified / verified / degraded / missingRequired`（§5.1.1）；**只有 `verified` 与 `degraded` 允许消费**；`unverified` 只允许出现在 awaitingConfirmation 与 freshConnecting；`missingRequired` 永不提交、永不开门；`degraded` 只表示可选通道缺失，不得解释为历史不完整 | `crates/engine-server/src/ws/channels.rs:17-33`、`:41-53`；`proto/quant/v1/events.proto:213-214`；`web/src/api/pushChannel.ts:199-200` | §5.1.1、§5.5、§7.3、§10.5、§13、§14、§17 |
+| P1-3 | epoch 相同/不同被当成业务状态安全结论；V-2 用了不可满足的验收标准 | 新增 §11.0.4：**相同 ≠ 业务状态有效；不同 ≠ 已证明丢失**。epoch 只用于排除「旧进程的位置/授权/证据」，业务状态是否有效只由 `BusinessStateRecord`（§11）判定；epoch 缺失或不可验证 → `epoch_unverified` → fatal（F-17）。V-2 拆成 **V-2a（可核验：同进程互异、同机重启高概率互异）** 与 **V-2b（不可证明：PID 复用 + 时钟回退 + 跨主机碰撞，客户端不可检测）**；不虚构解决能力 | `hub.rs:36-53`（PID + 纳秒 + 计数器，无主机标识、不持久化）；`hub.rs:39-45` 注释自述「uniqueness only has to hold across restarts on one machine」；`hub.rs:968-974`（两个 journal 的 epoch 必不同） | §11.0、§22.2、§22.3、§17 E 组 |
+| P2 | B-01/B-04 被标注为「持久化业务状态」场景，但当前禁止持久化（§11.6） | 复核后二者均为**页面内存残留**（断开重连后 React state 仍在），不依赖持久化，保留在当前矩阵；真正的持久化场景拆为未来扩展 `P-01/P-02`（D-10 前置，**不计入当前 46 条**）；覆盖对照第 9 类改称「页面内存仍持有业务状态且 `resume_after=0`」；新增 E-09–E-11 三条 epoch 契约测试 | `web/src/hooks/usePlatformConnection.ts:78-89`（全内存）；全仓无业务状态 localStorage/IndexedDB | §17.5、§17.8、§17.9、§18 D-11 |
+
+### 0.4 与 v3/v4 的差异（只列会改变实施的）
 
 | 项 | v3 | v4 | 原因 |
 | --- | --- | --- | --- |
@@ -59,11 +70,13 @@
 | 测试矩阵 | 30 条、10 字段 | 43 条、15 字段（含 attempt、业务状态、迁移号） | 覆盖 24 类要求并逐条挂迁移 |
 | 阶段归属 | 测试在多阶段重复列出 | 每个测试单一主要阶段 | 交付责任唯一 |
 
-### 0.4 结论速览
+### 0.5 结论速览
 
-- 四项 P1 在**现有协议能力内**均可闭合：P1-1/P1-2/P1-3 是客户端状态机与证据模型的重构，不需要新 proto 字段；P1-4 依赖 `Welcome.epoch` 与 `first_available_sequence` 已有的两个字段即可判定。
-- **D33-A 仍不具备启动条件**：唯一阻断项是 V-1（单实例部署前提未核验，§22.3）。
-- 「业务状态持久化」当前不存在；本版只把它作为**未来扩展的前置条件**写进判据，不声称已具备检测能力（§11.4）。
+- v4 的四项 P1（确认/通道循环、普通 Welcome 绕过、`resume_after=0` 证据、`local_gap` 绑 epoch）在**现有协议能力内**均已闭合，v5 未推翻。
+- v5 的三项 P1 均为「同一事实只允许一种类型/一套状态/一条推理」的收敛：epoch 统一为 opaque 字符串、Fresh 通道统一为四态、epoch 语义统一为「只排除旧证据，不证明状态」。
+- **epoch 的真实契约弱于 v4 的描述**：它能区分同一机器上的进程重启（高概率），但不保证全局唯一、不持久化、不可比较、无跨主机保证；碰撞风险登记为 V-2b。
+- **D33-A 仍不具备启动条件**：阻断项为 V-1（单实例部署前提未核验）与 V-2b（epoch 碰撞在客户端不可检测）；V-2a 已由源码与现有测试核验（§22.2、§22.3）。
+- 「业务状态持久化」当前不存在；本版只把它作为**未来扩展的前置条件**写进判据，不声称已具备检测能力（§11.6、§17.9）。
 
 ---
 
@@ -119,7 +132,7 @@
 
 | 字段 | 来源 | 客户端可推出 | 客户端**不可**推出 |
 | --- | --- | --- | --- |
-| `epoch` | 进程级序列空间标识（`hub.rs:203`） | 该流来自哪个进程；与记录不同即进程已更换 | 不能推出更换原因；不能推出其他实例 |
+| `epoch` | **opaque 字符串**（`{pid}-{nanos}-{seq}`，`hub.rs:36-53`、`:203`） | 该流来自哪个进程；与记录**不相等**即视为进程已更换 | 不能推出更换原因、不能推出其他实例、不能推出「数据已丢失」；相同也不证明业务状态有效（§11.0） |
 | `resync_required` | `session.rs:552` | 本次恢复被拒绝，位置与业务状态一律作废 | 不能推出拒绝原因（无字段，L1） |
 | `history_complete` | `session.rs:537` | true = 服务端证明本次恢复历史完整；false = **未证明** | 不能推出缺口区间、缺哪个通道、显式 false 与未设置（proto3） |
 | `first_available_sequence` | `session.rs:562` | 同 epoch 且位置合法时，它是仍可重放的最低 sequence（含） | 在 epoch 冲突/非法位置/Fresh 上不具缺口语义（§12.3） |
@@ -201,12 +214,14 @@
 | `events.proto:226-231` `first_available_sequence` | 「one past the last evicted frame, or the newest sequence + 1 when nothing has been evicted」 | `evicted_before+1`；无驱逐时 = **1**，不是 `last+1`（`hub.rs:246-248`、`session.rs:562`） | 按注释推导会把仍可重放的 1..last 误判为缺口。**以代码为准** |
 | `events.proto:232-236` `history_complete` | 「replay honoured resume_after but history before it is no longer fully retained；与 resync 正交」 | 还会因通道范围不足而为 false；Fresh 也可为 false；false 时可能直接伴生 resync_required | 会诱导客户端把 false 当「已兑现但有洞」 |
 | `events.proto:169-173` `contains_gap` | 注释称「Always false in D-13-B」 | 恒 false，无置 true 路径 | 不得当完整性证据 |
+| `events.proto:222-225` `Welcome.epoch` | 「a different value means the server restarted and any cached position is meaningless」 | 生成方式只保证同机重启的可区分性（高概率），不保证全局唯一/持久化/单调（`hub.rs:36-53`、`:39-45`） | 不得把注释读成「epoch 是可靠的全局权威」；碰撞风险见 V-2b |
 
 ### 1.9 证据等级总表（本版不变量只建立在前两行）
 
 | 等级 | 内容 | 可用于 |
 | --- | --- | --- |
 | 强（协议 + 代码一致） | `resync_required` 判定式、epoch 冲突必拒、Fresh 必被接受、`first_available=evicted_before+1` | 状态机不变量、测试预期 |
+| 强（代码 + 现有测试） | epoch = `{pid}-{nanos}-{seq}` 字符串、每 journal 一次、永不持久化；两个 journal 的 epoch 必不同（`hub.rs:968-974`） | §11.0 的「可保证」部分、E 组测试 |
 | 中（代码单独可证） | 通道授予与映射、`contains_gap` 恒假、客户端无业务状态持久化 | 数据模型、UI 端点 |
 | 弱（协议注释或文档） | 「无驱逐时 newest+1」、「history_complete 与 resync 正交」 | 仅作背景，不得写入断言 |
 | 无（假设） | 生产单实例、单副本、unary 与 WS 同进程 | 只能作为前提 + 阻断条件 |
@@ -236,8 +251,11 @@
 | **P-17** | **确认前置条件声称通道已验证，但通道只能由 Fresh Welcome 证明** | v3 §7.1 与 §10.5 C-2/§12 互相矛盾；`system.proto` 无通道查询 | 实现者只能二选一：伪造通道结论或死锁 | **D33-C** |
 | **P-18** | **缺口公式未绑定 epoch；`first_available` 在拒绝路径上被当作缺口证据** | `hub.rs:342-355`（`oldest:0`）；`pushChannel.ts:501-509` | 跨 epoch 或非法位置被误报为「丢失 N 条」 | **D33-E** |
 | **P-19** | **fencing 键在文档内两套：`(batch, streamGen)` 与 `(batch, streamGen, attempt)`** | v3 §8.3 与 §12.1 | 同一事务内旧 attempt 结果可覆盖新证据 | **D33-B** |
+| **P-20** | **`BusinessStateRecord.epoch` 写成 `number \| null`，与 proto/客户端的 `string` 不一致；全篇无 epoch 比较契约** | `proto/quant/v1/events.proto:225`；`web/src/api/frames.ts:33`；`web/src/api/pushChannel.ts:218`；v4 §11.1 | 实现者可能按数字比较/排序，或在空值时伪造 epoch | **D33-A**（类型）、D33-C（判定） |
+| **P-21** | **`freshChannels` 在 unverified/verified/degraded/missingRequired 间混用；`degraded` 曾被写入 `freshChannels` 而状态定义只承认三值** | v4 §5.1、§5.5、§7.3、§10.5、§13 | 实现者会得到两套消费门，可选通道缺失可能被当成阻断或反之 | **D33-A**（类型）、D33-D（校验） |
+| **P-22** | **V-2 把「重启后严格单调递增」当作验收标准，但 `new_epoch()` 不持久化、不单调、无主机标识** | `hub.rs:36-53`、`:39-45` | 该验收标准永远无法通过；或诱导实现伪造 epoch 序列 | **运维/服务端**（V-2b） |
 
-优先级：P-15/P-16/P-17/P-19（事务与门）> P-18/P-03/P-04（完整性）> P-05/P-13（通道）> P-14/P-07（提示与诊断）。P-06/P-10/P-11 不在 D-33 实施范围内。
+优先级：P-15/P-16/P-17/P-19（事务与门）> P-18/P-03/P-04（完整性）> P-05/P-13（通道）> P-14/P-07（提示与诊断）。P-06/P-10/P-11 不在 D-33 实施范围内；P-20/P-21 属于本版类型与状态收敛，P-22 转入 V-2b。
 
 ---
 
@@ -268,7 +286,7 @@ Welcome(epoch 变, resync_required=true)
 
 ---
 
-## 4. 五个事实必须分开（P1-2/P1-3 的结构前提）
+## 4. 必须分开的事实与正交问题（P1-2/P1-3 的结构前提）
 
 | 事实 | 载体 | 谁产生 | 何时失效 | 不得混用的例子 |
 | --- | --- | --- | --- | --- |
@@ -278,13 +296,14 @@ Welcome(epoch 变, resync_required=true)
 | 事务事实 | `batch` + `attempt` | 客户端控制器 | 事务提交或被新事务取代 | 「batch 相同」不等于「attempt 相同」 |
 | 权威事实 | `epoch` + 完整性记录（§10） | 服务端（epoch）/ 客户端（记录） | epoch 变化使旧 epoch 记录成为历史 | 「服务端 history_complete=true」不覆盖客户端已知丢失 |
 
-### 4.1 五个正交问题的回答（任何实现都必须能分别回答）
+### 4.1 六个正交问题的回答（任何实现都必须能分别回答）
 
 1. **位置是否仍可用？** 只由服务端 `resync_required` 与 epoch 决定；客户端不得自证。
 2. **这条连接是否还是当前事务的连接？** 由 `streamGen` 与事务票据 `(batch, attempt)` 共同决定。
 3. **业务状态是否仍属于当前 epoch 且可继续使用？** 只由 `BusinessStateRecord` 决定（§11）。
 4. **本次恢复是否已被授权并提交？** 只由「人工确认 + 当前事务的 Fresh Welcome」决定。
 5. **历史是否被证明完整？** 只由完整性记录四态决定；服务端声明只影响服务端维度。
+6. **epoch 相同是否意味着业务状态仍有效？** **否**。`epoch` 只标识序列空间，用于排除旧进程的位置/授权/证据；业务状态是否有效只由 `BusinessStateRecord`（§11）判定（§11.0.4）。
 
 ### 4.2 组合语义（P1-2/P1-3 的七场景）
 
@@ -344,17 +363,17 @@ Welcome(epoch 变, resync_required=true)
 
 RecoveryPhase 是恢复协调器（RecoveryController）的权威状态，不是传输层状态，也不是 React state。它是 `models.ts` 的纯类型 + reducer，不依赖 React。
 
-除 phase 外，控制器还维护：`businessState`（§11）、`integrity`（§10）、`batch`、`attempt`、`gen`、`streamGen`、`observedEpoch`、`freshChannels`（`unverified|verified|missingRequired`）、`txnTicket`（当前 Fresh 连接等待的 `(batch, attempt)`）。
+除 phase 外，控制器还维护：`businessState`（§11）、`integrity`（§10）、`batch`、`attempt`、`gen`、`streamGen`、`observedEpoch`（opaque 字符串，类型见 §11.0）、`epochVerified`、`finalTicketVerified`、`pendingRecoveryTxn`、`freshChannels`（四态，唯一定义见 §5.1.1）、`txnTicket`（当前 Fresh 连接等待的 `(batch, attempt)`）。
 
 | 状态 | 定义 | 进入条件 | 退出 |
 | --- | --- | --- | --- |
 | idle | 无连接、无恢复上下文 | 初值；用户断开后 | Welcome 合法（S4b）→ steady；Welcome + 旧业务状态（S4a）→ rebuilding |
-| steady | **唯一允许消费的稳态**：当前 epoch 已记录、业务状态 `valid`、传输层 open、`streamGen` 与当前流一致、无完整性阻断 | 首连 S4b；S1（位置被接受且业务状态有效）；事务提交（T12） | 收到恢复入口（S1b/S2/S3）→ rebuilding；用户停止 → stopped；致命 → fatal |
+| steady | **唯一允许消费的稳态**：当前 epoch 已记录且已验证、业务状态 `valid`、传输层 open、`streamGen` 与当前流一致、`freshChannels ∈ {verified, degraded}`、无完整性阻断、无未完成恢复事务（§5.5） | 首连 S4b；S1（位置被接受且业务状态有效）；事务提交（T12） | 收到恢复入口（S1b/S2/S3）→ rebuilding；用户停止 → stopped；致命 → fatal |
 | rebuilding | 已接受重建决定，正在收集**重建前证据**（unary 预检 + 本地重建完成 + epoch/attempt 归属）；通道结论尚未可知 | S Cron入口（T4/T5/T17） | 证据齐备 → awaitingConfirmation；失败/超时 → rebuildFailed；用户停止 → stopped |
 | rebuildFailed | 事务失败，保留失败原因，等待用户重试；**不可消费、不可确认** | 预检失败/超时 | 用户重试 → rebuilding（同 batch，attempt+1）；用户停止 → stopped；再次被拒 → rebuilding（同 batch） |
-| awaitingConfirmation | 重建前证据齐备，等待用户确认；**`freshChannels = unverified` 是本状态的正常取值**；**不可消费** | rebuilding 成功 | 用户确认 → freshConnecting；用户重试 → rebuilding（同 batch）；epoch 再变 → rebuilding（同 batch） |
+| awaitingConfirmation | 重建前证据齐备，等待用户确认；**`freshChannels = unverified` 是本状态的正常取值（§5.1.1）**；**不可消费** | rebuilding 成功 | 用户确认 → freshConnecting；用户重试 → rebuilding（同 batch）；epoch 再变 → rebuilding（同 batch） |
 | freshConnecting | 用户已确认，正以 `resume_after=0`、`resume_scope=[]` 建立 Fresh 连接，并在等绑定票据的 Fresh Welcome | 用户确认（T11） | Fresh Welcome 通过校验 → steady（gen+1）；必需通道缺失 → fatal；用户停止 → stopped |
-| fatal | 不可自动恢复（协议不兼容、必需通道不可满足、连续拒绝超限、Fresh Welcome 绑定/协议违例） | 上述条件 | 仅用户手动「重新连接」→ idle |
+| fatal | 不可自动恢复（协议不兼容、必需通道缺失即 `freshChannels=missingRequired`、连续拒绝超限、Fresh Welcome 绑定/协议违例） | 上述条件 | 仅用户手动「重新连接」→ idle |
 | stopped | 用户主动停止/页面卸载 | 用户停止 | 仅用户手动重连 → idle |
 
 设计说明：
@@ -363,6 +382,25 @@ RecoveryPhase 是恢复协调器（RecoveryController）的权威状态，不是
 - **rebuilding 与 rebuildFailed 的区别**：前者事务进行中（不可重试），后者事务已失败（可重试、可看原因）；两者都不可消费。
 - **awaitingConfirmation 与 v3 的区别**：本状态只保证「重建前证据齐备」，**不保证通道授予**；通道结论属于 freshConnecting 阶段。
 - **steady 的消费谓词**不是单一 boolean（§5.5）。
+
+### 5.1.1 `freshChannels` 的唯一状态模型
+
+`freshChannels` 只描述「本次 Fresh Welcome 的通道授权结论」，与历史完整性（§10）无关。全文只允许以下四值（旧稿的第五种表述一律删除）：
+
+| 状态 | 含义 | 允许消费 | 可达 phase |
+| --- | --- | --- | --- |
+| `unverified` | 尚未收到并验证本次 Fresh Welcome 的通道授权 | 否 | awaitingConfirmation、freshConnecting |
+| `verified` | 必需通道 `{SYSTEM, HEALTH}` 满足，且可选通道 `{LOG}` 也满足 | 是 | steady |
+| `degraded` | 必需通道满足，可选通道 `{LOG}` 缺失 | 是（只提示，不影响完整性、不记缺口） | steady |
+| `missingRequired` | 必需通道缺失 | **否**，进入 fatal，永不提交业务快照 | fatal |
+
+规则：
+
+- **F-1 四值互斥且穷尽**。不得出现「部分验证」「通道缺失但不 fatal」「degraded 记作 gap」等第五种含义。
+- **F-2 `unverified` 不得被读成「可选通道缺失」**；`degraded` 也不得被读成「未验证」。
+- **F-3 判定只用 Fresh Welcome 的 `channels` 字段**（C-1）。unary、`history_complete`、`replayed_from`、旧 `grantedChannels` 都不参与（C-2）。
+- **F-4 `verified` 与 `degraded` 的消费权限完全相同**；二者都不证明服务端历史完整（§10 独立判定）。
+- **F-5 迁移唯一路径**：确认时置 `unverified` → Fresh Welcome 通过必需通道校验后置 `verified`（LOG 也在）或 `degraded`（LOG 缺）→ 必需缺失置 `missingRequired` 并转 fatal。epoch 变化时旧通道结论作废（§8.4）。
 
 ### 5.2 状态权限矩阵（reducer 逐格实现）
 
@@ -383,7 +421,7 @@ RecoveryPhase 是恢复协调器（RecoveryController）的权威状态，不是
 
 - 矩阵由单点判定函数实现（`canConsume(phase)`、`canProbe(phase)`、`canConfirm(phase, batch, attempt)`、`canApplyHealth(phase, streamGen)`、`canOpenFresh(phase, ticket)`），禁止在组件或回调里散落条件。
 - `awaitingConfirmation` 禁止事务内预检：用户确认的必须是冻结的证据集，探测结果不得在两批之间串用。
-- `steady` 的 A/E/F 仍要满足传输层 open、`streamGen` 一致、`businessState=valid(currentEpoch)`。
+- `steady` 的 A/E/F 仍要满足传输层 open、`streamGen` 一致、`businessState=valid(currentEpoch)`、`freshChannels ∈ {verified, degraded}`；全部条件以 §5.5 为唯一来源。
 - `freshConnecting` 的 H 只允许一次，票据为 `(batch, attempt)`；第二次确认或第二次 Fresh 必须因 phase/票据不匹配被拒。
 
 ### 5.3 状态图
@@ -414,7 +452,7 @@ freshConnecting ──必需通道缺失/绑定失败──▶ fatal
 | T9 | rebuildFailed | 用户重试 | rebuilding | 同 batch、**attempt+1**；证据重收 | I-5 |
 | T10 | awaitingConfirmation | 用户重试 | rebuilding | 同 batch、**attempt+1**；证据作废 | I-5 |
 | T11 | awaitingConfirmation | 用户确认 | freshConnecting | 记录 `txnTicket=(batch, attempt)`；置 `freshChannels=unverified`；关闭旧 socket | I-7、I-13 |
-| T12 | freshConnecting | Fresh Welcome 绑定票据、必需通道满足 | steady | **gen+1**；`bs=valid(newEpoch)`；完整性初始化为 verified/unproven（§10.3）；开消费门 | I-8、I-9、I-14 |
+| T12 | freshConnecting | Fresh Welcome 绑定票据、必需通道满足 | steady | **同一临界区**：`epochVerified=true`、`finalTicketVerified=true`、**gen+1**、`bs=valid(newEpoch)`、`freshChannels=verified`（LOG 在）或 `degraded`（LOG 缺）、完整性初始化为 `verified`/`unproven`（§10.3）、开消费门 | I-8、I-9、I-14、I-20、I-23 |
 | T13 | freshConnecting | Fresh Welcome 绑定票据、必需通道缺失 | fatal | `freshChannels=missingRequired`；不提交 gen；不消费 | I-14、I-15 |
 | T14 | 任一事务态 | 普通 Welcome（W1/W2/W3/W6） | 不迁移 | 丢弃并记日志；不推进 sequence | I-14、I-18 |
 | T15 | 任意 | 旧 `streamGen` 的 Welcome/Event | 不迁移 | 丢弃并记日志 | I-2、I-11 |
@@ -428,20 +466,27 @@ freshConnecting ──必需通道缺失/绑定失败──▶ fatal
 ### 5.5 消费谓词（唯一实现）
 
 ~~~text
-canConsume(event) =
+canConsume(event, controller) =
      phase === "steady"
   && transportState === "open"
-  && event.streamGen === controller.currentStreamGen
-  && businessState.kind === "valid" && businessState.epoch === observedEpoch
-  && integrityBlocksConsumption === false
-  && freshChannels !== "missingRequired"
+  && event.streamGen === controller.streamGen
+  && controller.epochVerified === true                 // §13 第 7 步
+  && controller.finalTicketVerified === true           // §13 第 6、9 步，绑定当前 (batch, attempt)
+  && controller.businessState.kind === "valid"
+  && controller.businessState.epoch === controller.observedEpoch
+  && controller.integrity.kind !== "epoch_unverified"
+  && controller.freshChannels ∈ {"verified", "degraded"}
+  && controller.pendingRecoveryTxn === false
 ~~~
 
 其中：
 
-- `integrityBlocksConsumption` 仅在完整性记录为 `epoch_unverified` 时为真（§10.1）；`unproven`/`local_gap` 只影响提示，不阻止消费。Fresh 驱逐不适用于客户端（§10.3）。
-- `freshChannels` 在 steady 下只可能是 `verified` 或 `unverified`（后者来自「缺可选通道但必需满足」的 degraded 路径，见 §10.5），**不得**为 `missingRequired`。
-- 任何新增的非完整来源，必须先在 §10 登记再实现。
+- **这是全文唯一来源**。§5.2 的 A/E/F 三列、§7.3、§10.5、§13、§14、§17 只能引用它，不得复制变体、不得增删条件。
+- `epochVerified`、`finalTicketVerified`、`pendingRecoveryTxn` 是控制器字段（§5.1）；它们分别对应「epoch 已验证」「当前票据已绑定并验证」「无未完成恢复事务」。
+- `integrity.kind === "epoch_unverified"` 阻断消费（§10.1）；`unproven` / `local_gap` 只影响提示（§10.4）。
+- `unverified` **永远不满足**：它只出现在 awaitingConfirmation 与 freshConnecting，而这两态 phase 不是 steady，故门本身也不开。
+- `missingRequired` 也不满足，但它本应已迁移到 fatal（§5.1.1 F-5）；若在 steady 观察到它，视为实现缺陷（I-10、I-25）。
+- 任何新增的非完整来源，必须先在 §10 登记再实现；通道状态与完整性状态互不推导（§10.5）。
 
 ### 5.6 用户停止、断开与取消重建
 
@@ -453,7 +498,7 @@ canConsume(event) =
 
 ---
 
-## 6. 不变量（I-1 – I-22）
+## 6. 不变量（I-1 – I-25）
 
 以下不变量是设计契约，任何实现与测试必须可追溯到至少一条。
 
@@ -481,6 +526,9 @@ canConsume(event) =
 | I-20 | 提交必须先于消费：Fresh Welcome 与首条 Event 连续到达时，提交在**同一临界区**内先完成，之后才允许处理首条 Event | 首条事件被丢弃或半提交 |
 | I-21 | 完整性记录按 epoch 归属；epoch 变化只能把旧记录归档为「历史」，不得把旧 `verified` 直接搬给新 epoch | 跨 epoch 继承完整性 |
 | I-22 | `local_gap` 一旦记录即不可被 Fresh Welcome、普通重连、unary 预检或服务端 `history_complete=true` 清除；只能随 epoch 归档 | 丢失已知缺口 |
+| I-23 | `epoch` 是 opaque `string \| null`；只允许逐字节相等比较；禁止解析、排序、`<`/`>`、`parseInt`、伪造默认值（§11.0.2） | 按数字比较/排序导致误判，或空值被补成假 epoch |
+| I-24 | epoch 缺失、空串或解码失败 ⇒ `epoch_unverified` ⇒ fatal（F-17）；消费谓词必须要求 `epochVerified === true` | 「无法证明」被当作「可以继续」 |
+| I-25 | `freshChannels` 只有 §5.1.1 四态；`unverified`/`missingRequired` 永不开放消费；`degraded` 不得解释为历史不完整 | 第五种状态或伪造消费门 |
 
 ---
 
@@ -679,17 +727,88 @@ isCurrentBusiness(r) = isFresh(r) && r.gen === gen
 | C-5 | 必需通道缺失 → fatal，绝不短暂开消费 | I-10 |
 | C-6 | 通道集合缩小不触发重建；扩大会导致位置/`resume_scope` 不被接受（服务端判定） | `session.rs:535-536` `scope_covers` |
 | C-7 | `subscribe/unsubscribe` 的返回值不得用于更新通道授予 | `pushChannel.ts:362-383` 现状即不更新 |
+| C-8 | 通道结论只有 §5.1.1 的四态；`freshChannels` 的消费权限只由 §5.5 判定 | §5.1.1、§5.5；P-21 |
+| C-9 | 通道结论按 epoch 归属：epoch 变化即作废，不得由旧 Welcome 继承 | §8.4、I-21 |
 
 ---
 
 ## 11. 业务状态有效性（P1-3）
+
+### 11.0 `epoch` 的真实契约（P1-1 / P1-3）
+
+本小节是全文**唯一**的 epoch 类型与比较契约；§1.3、§4、§5、§8、§10、§12、§22 只能引用它。
+
+#### 11.0.1 类型
+
+| 位置 | 类型 | 说明 |
+| --- | --- | --- |
+| `proto/quant/v1/events.proto:225` `Welcome.epoch` | `string`（field 7） | 服务端生成的 opaque 标识；**不是数字、不是时间戳语义** |
+| `web/src/api/frames.ts:33` | `epoch: string` | 客户端解码保持字符串 |
+| `web/src/api/pushChannel.ts:218` | `private epoch = ""` | 空串 = 尚无已知 epoch（缺失） |
+| `BusinessStateRecord.epoch`（§11.1） | `string \| null` | `kind=valid` 时必填；`stale` 时为旧 epoch；`none`/`unknown` 为 `null` |
+| `observedEpoch`、`txnTicket` 中的 epoch | `string \| null` | 与上面同类型 |
+
+**禁止**把 epoch 写成 `number`、`bigint`、`Date` 或 `{pid,nanos,seq}` 结构；客户端不得解析其内部格式（v4 的 `number | null` 是缺陷，见 P-20）。
+
+#### 11.0.2 比较契约
+
+| 情形 | 判定 | 处理 |
+| --- | --- | --- |
+| `a === b`（逐字节相等，含大小写与分隔符） | 相同 epoch | 可视为同一序列空间；**不得**据此断言业务状态有效（§11.0.4） |
+| `a !== b` 且二者均非空 | 不同 epoch | 视为进程已更换：旧位置、旧通道授权、旧完整性记录、旧恢复证据失效；`businessState` 立即 `stale` |
+| 任一侧为 `null` 或空串 | **缺失** | 不得比较、不得推断「相同」或「不同」；置 `epoch_unverified`（§10.1）→ fatal（F-17） |
+| 非字符串 / 解码失败 | **非法** | 与缺失同等处理（`epoch_unverified`）；不得用默认值补一个 epoch（测试替身 `testing.ts:179` 的 `"test-epoch"` 只能存在于测试） |
+| 需要排序 / 新旧判断 | **不支持** | 契约中不存在「更大/更新」；禁止 `< >`、`localeCompare`、`parseInt` |
+
+#### 11.0.3 当前实现能保证与不能保证的性质
+
+依据 `crates/engine-server/src/ws/hub.rs:36-53`（`new_epoch() = format!("{:x}-{:x}-{:x}", pid, nanos, seq)`，其中 `seq` 为进程内 `AtomicU64`，`nanos` 为 `SystemTime` 自 UNIX_EPOCH 的纳秒）与 `:39-45` 的注释：
+
+| 性质 | 能否保证 | 依据 / 风险 |
+| --- | --- | --- |
+| 同一进程内稳定（同一 `EventJournal` 只生成一次） | **能** | `hub.rs:167`、`:196`；`:203` `epoch() -> &str` |
+| 同一进程内两个 journal 必不同 | **能** | `:968-974` `two_journals_have_different_epochs` |
+| 同一机器上进程重启后可区分（高概率） | **能（概率性）** | PID 可能复用，但 `nanos` 为启动时刻；注释 :39-45 明确「uniqueness only has to hold across restarts on one machine」 |
+| 全局唯一（跨主机） | **不能** | 无主机标识、无节点 ID、无持久化 |
+| 跨重启严格单调递增 | **不能** | 不持久化；时钟回退时 `nanos` 可减小；新进程计数器从 0 开始；无比较契约 |
+| 碰撞可被客户端检测 | **不能** | 碰撞表现为「epoch 相同」或「旧值复用」，与正常相同无法区分（V-2b） |
+| 持久化 | **没有** | 注释 :39-45 明示永不进入持久化 |
+
+**碰撞风险来源**（登记 V-2b）：① 同机重启后 PID 复用 + 启动时刻恰好相同（概率极低但非零）；② NTP/手动校时导致 `nanos` 回退；③ 多主机各进程的 `pid+nanos+seq` 空间重叠；④ 时钟精度不足时的同 tick 生成（本实现每次生成只调用一次，风险低）。
+
+#### 11.0.4 epoch 相同/不同的语义边界
+
+- **epoch 相同 ≠ 业务状态有效**。相同只说明「Welcome 与记录来自同一序列空间」；业务状态是否有效只由 `BusinessStateRecord`（§11.2、§11.3）判定。
+- **epoch 不同 ≠ 已证明数据丢失**。不同只说明「服务端进程/序列空间已更换，旧位置与旧证据不可再用」；是否存在缺口必须走 §12 前置条件。
+- **epoch 缺失/不可验证 ≠ 可以保守继续**。必须 `epoch_unverified` → fatal（F-17）：**无法证明业务状态有效时，不得自动跳过人工确认，也不得静默继续消费**。
+- **epoch 不是授权凭据**：它不能替代 Fresh 握手、不能替代通道校验、不能证明 `history_complete`。
+
+#### 11.0.5 epoch 变化时失效的对象（唯一清单）
+
+| 对象 | 失效方式 | 不失效的 |
+| --- | --- | --- |
+| `lastSequence`（恢复位置） | 清空；必须走重建证据（§7.1） | — |
+| `grantedChannels` / `freshChannels` | 旧值只作历史展示；`freshChannels` 回到 `unverified` | — |
+| 完整性记录 | 归档为「历史」；新 epoch 初始 `unproven`（I-21） | `local_gap` 只随 epoch 归档，不被清除（I-22） |
+| 恢复证据（E1–E5、V1–V5 结论） | 全部作废；票据 `(batch, attempt)` 不得跨 epoch 提交 | — |
+| `businessState` | 置 `stale`（仍可在 UI 展示为旧纪元） | `kind=none` 的证明不受 epoch 影响（§11.2 N-1） |
+
+#### 11.0.6 若当前契约不足以支撑安全恢复
+
+**结论：当前契约对「单实例 + 同机重启」够用，对多实例/跨主机不够用。** 改进方向登记为技术债 D-11（不改变本轮设计）：
+
+1. 服务端引入持久化的实例世代（如启动时写入单调递增的 generation 文件/DB 行），使 epoch 可比较且跨重启单调 —— 需 D-30 级别独立授权。
+2. proto 增加 `instance_id`（UUID）与 `epoch_generation`（uint64）字段，客户端按 generation 比较 —— 需协议变更授权。
+3. 部署侧证明单实例（V-1），使跨主机碰撞在架构上不成立。
+
+在上述任一项落地前，**不得**把「epoch 相同」当作安全证明，也不得解除 V-2b。
 
 ### 11.1 数据模型
 
 ~~~text
 BusinessStateRecord {
   kind: "none" | "valid" | "stale" | "unknown"
-  epoch: number | null        // kind=valid 时必填；stale 时为旧 epoch
+  epoch: string | null        // opaque，类型与比较契约见 §11.0；kind=valid 时必填；stale 时为旧 epoch
   source: "memory" | "persisted" | "none"
   since: number | null        // 客户端时间戳，仅诊断
   proof: string | null        // kind=none 时的证明依据（N-1..N-4）
@@ -810,10 +929,14 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
   4. 发送 Hello{resume_after: 0, resume_scope: []}
   5. 等待「绑定票据的 Fresh Welcome」
      5a. 到达：依次校验 V1（票据/socket）→ V2（epoch）→ V4（resync=false）→ V3（通道）
-     5b. 全部通过 → **同一临界区**：提交 `gen + 1`、`businessState = valid(newEpoch)`、
-         `freshChannels = verified|degraded`、完整性初始化、phase = steady、开消费门
+     5b. 全部通过 → **同一临界区**（顺序固定）：
+         ① `epochVerified = true`（V2 通过）、`finalTicketVerified = true`（V1/V4 通过）
+         ② 提交 `gen + 1`、`businessState = valid(newEpoch)`
+         ③ `freshChannels = verified|degraded`、完整性初始化
+         ④ phase = steady、开消费门
      5c. 必需通道缺失 → `freshChannels = missingRequired` → phase = fatal（不提交、不消费）
      5d. 票据/epoch 不符 → 丢弃；超时 → rebuildFailed
+     5e. **严禁** 5b 之前出现任何非 freshConnecting 的 phase；严禁「先 steady 再补校验」
   6. 首条 Event 若与 Welcome 连续到达：必须在 5b 完成之后才可消费（I-20）
 ~~~
 
@@ -831,7 +954,7 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 
 ---
 
-## 14. 失败路径（F-01 – F-16）
+## 14. 失败路径（F-01 – F-18）
 
 | # | 触发 | 目标 phase | 可否重试 | 是否消费 | UI |
 | --- | --- | --- | --- | --- | --- |
@@ -851,6 +974,8 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | F-14 | 协议/版本不兼容（`UNAUTHORIZED/PROTOCOL_ERROR`） | fatal | 否 | 否 | 文案 8 |
 | F-15 | 用户主动停止/页面卸载 | stopped | 手动重连 | 否 | 文案 5 |
 | F-16 | `stopped/fatal` 后迟到帧或回调 | 不迁移 | — | 否 | 不变 |
+| F-17 | epoch 缺失、空串或解码失败（无法归属业务状态） | **fatal** | 否（仅手动重连） | 否 | 文案 8 +「纪元无法验证」 |
+| F-18 | steady 下 `freshChannels` 出现 `unverified`/`missingRequired`（实现缺陷/协议违例） | fatal | 否 | 否 | 文案 8 |
 
 失败通用规则：任何失败都不得把 `businessState` 从 `none` 改为非 `none`，也不得 `gen+1`；失败原因必须保留可展示字段（`reason`、`evidence`、`attempts`）。
 
@@ -871,6 +996,8 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | 9 | 完整性未证明/有缺口 | 历史完整性：{未证明 \| 有缺口 [a, b)}。 | 不得写「完整」 |
 
 文案规则：不得出现「已恢复全部数据」「数据完整」；不得把客户端推断写成服务端结论（须标注「客户端推断」）；确认文案必须同时出现「授权」与「通道待验证」。
+
+补充：F-17（epoch 无法验证）复用文案 8，并在原因中写明「纪元无法验证」；F-18 复用文案 8 并展示违约的 `freshChannels` 值。`degraded`（文案 7）**只**对应 §5.1.1 的 `degraded`，不得用于 `unverified` 或「历史不完整」。
 
 ---
 
@@ -899,6 +1026,8 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | G | 失败重试、连续拒绝、协议不兼容 | D33-C |
 | T | 测试基础设施（§17 全部条目落地） | D33-F |
 
+**v5 补充**：E-09/E-10/E-11 属 epoch 类型与比较契约（§11.0），其主要归属为 **D33-A**（类型与 reducer 骨架），其余 E 组仍属 D33-B。C-09/D-06 的消费断言以 §5.5 为唯一来源。
+
 ### 16.3 归属冲突的裁决
 
 若某测试同时涉及两个阶段：**以「该测试失败时最先需要修改的模块」为归属**，并在 §17 的「迁移号」列标注对应迁移；冲突时由 §20 的阶段验收条件裁决，不得两处都写「交付」。
@@ -906,7 +1035,7 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 
 ---
 
-## 17. 测试矩阵（43 条，15 字段）
+## 17. 测试矩阵（46 条 + 2 条未来扩展，15 字段）
 
 记法：`epoch: same/changed/n-a`；`batch: n→n+1` 等；`streamGen: sg→sg+1`；业务状态列取 `none/valid/stale/unknown/epoch_unverified`；「消费」= 是否允许业务消费；「迁移号」对应 §5.4。每条必须能在 §5.4 找到对应迁移，或在 §10/§12/§14 找到规则编号。
 
@@ -922,6 +1051,9 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | E-06 | steady | Hello{>0}，服务端 `resume_after>last` → `Unavailable{0}` | same | n→n+1 | 1 | 不变 | sg→sg+1 | stale | rebuilding | 否 | 清空；**不产生缺口** | 文案 1（无「纪元变化」） | I-22、L-4 | T5 |
 | E-07 | steady | Hello{>0}，`first_available > resume_after+1`（同 epoch 淘汰） | same | n→n+1 | 1 | 不变 | sg→sg+1 | stale | rebuilding | 否 | 记录 `local_gap [ra+1, fa)` | 文案 9（有缺口） | I-22、H-1 | T5 |
 | E-08 | steady | Hello{>0}，epoch 不匹配且 `first_available>0` | changed | n→n+1 | 1 | 不变 | sg→sg+1 | stale | rebuilding | 否 | **不得生成缺口** | 文案 2 + 3 | L-2、I-21 | T5 |
+| E-09 | steady | 收到 Welcome，`epoch=""`（空串/缺失） | **missing** | 不变 | 不变 | 不变 | sg→sg+1 | `epoch_unverified` | fatal | 否 | 不推进 | 文案 8 +「纪元无法验证」 | I-3、§11.0.2 | F-17 |
+| E-10 | idle | 首连 Welcome，`epoch` 解码失败/非字符串 | **invalid** | 不变 | 不变 | 不变 | sg→sg+1 | `epoch_unverified` | fatal | 否 | 不推进 | 文案 8 +「纪元无法验证」 | I-3、§11.0.2 | F-17 |
+| E-11 | steady | 普通重连 Welcome，epoch 与记录逐字节相同 | same | 不变 | 不变 | 不变 | sg→sg+1 | valid | steady | 是（谓词全满足时） | 续传 | **不显示**「纪元变化」 | §11.0.2、I-3 | T3 |
 
 ### 17.2 H 组：缺口
 
@@ -992,20 +1124,20 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 
 | 要求类别 | 覆盖测试 |
 | --- | --- |
-| 1 Fresh 初始化 | E-01、E-02、B-02 |
+| 1 Fresh 初始化 | E-01、E-02、E-10、B-02 |
 | 2 Fresh Welcome 接受与拒绝 | C-03、C-04、G-03 |
 | 3 普通 Welcome 与恢复事务冲突 | S-01、S-07 |
 | 4 人工确认前后的状态迁移 | C-01、C-02、C-06、C-09 |
 | 5 旧 socket 迟到 Welcome | D-05 |
 | 6 旧 streamGen 事件 | D-04 |
 | 7 同一 batch 多次 attempt | D-01、D-02 |
-| 8 新 epoch 使旧证据失效 | E-05、B-03、D-02 |
-| 9 持久化业务状态存在但 `resume_after=0` | B-01、B-04 |
+| 8 新 epoch 使旧证据失效 | E-05、E-09、B-03、D-02 |
+| 9 页面内存仍持有业务状态且 `resume_after=0`（**非持久化**） | B-01、B-04 |
 | 10 本地业务状态不存在 | B-02 |
 | 11 业务状态 epoch 不匹配 | B-03、B-05 |
 | 12 业务状态来源不明 | B-04 |
 | 13 同 epoch Journal 淘汰 | E-07、H-01 |
-| 14 epoch 不匹配拒绝 | E-05、E-08 |
+| 14 epoch 不匹配拒绝 | E-05、E-08、E-09 |
 | 15 非法 `resume_after` | E-06 |
 | 16 Fresh 请求不生成 `local_gap` | E-01、H-02、E-08 |
 | 17 `history_complete=false` | E-02 |
@@ -1016,11 +1148,22 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | 22 用户重复确认 | C-07 |
 | 23 旧 attempt 回调迟到 | D-01、D-02 |
 | 24 stopped/fatal 状态下迟到事件 | S-05、S-06 |
+| 25（v5 增补）epoch 缺失/非法/不可比较 | E-09、E-10 |
+| 26（v5 增补）epoch 相同**不得**当作有效证明 | E-11、B-03 |
+
+### 17.9 未来扩展（依赖 D-10，不计入当前 46 条）
+
+以下两条**只**在「业务状态持久化」被独立授权（D-10 前置条件满足）后才进入矩阵；当前实现无持久化，故不以它们作为本阶段的验收条件，也不删除该风险。
+
+| ID | 初始phase | 输入事件 | epoch | batch | attempt | gen | streamGen | 业务状态 | 预期phase | 消费 | sequence | UI/回调 | 不变量 | 迁移号 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| P-01 | idle（持久化状态存在） | 页面装载 + 装载校验 epoch 失败 | changed | 不变 | 不变 | 不变 | n-a | stale | rebuilding → awaitingConfirmation | 否 | 清空 | 文案 2 + 3 | I-21、§11.6 | T2 |
+| P-02 | idle（持久化状态存在） | 页面装载 + 装载校验 epoch 一致 | same | 不变 | 不变 | 不变 | n-a | valid | steady（经 Welcome 判定） | 是 | 从持久化位置续传（需服务端接受） | 无 | I-16、§11.6 | T3 |
 
 
 ---
 
-## 18. 债务登记（D-1 – D-10）
+## 18. 债务登记（D-1 – D-11）
 
 | # | 债务 | 影响 | 归属 |
 | --- | --- | --- | --- |
@@ -1034,6 +1177,7 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | D-8 | 无部署配置证明单实例 | V-1 阻断 | 运维/架构 |
 | D-9 | CI 无法核验 | 交付证据受限 | 仓库 |
 | D-10 | 无业务状态持久化（也无 epoch 校验） | 刷新即丢状态；若将来引入必须补 §11.6 | D33-A（前置条件） |
+| D-11 | epoch 不可比较、不持久化、无跨主机唯一保证（§11.0.3） | 多实例/时钟回退/PID 复用下「同一 epoch」推理可能失效，且客户端不可检测 | 服务端/运维（V-2b；改进需 D-30 级授权） |
 
 ---
 
@@ -1063,8 +1207,8 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | 实施任务 | 定义 `RecoveryPhase`、`BusinessStateRecord`、`IntegrityRecord`、`fencing key`；实现纯 reducer 与判定函数（`canConsume/canProbe/canConfirm/canOpenFresh`）；不接线 UI |
 | 测试任务 | 新增 reducer 单测（纯函数，无 DOM）：覆盖 E-01/E-03/B-02/C-01/T1/T3/T7 的 reducer 迁移 |
 | 验收条件 | 类型与 reducer 落地；单测绿；**不改动运行时行为**（feature 未启用） |
-| 前置依赖 | **V-1 与 V-2 得到证实**（见 §22） |
-| 阻断条件 | V-1 未证实；或要求把正在运行的 `App.tsx` 行为一并切换 |
+| 前置依赖 | **V-1 得到证实；V-2a 已核实；V-2b 已书面接受或关闭**（见 §22） |
+| 阻断条件 | V-1 未证实；V-2b 未接受；或要求把正在运行的 `App.tsx` 行为一并切换 |
 | 回滚方式 | 纯新增 + 类型扩展，revert 提交即可，无运行时副作用 |
 
 ### 20.2 D33-B 传输层 fencing 与移除自动确认
@@ -1125,8 +1269,8 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | --- | --- |
 | 输入 | §17 全矩阵、C-18/C-20/C-26 |
 | 修改白名单 | 测试文件、`web/src/api/testing.ts`、本设计文档状态 |
-| 实施任务 | 43 条测试落地；C-26 需 DOM 环境（引入方案须另行授权）；更新 D-30-D 条件清单（**不得自行判定 D-30-D 通过**） |
-| 测试任务 | 全矩阵；覆盖率对齐 24 类 |
+| 实施任务 | 46 条测试落地（P-01/P-02 不计入，待 D-10）；C-26 需 DOM 环境（引入方案须另行授权）；更新 D-30-D 条件清单（**不得自行判定 D-30-D 通过**） |
+| 测试任务 | 全矩阵；覆盖率对齐 24 类 + v5 增补 2 类 |
 | 验收条件 | 全部条目可追溯；C-18/C-20/C-26 归属唯一且通过 |
 | 前置依赖 | D33-A..E |
 | 阻断条件 | 引入 DOM 测试框架需新依赖（**当前产品决策：有趣地限制依赖，最多 1 个 devDependency，且须单独批准**） |
@@ -1157,13 +1301,15 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 | L-6 | 无 per-channel 授予/撤销接口 → 通道只能整体重建 |
 | L-7 | `events.proto` 无「客户端是否曾有游标」字段 → N-4 不可满足 |
 | L-8 | 服务端 Fresh 不判保留（`hub.rs` fresh 分支）→ Fresh 不产生缺口证据 |
+| L-9 | `Welcome.epoch` 是 opaque 字符串，无排序/持久化/跨主机唯一保证（§11.0.3）→ 客户端只能相等比较 |
 
 ### 22.2 未决风险 / 阻断条件
 
 | # | 风险 | 影响 | 状态 |
 | --- | --- | --- | --- |
 | V-1 | **部署是否单实例未证实**（仓库无 Dockerfile/compose/k8s/systemd；仅单进程绑定两个监听） | 多副本时 epoch/Journal 语义与本设计假设不同 | **阻断 D33-A** |
-| V-2 | epoch 产生方式与重启后单调性未核实（`hub.rs:203`） | epoch 回退会使旧记录误判 | 阻断 D33-A |
+| V-2a | 同进程内 epoch 稳定且互异、同机重启高概率可区分（`hub.rs:36-53`、`:968-974`） | 若这条不成立，本设计全部「同一 epoch」前提失效 | **已核实**（不再阻断） |
+| V-2b | epoch 碰撞：PID 复用 + 启动时刻相同、时钟回退、多主机空间重叠；客户端不可检测 | 「同一 epoch」可能误判为同一序列空间，旧记录被错误接受 | **阻断 D33-A**（需运维书面接受风险，或服务端引入持久化世代 D-11） |
 | V-3 | 无服务端「客户端业务状态」查询 | 依赖本地证明 N-1..N-3 | 已接受（设计内） |
 | V-4 | 确认阶段无法预知通道 | 可能出现「确认后才发现通道缺失」 | 已接受（文案 3/6） |
 | V-5 | CI 不可核验（私有仓库/无 token/无 workflow 接口） | 交付证据只能写「未核验」 | 持续 |
@@ -1173,17 +1319,20 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 
 **结论：D33-A 暂不具备启动条件。**
 
-理由：本设计的全部状态迁移都建立在「epoch 是全局权威且单实例不产生并发纪元」的前提上；V-1 未证实、V-2 未核实。在证明二者之前实施，可能出现「按设计正确、按部署错误」的实现。
+理由：本设计的全部状态迁移都建立在「epoch 是单个权威序列空间 + 部署是单实例」的前提上。V-2a（同进程互异、同机重启可区分）已由源码与现有单测核实；但 **V-2b（碰撞不可检测）无法由当前实现证明**，而 V-1（单实例）仍无运维证据。在二者关闭前实施，可能出现「按设计正确、按部署错误」的实现。
+
+注意：**不得**把 V-2a 的核实解释为 V-2 全部关闭，也不得据此解除 §11.0.3 的碰撞风险。
 
 解除条件（同时满足）：
 
 1. V-1：以部署配置/运维记录证明单实例（或明确多实例下的 epoch 语义）。
-2. V-2：以代码或测试证明 epoch 单调且不因重启回退。
-3. 产品确认：确认不二次弹窗、确认文案（含「通道待验证」）、不提供取消重建按钮。
+2. V-2b：由运维/架构书面接受锁定风险（记录于 D-11），或服务端实现持久化世代/`instance_id` 后重新取证。
+3. V-2a 证据复核：`hub.rs:36-53`、`:968-974` 在实施期间保持有效（若服务端改动 epoch 生成，必须重审本设计）。
+4. 产品确认：确认不二次弹窗、确认文案（含「通道待验证」）、不提供取消重建按钮。
 
 ---
 
-## 23. v3 → v4 修订对照
+## 23. 修订对照（v3→v4 保留，v4→v5 增补）
 
 ### 23.1 六项 P1
 
@@ -1213,19 +1362,31 @@ S4b 是唯一「`resume_after=0` 且直接 steady」的路径，且必须满足 
 
 ### 23.3 统计
 
-章节 0–24 连续；状态 8；迁移 T1–T21；不变量 I-1–I-22；失败 F-01–F-16；测试 43 条；阶段 6 个；债务 10 项；协议限制 8 条；风险 6 条。
+章节 0–24 连续；状态 8；迁移 T1–T21；不变量 I-1–I-25；失败 F-01–F-18；测试 46 条（另有 P-01/P-02 未来扩展 2 条）；阶段 6 个；债务 11 项；协议限制 9 条；风险 7 条（V-1、V-2a、V-2b、V-3..V-6）。
+
+### 23.4 v4 → v5 修订对照
+
+| # | v4 问题 | v5 处理 | 落点 |
+| --- | --- | --- | --- |
+| 1 | `BusinessStateRecord.epoch: number \| null`，与 proto/客户端 `string` 不一致 | 统一为 `string \| null`；新增 §11.0 三条契约（类型、比较、真实性质） | §11.0、§11.1、§1.3、§1.9 |
+| 2 | V-2 要求「重启后严格单调递增」，当前实现不可满足 | 拆为 V-2a（可核验，已核实）与 V-2b（不可证明，仍阻断）；不改服务端、不虚构能力 | §22.2、§22.3、§18 D-11 |
+| 3 | `freshChannels` 四词混用、消费权限不一致 | 唯一四态模型 + 唯一消费谓词；`degraded` 不再被写成 `unverified` | §5.1.1、§5.5、§5.2、§7.3、§13、§14、§10.5 C-8/C-9 |
+| 4 | epoch 相同/不同被当成业务状态安全结论 | §11.0.4 三条边界；消费谓词要求 `epochVerified` | §11.0.4、§4.1 第 6 问、§5.5 |
+| 5 | `epoch` 缺失/非法无失败路径 | 新增 F-17/F-18；`epoch_unverified` → fatal | §14、§10.1 |
+| 6 | B-01/B-04 被标为「持久化」；测试数未随新增更新 | 改为「页面内存残留」；新增 E-09–E-11（46 条）与未来扩展 P-01/P-02（不计入） | §17.5、§17.1、§17.8、§17.9 |
 
 ---
 
 ## 24. 停止声明
 
-本文件为 D-33 v4 设计修订交付物。完成提交与推送后，工作**立即停止**：
+本文件为 D-33 v5 设计修订交付物。完成提交与推送后，工作**立即停止**：
 
+- **最终状态：`D-33 v5 文档修订完成，等待人工独立审查。`**
 - 未实施 D33-A～F 的任何代码改动。
 - 未修改生产代码、测试、Proto、依赖、CI。
 - 未启动 D-30-A、D-34、D-35、D-36。
-- 未改变 D-30-D 验收结论（仍为 Conditional Pass）。
-- 未宣布 D-33 Design Pass。
+- 未改变 D-30-D 验收结论（仍为 Conditional Pass，**不得视为关闭**）。
+- 未宣布 D-33 Design Pass；未解除 V-1 或 V-2b。
+- 未将 CI 成功解释为设计正确（本轮 CI 结果见交付报告）。
 
 等待人工审查与明确批准。
-
