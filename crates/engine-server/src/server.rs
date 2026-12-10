@@ -220,7 +220,7 @@ pub async fn serve_push_on(listener: TcpListener, serving: Serving) -> std::io::
         serving.session,
         serving.auth,
         serving.journal_capacity,
-    );
+    )?;
     let origins = serving.allowed_origins;
     let path = serving.push_path;
     let tls = serving.tls;

@@ -102,7 +102,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_event_produces_exactly_one_journal_entry() {
-        let journal = SharedJournal::with_capacity(16);
+        let journal = SharedJournal::with_capacity(16).unwrap();
         let frames = FrameBus::with_capacity(16);
         let mut rx = frames.subscribe();
 
@@ -116,7 +116,7 @@ mod tests {
 
     #[tokio::test]
     async fn frames_are_numbered_strictly_increasing() {
-        let journal = SharedJournal::with_capacity(16);
+        let journal = SharedJournal::with_capacity(16).unwrap();
         let frames = FrameBus::with_capacity(16);
         let mut rx = frames.subscribe();
 
@@ -138,7 +138,7 @@ mod tests {
         // The gap window: nobody is connected while the engine keeps working.
         // A session-side journal cannot record these; the pump can.
         let app = EngineApp::new(BuildInfo::current());
-        let journal = SharedJournal::with_capacity(16);
+        let journal = SharedJournal::with_capacity(16).unwrap();
         let frames = Arc::new(FrameBus::with_capacity(16));
         let (shutdown_tx, shutdown_rx) = broadcast::channel(4);
 

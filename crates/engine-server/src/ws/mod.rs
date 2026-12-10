@@ -62,26 +62,30 @@ impl WsState {
     /// read from `SessionConfig` because the ring is process-wide: every
     /// session writes into the same sequence space, so one session's buffer
     /// settings must not resize it.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system error when the secure epoch cannot be
+    /// generated.
     pub fn new(
         app: EngineApp,
         config: SessionConfig,
         auth: AuthPolicy,
         journal_capacity: usize,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let (shutdown, _) = broadcast::channel(8);
         // One fan-out for every session, so the per-subscriber capacity is the
         // configured backlog. `FrameBus::default()` would pin it to 1024 and
         // leave `websocket.event_buffer` as a number nobody reads.
         let frames = Arc::new(FrameBus::with_capacity(config.frame_buffer));
-        Self {
+        Ok(Self {
             app,
             config: Arc::new(config),
-            journal: SharedJournal::with_capacity(journal_capacity),
+            journal: SharedJournal::with_capacity(journal_capacity)?,
             frames,
             auth,
             shutdown,
-        }
+        })
     }
 
     /// The authentication policy enforced at the handshake.
@@ -382,7 +386,8 @@ mod tests {
             SessionConfig::default(),
             AuthPolicy::open(),
             DEFAULT_JOURNAL_CAPACITY,
-        );
+        )
+        .expect("epoch generation uses the OS random source");
         assert_eq!(state.session_count(), 0);
         state.shutdown();
     }

@@ -10,9 +10,8 @@
 //! answer.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use quant_proto::v1::events as pb_events;
 use tokio::sync::broadcast;
@@ -33,23 +32,38 @@ pub const DEFAULT_JOURNAL_CAPACITY: usize = 512;
 /// channel ignores `sequence <= 0` when advancing its position.
 pub const SEQUENCE_CONTROL: u64 = 0;
 
-/// Counter that makes two epochs minted in the same nanosecond distinct.
-static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Mints an identifier for one process's sequence space.
 ///
 /// The value never reaches persistent storage: it exists only to let a
 /// reconnecting client notice that the process which issued its `resume_after`
-/// is gone. Uniqueness therefore only has to hold across restarts on one
-/// machine, which a startup timestamp plus a counter provides without pulling
-/// in a UUID dependency.
-#[must_use]
-pub fn new_epoch() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let seq = EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{:x}-{:x}-{:x}", std::process::id(), nanos, seq)
+/// is gone. The identifier is 128 bits from the operating system's secure
+/// random source, encoded as 32 lowercase hexadecimal characters. That makes a
+/// collision between two process starts vanishingly unlikely, but it is not a
+/// mathematical guarantee.
+///
+/// Randomness failure is deliberately not papered over: it is returned to
+/// the caller so startup fails loudly. There is no fallback to a timestamp,
+/// process ID or counter, because those would silently weaken the guarantee.
+///
+/// # Errors
+///
+/// Returns the platform error when the operating system random source cannot
+/// provide bytes.
+pub fn new_epoch() -> io::Result<String> {
+    new_epoch_from(getrandom::fill)
+}
+
+/// Builds an epoch from bytes supplied by `fill`.
+///
+/// Keeping the source injectable lets tests prove that a failure is surfaced
+/// rather than replaced by a weak default.
+fn new_epoch_from<F>(fill: F) -> io::Result<String>
+where
+    F: FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+{
+    let mut bytes = [0_u8; 16];
+    fill(&mut bytes).map_err(io::Error::from)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
 /// Outcome of a replay request.
@@ -181,21 +195,24 @@ pub struct EventJournal {
 
 impl EventJournal {
     /// Creates a journal with the default capacity.
-    #[must_use]
-    pub fn new() -> Self {
+    pub fn new() -> io::Result<Self> {
         Self::with_capacity(DEFAULT_JOURNAL_CAPACITY)
     }
 
     /// Creates a journal holding at most `capacity` messages.
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system error when the secure epoch cannot be
+    /// generated.
+    pub fn with_capacity(capacity: usize) -> io::Result<Self> {
+        Ok(Self {
             entries: VecDeque::with_capacity(capacity.max(1)),
             capacity: capacity.max(1),
             last_sequence: 0,
-            epoch: new_epoch(),
+            epoch: new_epoch()?,
             evicted_before: 0,
-        }
+        })
     }
 
     /// Identifier of this process's sequence space, as sent in `Welcome`.
@@ -421,12 +438,6 @@ impl EventJournal {
     }
 }
 
-impl Default for EventJournal {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Fan-out of already-sequenced frames to live sessions.
 ///
 /// The bus delivers *domain* events; this type delivers *evidence*: each frame
@@ -492,17 +503,25 @@ pub struct SharedJournal {
 
 impl SharedJournal {
     /// Creates a shared journal with the default capacity.
-    #[must_use]
-    pub fn new() -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system error when the secure epoch cannot be
+    /// generated.
+    pub fn new() -> io::Result<Self> {
         Self::with_capacity(DEFAULT_JOURNAL_CAPACITY)
     }
 
     /// Creates a shared journal holding at most `capacity` messages.
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(EventJournal::with_capacity(capacity))),
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system error when the secure epoch cannot be
+    /// generated.
+    pub fn with_capacity(capacity: usize) -> io::Result<Self> {
+        Ok(Self {
+            inner: Arc::new(Mutex::new(EventJournal::with_capacity(capacity)?)),
+        })
     }
 
     /// Number of messages the ring retains before evicting.
@@ -639,14 +658,10 @@ impl SharedJournal {
     }
 }
 
-impl Default for SharedJournal {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     fn lifecycle(phase: &str) -> pb_events::server_message::Body {
@@ -664,9 +679,58 @@ mod tests {
         true
     }
 
+    fn is_epoch(value: &str) -> bool {
+        value.len() == 32
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }
+
+    #[test]
+    fn an_epoch_encodes_known_bytes_as_lowercase_hex() {
+        let bytes = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let epoch = new_epoch_from(|destination| {
+            destination.copy_from_slice(&bytes);
+            Ok(())
+        })
+        .expect("known bytes cannot fail");
+
+        assert_eq!(epoch, "000102030405060708090a0b0c0d0e0f");
+        assert!(is_epoch(&epoch));
+    }
+
+    #[test]
+    fn a_generated_epoch_is_128_bits_of_lowercase_hex() {
+        let epoch = new_epoch().expect("the OS random source must be available");
+        assert!(is_epoch(&epoch), "unexpected epoch encoding: {epoch}");
+    }
+
+    #[test]
+    fn two_generated_epochs_differ() {
+        let first = new_epoch().expect("the OS random source must be available");
+        let second = new_epoch().expect("the OS random source must be available");
+
+        assert_ne!(first, second);
+        assert!(is_epoch(&first));
+        assert!(is_epoch(&second));
+    }
+
+    #[test]
+    fn a_random_source_failure_is_returned_and_never_replaced() {
+        let result = new_epoch_from(|_| Err(getrandom::Error::UNEXPECTED));
+
+        assert!(
+            result.is_err(),
+            "a failed random source must not fall back to a weak epoch"
+        );
+    }
+
     #[test]
     fn sequences_start_at_one_and_increase() {
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         assert_eq!(journal.push(None, lifecycle("a")).sequence, 1);
         assert_eq!(journal.push(None, lifecycle("b")).sequence, 2);
         assert_eq!(journal.last_sequence(), 2);
@@ -674,7 +738,7 @@ mod tests {
 
     #[test]
     fn capacity_evicts_oldest_first() {
-        let mut journal = EventJournal::with_capacity(3);
+        let mut journal = EventJournal::with_capacity(3).unwrap();
         for i in 0..5 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -685,7 +749,7 @@ mod tests {
 
     #[test]
     fn replay_returns_only_missed_messages() {
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         for i in 0..4 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -702,7 +766,7 @@ mod tests {
 
     #[test]
     fn a_current_client_is_up_to_date() {
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         journal.push(None, lifecycle("a"));
         let epoch = journal.epoch().to_owned();
         assert_eq!(journal.replay_after(1, &epoch, always), Replay::UpToDate);
@@ -710,7 +774,7 @@ mod tests {
 
     #[test]
     fn a_fresh_client_gets_the_whole_ring() {
-        let mut journal = EventJournal::with_capacity(4);
+        let mut journal = EventJournal::with_capacity(4).unwrap();
         journal.push(None, lifecycle("a"));
         journal.push(None, lifecycle("b"));
         let epoch = journal.epoch().to_owned();
@@ -722,7 +786,7 @@ mod tests {
 
     #[test]
     fn a_gap_beyond_retention_requires_resync() {
-        let mut journal = EventJournal::with_capacity(2);
+        let mut journal = EventJournal::with_capacity(2).unwrap();
         for i in 0..5 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -736,7 +800,7 @@ mod tests {
 
     #[test]
     fn replay_honours_the_channel_filter() {
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         journal.push(None, lifecycle("a"));
         journal.push(None, lifecycle("b"));
 
@@ -749,7 +813,7 @@ mod tests {
 
     #[test]
     fn a_client_ahead_of_the_journal_must_resync() {
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         journal.push(None, lifecycle("a"));
         let epoch = journal.epoch().to_owned();
         assert_eq!(
@@ -764,7 +828,7 @@ mod tests {
         // new process has already reached 9, so a naive "resume_after <=
         // last_sequence" check would happily replay frames 8 and 9 as if they
         // continued the old stream. The epoch is what makes that detectable.
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         for i in 0..9 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -780,7 +844,7 @@ mod tests {
         // Backwards compatibility must not turn into silent corruption: a
         // client that sends a position but never learned the epoch cannot be
         // resumed, because there is no way to tell which process issued it.
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         journal.push(None, lifecycle("a"));
 
         assert_eq!(
@@ -793,7 +857,7 @@ mod tests {
 
     #[test]
     fn s01_recorded_sequences_are_dense_across_eviction() {
-        let mut journal = EventJournal::with_capacity(4);
+        let mut journal = EventJournal::with_capacity(4).unwrap();
         for i in 0..10 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -818,7 +882,7 @@ mod tests {
     fn s01_consecutive_pushes_never_leave_a_hole() {
         // A hole would mean some frame took a number without being recorded —
         // the defect that `reserve()` used to cause.
-        let mut journal = EventJournal::with_capacity(32);
+        let mut journal = EventJournal::with_capacity(32).unwrap();
         let mut previous = 0;
         for i in 0..32 {
             let message = journal.push(None, lifecycle(&format!("e{i}")));
@@ -829,7 +893,7 @@ mod tests {
 
     #[test]
     fn s01_an_empty_journal_reports_first_available_after_last() {
-        let journal = EventJournal::with_capacity(4);
+        let journal = EventJournal::with_capacity(4).unwrap();
         assert_eq!(journal.last_sequence(), 0);
         assert_eq!(journal.evicted_before(), 0);
         // first_available > last_sequence is the only reliable "empty" test.
@@ -842,7 +906,7 @@ mod tests {
         // `SEQUENCE_CONTROL` exists so the choice is named at the one place
         // control frames are built. Anything non-positive is "not a position".
         assert_eq!(SEQUENCE_CONTROL, 0);
-        let journal = EventJournal::with_capacity(4);
+        let journal = EventJournal::with_capacity(4).unwrap();
         // A control frame can never be mistaken for a position the journal
         // issued, because the journal starts numbering at 1.
         assert!(SEQUENCE_CONTROL < journal.first_available_sequence());
@@ -852,7 +916,7 @@ mod tests {
 
     #[test]
     fn s04_concurrent_pushes_never_repeat_or_regress() {
-        let journal = SharedJournal::with_capacity(4096);
+        let journal = SharedJournal::with_capacity(4096).unwrap();
         let workers: Vec<_> = (0..8)
             .map(|worker| {
                 let journal = journal.clone();
@@ -889,7 +953,7 @@ mod tests {
 
     #[test]
     fn f02_eviction_does_not_resync_a_fresh_client() {
-        let mut journal = EventJournal::with_capacity(2);
+        let mut journal = EventJournal::with_capacity(2).unwrap();
         for i in 0..5 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -914,7 +978,7 @@ mod tests {
 
     #[test]
     fn f01_a_fresh_client_within_retention_has_complete_history() {
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         journal.push(None, lifecycle("a"));
         let epoch = journal.epoch().to_owned();
 
@@ -932,7 +996,7 @@ mod tests {
 
     #[test]
     fn a_position_that_is_still_retained_has_complete_history() {
-        let mut journal = EventJournal::with_capacity(4);
+        let mut journal = EventJournal::with_capacity(4).unwrap();
         for i in 0..10 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -955,7 +1019,7 @@ mod tests {
         // resume_after = 0 means "no position yet", so there is nothing whose
         // epoch could be checked. A client that never connected before must
         // still receive the retained ring.
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         journal.push(None, lifecycle("a"));
 
         match journal.replay_after(0, "", always) {
@@ -968,15 +1032,16 @@ mod tests {
     fn two_journals_have_different_epochs() {
         // Epochs must distinguish processes, including two created back to
         // back inside one test run.
-        let first = EventJournal::with_capacity(4);
-        let second = EventJournal::with_capacity(4);
+        let first = EventJournal::with_capacity(4).unwrap();
+        let second = EventJournal::with_capacity(4).unwrap();
         assert_ne!(first.epoch(), second.epoch());
-        assert!(!first.epoch().is_empty());
+        assert!(is_epoch(first.epoch()));
+        assert!(is_epoch(second.epoch()));
     }
 
     #[test]
     fn a_shared_journal_is_the_same_ring_across_clones() {
-        let journal = SharedJournal::with_capacity(8);
+        let journal = SharedJournal::with_capacity(8).unwrap();
         let other = journal.clone();
         journal.push(None, lifecycle("a"));
 
@@ -988,7 +1053,7 @@ mod tests {
 
     #[test]
     fn a_shared_journal_numbers_frames_once_across_writers() {
-        let journal = SharedJournal::with_capacity(8);
+        let journal = SharedJournal::with_capacity(8).unwrap();
         let clone = journal.clone();
         journal.push(None, lifecycle("a"));
         clone.push(None, lifecycle("b"));
@@ -1008,7 +1073,7 @@ mod tests {
         // NX-04. The watermark and the copied frames must describe the same
         // moment: a push after the snapshot may not appear in it, and may not
         // move the watermark it reported either.
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         for i in 0..3 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -1040,7 +1105,7 @@ mod tests {
         // The watermark is the snapshot's last sequence, never
         // `first_available - 1`: the latter would make the bridge re-send the
         // frames the initial replay already delivered.
-        let mut journal = EventJournal::with_capacity(3);
+        let mut journal = EventJournal::with_capacity(3).unwrap();
         for i in 0..5 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -1064,7 +1129,7 @@ mod tests {
 
     #[test]
     fn a_position_below_the_eviction_watermark_is_unavailable() {
-        let mut journal = EventJournal::with_capacity(3);
+        let mut journal = EventJournal::with_capacity(3).unwrap();
         for i in 0..5 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -1082,7 +1147,7 @@ mod tests {
 
     #[test]
     fn a_position_at_the_eviction_watermark_is_still_bridgeable() {
-        let mut journal = EventJournal::with_capacity(3);
+        let mut journal = EventJournal::with_capacity(3).unwrap();
         for i in 0..5 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -1103,7 +1168,7 @@ mod tests {
     fn the_bridge_snapshot_refuses_an_interval_it_no_longer_holds() {
         // NX-05. `false` is the whole point: a truncated interval must not be
         // handed back as if it were whole.
-        let mut journal = EventJournal::with_capacity(3);
+        let mut journal = EventJournal::with_capacity(3).unwrap();
         for i in 0..5 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -1118,7 +1183,7 @@ mod tests {
 
     #[test]
     fn an_empty_bridge_between_equal_watermarks_is_complete() {
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         journal.push(None, lifecycle("a"));
         journal.push(None, lifecycle("b"));
 
@@ -1130,7 +1195,7 @@ mod tests {
 
     #[test]
     fn a_bridge_on_an_empty_journal_is_complete_and_empty() {
-        let journal = EventJournal::with_capacity(8);
+        let journal = EventJournal::with_capacity(8).unwrap();
         let bridge = journal.bridge_snapshot(0, always);
         assert_eq!(bridge.through, 0);
         assert!(bridge.frames.is_empty());
@@ -1139,7 +1204,7 @@ mod tests {
 
     #[test]
     fn the_bridge_snapshot_carries_the_watermark_of_what_it_copied() {
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         for i in 0..3 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -1158,7 +1223,7 @@ mod tests {
 
     #[test]
     fn the_snapshots_only_copy_what_the_filter_keeps() {
-        let mut journal = EventJournal::with_capacity(8);
+        let mut journal = EventJournal::with_capacity(8).unwrap();
         for i in 0..4 {
             journal.push(None, lifecycle(&format!("e{i}")));
         }
@@ -1182,7 +1247,7 @@ mod tests {
     fn a_snapshot_watermark_is_never_below_the_frames_it_describes() {
         // The invariant that makes the atomic snapshot worth having, checked
         // while another thread keeps writing.
-        let journal = SharedJournal::with_capacity(64);
+        let journal = SharedJournal::with_capacity(64).unwrap();
         let writer = journal.clone();
         let epoch = journal.epoch();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
