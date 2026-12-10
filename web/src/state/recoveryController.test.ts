@@ -163,6 +163,43 @@ describe("IntegrityRecord (R-1..R-9)", () => {
     expect(isValidIntegrityRecord({ ...common, kind: "unproven", epoch: "", gaps: [] })).toBe(false);
   });
 
+  it("rejects malformed gap elements without throwing", () => {
+    const common = { kind: "verified", epoch: E1, source: "welcome", recordedAtStreamGen: 1 };
+    const cases: readonly [string, unknown][] = [
+      ["null element", { ...common, gaps: [null] }],
+      ["undefined element", { ...common, gaps: [undefined] }],
+      ["numeric element", { ...common, gaps: [1] }],
+      ["string element", { ...common, gaps: ["invalid"] }],
+      ["missing fromSequence", { ...common, gaps: [{ toSequence: 2n }] }],
+      ["missing toSequence", { ...common, gaps: [{ fromSequence: 1n }] }],
+      ["non-bigint fromSequence", { ...common, gaps: [{ fromSequence: "1", toSequence: 2n }] }],
+      ["non-bigint toSequence", { ...common, gaps: [{ fromSequence: 1n, toSequence: 2 }] }],
+      ["empty interval", { ...common, gaps: [{ fromSequence: 1n, toSequence: 1n }] }],
+      ["negative lower bound", { ...common, gaps: [{ fromSequence: -1n, toSequence: 2n }] }],
+      ["upper bound above uint64", { ...common, gaps: [{ fromSequence: 0n, toSequence: UINT64_MAX + 1n }] }],
+      [
+        "mixed legal and illegal intervals",
+        { ...common, gaps: [{ fromSequence: 10n, toSequence: 20n }, null] },
+      ],
+    ];
+    for (const [label, candidate] of cases) {
+      expect(isValidIntegrityRecord(candidate), label).toBe(false);
+    }
+  });
+
+  it("accepts a canonical multi-interval record without changing it", () => {
+    const gaps = [interval(10n, 20n), interval(30n, 40n)];
+    const record = {
+      kind: "local_gap",
+      epoch: E1,
+      gaps,
+      source: "replay_complete",
+      recordedAtStreamGen: 2,
+    };
+    expect(isValidIntegrityRecord(record)).toBe(true);
+    expect(record.gaps).toEqual([interval(10n, 20n), interval(30n, 40n)]);
+  });
+
   it("never accepts an empty epoch as a normal record (E-17)", () => {
     const record = createIntegrityRecord({
       kind: "unproven",
@@ -187,7 +224,8 @@ describe("IntegrityRecord (R-1..R-9)", () => {
       transportState: "closed",
     });
     const result = applyHistoryComplete(state, E1, true, fenceOf(state));
-    expect(result.status).toBe("epoch_unverified");
+    expect(result.status).toBe("not_steady");
+    expect(result.state).toBe(state);
     expect(result.state.integrity).toEqual(state.integrity);
   });
 });
@@ -398,6 +436,94 @@ describe("gap reports and archive (H-06..H-16)", () => {
     expect(isCurrentCallback(state, stale)).toBe(false);
     const result = applyGapReport(state, { epoch: E1, gaps: [interval(10n, 20n)], fence: stale });
     expect(result.status).toBe("stale_fence");
+    expect(result.state).toBe(state);
+  });
+});
+
+describe("history complete (H-13)", () => {
+  function unprovenState(): RecoveryState {
+    return steadyState({
+      integrity: createIntegrityRecord({
+        kind: "unproven",
+        epoch: E1,
+        gaps: [],
+        source: "welcome",
+        recordedAtStreamGen: 7,
+      }),
+    });
+  }
+
+  it("promotes a same-epoch gap-free unproven record in steady", () => {
+    const state = unprovenState();
+    const result = applyHistoryComplete(state, E1, true, fenceOf(state));
+    expect(result.status).toBe("applied");
+    expect(result.state).not.toBe(state);
+    expect(result.state.integrity).toEqual({
+      kind: "verified",
+      epoch: E1,
+      gaps: [],
+      source: "welcome",
+      recordedAtStreamGen: 7,
+    });
+  });
+
+  it("leaves the record untouched outside steady", () => {
+    const phases = [
+      "idle",
+      "rebuilding",
+      "rebuildFailed",
+      "awaitingConfirmation",
+      "freshConnecting",
+      "fatal",
+      "stopped",
+    ] as const;
+    for (const phase of phases) {
+      const state = steadyState({ phase, integrity: unprovenState().integrity });
+      const result = applyHistoryComplete(state, E1, true, fenceOf(state));
+      expect(result.status).toBe("not_steady");
+      expect(result.state).toBe(state);
+      expect(result.state.integrity).toEqual(state.integrity);
+    }
+  });
+
+  it("does not repair epoch_unverified even in steady", () => {
+    const state = steadyState({
+      integrity: createIntegrityRecord({
+        kind: "epoch_unverified",
+        reason: "empty",
+        source: "welcome",
+        recordedAtStreamGen: 7,
+      }),
+    });
+    const result = applyHistoryComplete(state, E1, true, fenceOf(state));
+    expect(result.status).toBe("epoch_unverified");
+    expect(result.state).toBe(state);
+  });
+
+  it("rejects a late callback after evidence is frozen", () => {
+    const state = steadyState({
+      phase: "awaitingConfirmation",
+      pendingRecoveryTxn: true,
+      integrity: unprovenState().integrity,
+    });
+    const result = applyHistoryComplete(state, E1, true, fenceOf(state));
+    expect(result.status).toBe("not_steady");
+    expect(result.state).toBe(state);
+    expect(result.state.integrity?.kind).toBe("unproven");
+  });
+
+  it("rejects stale fencing without a partial update", () => {
+    const state = unprovenState();
+    const stale = { streamGen: state.streamGen - 1, batch: state.batch, attempt: state.attempt };
+    const result = applyHistoryComplete(state, E1, true, stale);
+    expect(result.status).toBe("stale_fence");
+    expect(result.state).toBe(state);
+  });
+
+  it("rejects an epoch mismatch without a partial update", () => {
+    const state = unprovenState();
+    const result = applyHistoryComplete(state, E2, true, fenceOf(state));
+    expect(result.status).toBe("epoch_mismatch");
     expect(result.state).toBe(state);
   });
 });

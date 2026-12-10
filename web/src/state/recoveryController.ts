@@ -66,13 +66,18 @@ export interface GapNormalizationFailure {
 
 export type GapNormalization = GapNormalizationSuccess | GapNormalizationFailure;
 
-function isValidGapInterval(gap: GapInterval): boolean {
+function isValidGapInterval(gap: unknown): boolean {
+  if (typeof gap !== "object" || gap === null || Array.isArray(gap)) {
+    return false;
+  }
+  const candidate = gap as { readonly fromSequence?: unknown; readonly toSequence?: unknown };
+  const { fromSequence, toSequence } = candidate;
   return (
-    typeof gap.fromSequence === "bigint" &&
-    typeof gap.toSequence === "bigint" &&
-    gap.fromSequence >= 0n &&
-    gap.fromSequence < gap.toSequence &&
-    gap.toSequence <= UINT64_MAX
+    typeof fromSequence === "bigint" &&
+    typeof toSequence === "bigint" &&
+    fromSequence >= 0n &&
+    fromSequence < toSequence &&
+    toSequence <= UINT64_MAX
   );
 }
 
@@ -722,6 +727,9 @@ export function applyHistoryComplete(
   historyComplete: boolean,
   fence: TransactionFence,
 ): IntegrityUpdateResult {
+  if (state.phase !== "steady") {
+    return { state, status: "not_steady" };
+  }
   if (!isCurrentCallback(state, fence)) {
     return { state, status: "stale_fence" };
   }
