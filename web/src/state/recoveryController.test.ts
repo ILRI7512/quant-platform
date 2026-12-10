@@ -1596,6 +1596,60 @@ describe("D33-E runtime integrity records and archive (E-02/E-07/E-08/H-01..H-05
     ]);
     expect(canConsume(result.state, { streamGen: 8 })).toBe(true);
   });
+  it("same-epoch Fresh commit preserves a current local_gap without reporting it repaired", () => {
+    const fresh = createRecoveryState({
+      phase: "freshConnecting",
+      streamGen: 8,
+      batch: 3,
+      attempt: 1,
+      observedEpoch: E2,
+      epochVerified: true,
+      pendingRecoveryTxn: true,
+      freshChannels: "unverified",
+      txnTicket: { batch: 3, attempt: 1, epoch: E2 },
+      integrity: createIntegrityRecord({
+        kind: "local_gap",
+        epoch: E2,
+        gaps: [interval(10n, 20n)],
+        source: "welcome",
+        recordedAtStreamGen: 7,
+      }),
+      integrityHistory: [
+        { epoch: E1, gaps: [interval(30n, 40n)], archivedAtStreamGen: 6 },
+      ],
+    });
+    const result = commitFreshWelcome(
+      fresh,
+      welcome({ streamGen: 8, epoch: E2, resumeAfter: 0n, historyComplete: true }),
+    );
+    expect(result.status).toBe("committed");
+    expect(result.state.phase).toBe("steady");
+    expect(result.state.integrity).toMatchObject({
+      kind: "local_gap",
+      epoch: E2,
+      gaps: [interval(10n, 20n)],
+      source: "fresh",
+      recordedAtStreamGen: 8,
+    });
+    expect(result.state.integrityHistory).toEqual([
+      { epoch: E1, gaps: [interval(30n, 40n)], archivedAtStreamGen: 6 },
+    ]);
+    expect(canConsume(result.state, { streamGen: 8 })).toBe(true);
+  });
+  it("does not infer an eviction gap when the Welcome carries no firstAvailableSequence", () => {
+    const next = applyOrdinaryWelcome(
+      steadyState(),
+      welcome({
+        streamGen: 8,
+        resumeAfter: 42n,
+        resyncRequired: true,
+        historyComplete: true,
+      }),
+    );
+    expect(next.phase).toBe("rebuilding");
+    expect(next.integrity).toMatchObject({ kind: "verified", epoch: E1, gaps: [] });
+    expect(next.integrityHistory).toEqual([]);
+  });
   it("a stale Welcome fence cannot write a gap into the current transaction", () => {
     const state: RecoveryState = steadyState({ streamGen: 7, batch: 2, attempt: 3 });
     const staleFence: TransactionFence = { streamGen: 6, batch: 2, attempt: 3 };
