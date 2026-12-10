@@ -55,8 +55,8 @@
 
 测试依据：
 
-- `web/src/state/recoveryController.test.ts` 的 `an epoch change archives the older gap and cannot commit the ticket`：断言 `epoch_changed`、`rebuilding`、旧缺口进入 `integrityHistory`、新记录 `verified` 且 gaps 为空、`canConsume` 为 false。
-- 同文件 `H-02 refuses a changed-epoch Fresh commit while keeping the gap archived (V2 wins)`：同一断言集，明确记录 H-02 冲突的定案。
+- `web/src/state/recoveryController.test.ts` 的 `archives the old epoch's gaps when V2 refuses a Fresh commit for a new epoch`（:1490）：断言 `epoch_changed`、`rebuilding`、旧缺口进入 `integrityHistory`、新记录 `verified` 且 gaps 为空、`canConsume` 为 false。
+- 同文件 `H-02 refuses a changed-epoch Fresh commit while keeping the gap archived (V2 wins)`（:1534）：同一断言集，明确记录 H-02 冲突的定案。
 
 ## 4. same-epoch Fresh 的缺口保留
 
