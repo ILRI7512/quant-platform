@@ -60,7 +60,7 @@ export interface GapNormalizationSuccess {
 
 export interface GapNormalizationFailure {
   readonly ok: false;
-  /** Index of the first invalid interval in the reported batch. */
+  /** Index of the first invalid interval, or 0 when the batch itself is invalid. */
   readonly index: number;
 }
 
@@ -86,6 +86,9 @@ function isValidGapInterval(gap: unknown): boolean {
  * entire batch, so a caller can never partially write a malformed report.
  */
 export function normalizeGaps(input: readonly GapInterval[]): GapNormalization {
+  if (!Array.isArray(input)) {
+    return { ok: false, index: 0 };
+  }
   for (const [index, gap] of input.entries()) {
     if (!isValidGapInterval(gap)) {
       return { ok: false, index };

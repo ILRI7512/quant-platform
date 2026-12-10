@@ -121,6 +121,47 @@ describe("gap normalization (N-1..N-7)", () => {
   });
 });
 
+describe("gap normalization top-level input defense", () => {
+  /** Test-only bridge for runtime values TypeScript cannot spell as GapInterval[]. */
+  function runtimeBatch(value: unknown): readonly GapInterval[] {
+    return value as readonly GapInterval[];
+  }
+
+  it("rejects non-array top-level input without throwing", () => {
+    const cases: readonly [string, unknown][] = [
+      ["null", null],
+      ["undefined", undefined],
+      ["number", 1],
+      ["string", "not an array"],
+      ["plain object", {}],
+    ];
+    for (const [label, value] of cases) {
+      const call = () => normalizeGaps(runtimeBatch(value));
+      expect(call, label).not.toThrow();
+      expect(call(), label).toEqual({ ok: false, index: 0 });
+    }
+  });
+
+  it("preserves legal empty, single-interval and multi-interval arrays", () => {
+    const empty: readonly GapInterval[] = [];
+    expect(normalizeGaps(empty)).toEqual({ ok: true, gaps: [] });
+    expect(empty).toEqual([]);
+
+    const single = [interval(10n, 20n)];
+    const singleBefore = [...single];
+    expect(normalizeGaps(single)).toEqual({ ok: true, gaps: [interval(10n, 20n)] });
+    expect(single).toEqual(singleBefore);
+
+    const multiple = [interval(30n, 40n), interval(10n, 20n)];
+    const multipleBefore = [...multiple];
+    expect(normalizeGaps(multiple)).toEqual({
+      ok: true,
+      gaps: [interval(10n, 20n), interval(30n, 40n)],
+    });
+    expect(multiple).toEqual(multipleBefore);
+  });
+});
+
 describe("IntegrityRecord (R-1..R-9)", () => {
   it("constructs all four legal kinds", () => {
     const records: readonly IntegrityRecord[] = [
