@@ -263,6 +263,8 @@ A 消费事件并计入业务状态；B 普通 Refresh（unary 只读查询）�
                             │
                     Fresh 被拒 │（freshConnecting → rebuilding，batch++）
 
+    revalidating ──取证失败──▶ revalidating（记录原因，可重新验证，batch++）
+
     任意状态 ──致命──▶ fatal；任意状态 ──用户停止──▶ stopped
 
 ### 5.4 迁移表（合法迁移，T 系列）
@@ -274,6 +276,8 @@ A 消费事件并计入业务状态；B 普通 Refresh（unary 只读查询）�
 | T1 | idle | WELCOME（首连合法） | protocol 兼容、epoch 记录、无 resync 标志 | steady | 记录 epoch、channelSet、完整性声明 |
 | T2 | steady | EPOCH_CHANGED(newEpoch) | newEpoch ≠ state.epoch | revalidating | **作废旧 epoch 业务状态**（P15 修复点）；记录 localGap 起点 = 当前 lastSequence；integrity 标记该 epoch 声明失效；移除旧健康结果；UI 提示 epoch 变化 |
 | T3 | revalidating | REVALIDATED(batch) | batch === state.batch、协议兼容、身份+健康成功、epoch 一致 | steady | 记录新 epoch、清 localGap 关闭点（缺口保留为未验证）、更新完整性证据（本次 Welcome 声明） |
+| T3b | revalidating | REVALIDATION_FAILED(batch) | batch === state.batch | revalidating | 记录失败原因与失败证据项；显示「重新验证」；不进入 steady、不放行消费 |
+| T3c | revalidating | RETRY_REVALIDATE | 任意 | revalidating | batch++（作废在途取证）；重新取证 |
 | T4 | revalidating | EPOCH_CHANGED(newer) | newer ≠ state.epoch | revalidating | batch++（作废在途取证）；旧 epoch 声明失效；再次记录 localGap |
 | T5 | revalidating | RESYNC_REQUIRED | 任意 | rebuilding | batch++；丢弃增量与位置；标记 unary 证据陈旧；不进 awaitingConfirmation 前的确认 |
 | T6 | steady | RESYNC_REQUIRED | 任意 | rebuilding | 同上 |
