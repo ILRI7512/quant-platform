@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 状态 | **设计审查完成；D-30-D 已实施（2026-12-10），C-11…C-25 已执行** |
+| 状态 | **设计审查完成；D-30-D 已实施（2026-12-10），C-11…C-26 已执行；D33-F 补齐测试矩阵后仍为 Conditional Pass** |
 | 基线提交 | `65bfe63`（设计复审时）；实施基于 `5be9a89` |
 | 实施提交 | 见 `CHANGELOG.md` 的 D-30-D 条目 |
 | 覆盖范围 | `web/src/api/pushChannel.ts`、`frames.ts`、`hooks/usePlatformConnection.ts`、`App.tsx` 的状态消费面 |
@@ -366,7 +366,7 @@ public resumeConsumption(options?: { appliedThrough?: number }): void;
 
 ---
 
-## 9. 测试矩阵（C-11…C-25 已执行；C-26…C-28 因环境缺失未执行）
+## 9. 测试矩阵（C-11…C-26 已执行；C-27…C-28 需专用引擎配置未执行）
 
 新建编号族从 **C-11** 起（C-01…C-09 已占用，C-10 已并入 S-03 且不复用）。层级：`unit` = Vitest + `FakeSocket`/`FakeClock`（`testing.ts:21/73`）；`web-int` = Vitest + 真实调度器与本地 ws 桩；`live` = `live.test.ts` 连真实引擎。
 
@@ -402,8 +402,19 @@ public resumeConsumption(options?: { appliedThrough?: number }): void;
 | C-11…C-19、C-21…C-25 | ✅ 通过 | `web/src/api/pushChannel.test.ts`，unittest 级，`FakeSocket`/`FakeClock` |
 | C-17 | ✅ 通过（先红后绿） | 红：61 个 socket；绿：1 个 |
 | C-20 | ✅ 通过 | 复用既有「断线后按已处理位置重连」用例，未退化 |
-| C-26 | ❌ **未编写** | 仓库无 jsdom / `@testing-library/react`，`vitest.config.ts` 为 `environment: "node"`，无法渲染 hook。**不得声称已验证**，登记为 D-33 |
+| C-26 | ✅ 通过（D33-F 补齐） | `web/src/App.c26.test.ts` 以文件级 `// @vitest-environment happy-dom` 在真实 DOM 中渲染 `App`，断言 rebuilding 下 stale/unknown 业务状态分别显示为不可用，且不出现 `Valid for epoch` / `continuous`。`happy-dom` 仅为 devDependency，未进入生产依赖或 bundle |
 | C-27 / C-28 | ❌ **未编写** | 需要 `journal_capacity` 很小的专用引擎配置才能在一次测试里触发淘汰；现有 `scripts/integration.sh` 用的是开发配置，跑不出淘汰窗口。本轮以 C-17 的 unit 级证据替代，端到端用例留待 D-30-A 验收时补。**不得读作已通过** |
+
+### 9.3 D33-F 定点收尾（2026-12-10）
+
+| 项 | 结果 |
+| --- | --- |
+| 测试矩阵 70 条（E/H/C/D/B/S/G） | ✅ 全部有可追溯的 `it` 标题与断言，分布在 `web/src/state/recoveryController.test.ts`、`web/src/state/recoveryMatrix.test.ts`、`web/src/api/pushChannel.test.ts` |
+| C-26 | ✅ 真实 DOM（`happy-dom`，devDependency），见 §9.2 |
+| C-10 / D-09 / D-02 行为偏差 | ✅ 按冻结设计 v8 §17 修正，并补充状态迁移、integrity 与消费门断言 |
+| C-27 / C-28 | ❌ 仍需 `journal_capacity` 很小的专用引擎配置，未执行 |
+
+**D-30-D 结论不变：仍为 Conditional Pass。** D33-F 只补齐客户端测试矩阵与 C-26，不构成 D-30-D 正式通过；C-27/C-28 的端到端证据仍缺。
 
 **C-21 与规则的冲突及取舍**：本表原写「epoch 变化 → 触发 `onResynchronisationRequired({reason:"epoch_changed"})`」，但任务书规则 D 要求「保留原有 epoch 变化处理兼容性」。实现按任务书执行：epoch 变化仍走既有路径（丢弃旧位置、把新 epoch 交给上层、连接保持 `open`），**不进入 `resync_required`**，也不覆盖 `sequence = 0`。因此 C-21 的断言改为「`onEpochChange` 恰好 1 次、`sequence === 0n`、状态为 `open`、`onResynchronisationRequired` 零调用」。协议没有细分拒绝原因，客户端也不猜。
 

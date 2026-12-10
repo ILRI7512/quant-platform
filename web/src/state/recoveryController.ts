@@ -419,6 +419,37 @@ export function canConsume(state: RecoveryState, frame: BusinessEventFrame): boo
   );
 }
 
+/**
+ * D-09 / F-17: a steady controller whose integrity record is not bound to the
+ * observed epoch is an implementation defect, not a usable state. The first
+ * business frame proves the mismatch and must fail closed: the old record is
+ * isolated for diagnosis and the epoch becomes unverified.
+ */
+export function guardIntegrityBinding(state: RecoveryState): RecoveryState {
+  if (state.phase !== "steady") {
+    return state;
+  }
+  const integrity = state.integrity;
+  if (integrity === null || integrity.kind === "epoch_unverified") {
+    return state;
+  }
+  if (state.observedEpoch !== null && integrity.epoch === state.observedEpoch) {
+    return state;
+  }
+  return {
+    ...state,
+    phase: "fatal",
+    transportState: "closed",
+    epochVerified: false,
+    finalTicketVerified: false,
+    pendingRecoveryTxn: false,
+    freshChannels: "unverified",
+    txnTicket: null,
+    integrity: unverifiedRecord("mismatch", "welcome", state.streamGen),
+    integrityDiagnosticSnapshot: integrity,
+  };
+}
+
 export function canProbe(state: RecoveryState): boolean {
   return state.phase === "rebuilding" || state.phase === "rebuildFailed";
 }
@@ -697,6 +728,14 @@ export function switchObservedEpoch(
     return { state, status: "unchanged" };
   }
 
+  // T5 starts a new batch; T6 (an epoch change observed while already
+  // rebuilding) keeps the batch and invalidates evidence by advancing attempt.
+  // A rebuild has no new socket of its own, so its stream generation stays put.
+  const recovering = state.phase === "rebuilding";
+  const streamGen = recovering ? state.streamGen : request.streamGen;
+  const nextBatch = recovering ? state.batch : state.batch + 1;
+  const nextAttempt = recovering ? state.attempt + 1 : 1;
+
   const old = state.integrity;
   const history =
     old !== null && old.epoch !== null
@@ -712,13 +751,13 @@ export function switchObservedEpoch(
         ...state,
         phase: "fatal",
         transportState: "closed",
-        streamGen: request.streamGen,
+        streamGen,
         epochVerified: false,
         finalTicketVerified: false,
         pendingRecoveryTxn: false,
         freshChannels: "unverified",
         txnTicket: null,
-        integrity: unverifiedRecord("archive_failed", "welcome", request.streamGen),
+        integrity: unverifiedRecord("archive_failed", "welcome", streamGen),
         integrityDiagnosticSnapshot: old,
       },
     };
@@ -729,7 +768,7 @@ export function switchObservedEpoch(
     epoch: nextEpoch.epoch,
     gaps: [],
     source: "welcome",
-    recordedAtStreamGen: request.streamGen,
+    recordedAtStreamGen: streamGen,
   });
   const observed: RecoveryState = {
     ...state,
@@ -741,7 +780,10 @@ export function switchObservedEpoch(
   };
   return {
     status: "switched",
-    state: enterRebuilding(observed, request.streamGen, nextEpoch.epoch, state.batch + 1),
+    state: {
+      ...enterRebuilding(observed, streamGen, nextEpoch.epoch, nextBatch),
+      attempt: nextAttempt,
+    },
   };
 }
 
@@ -908,6 +950,7 @@ export function retryArchiveForEpoch(
 export type FreshCommitStatus =
   | "committed"
   | "ignored_phase"
+  | "unauthorized_fresh"
   | "ticket_mismatch"
   | "resume_after_mismatch"
   | "invalid_epoch"
@@ -926,8 +969,26 @@ export function commitFreshWelcome(
   welcome: WelcomeObservation,
 ): FreshCommitResult {
   const ticket = state.txnTicket;
-  if (state.phase !== "freshConnecting" || ticket === null || !state.pendingRecoveryTxn) {
+  if (state.phase !== "freshConnecting") {
     return { state, status: "ignored_phase" };
+  }
+  // C-10 / P-2: a W4-equivalent Fresh Welcome without the confirmation ticket
+  // is a protocol violation. Refusing it silently is not enough: the phase is
+  // terminal, no consumption opens, and no epoch, channel or integrity field is
+  // committed. The ticket itself and the existing record stay untouched.
+  if (ticket === null || !state.pendingRecoveryTxn) {
+    return {
+      status: "unauthorized_fresh",
+      state: {
+        ...state,
+        phase: "fatal",
+        transportState: "closed",
+        finalTicketVerified: false,
+        pendingRecoveryTxn: false,
+        freshChannels: "unverified",
+        txnTicket: null,
+      },
+    };
   }
   if (
     welcome.streamGen !== state.streamGen ||

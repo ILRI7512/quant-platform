@@ -1,6 +1,9 @@
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
+// @vitest-environment happy-dom
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 import type { ConnectionView } from "./hooks/usePlatformConnection";
 import type { RecoveryState } from "./models";
@@ -48,9 +51,20 @@ function viewFor(recovery: RecoveryState): ConnectionView {
   };
 }
 
-function render(recovery: RecoveryState): string {
+async function render(recovery: RecoveryState): Promise<string> {
   mocked.view = viewFor(recovery) as unknown as Record<string, unknown>;
-  return renderToStaticMarkup(createElement(App));
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(createElement(App));
+  });
+  const text = container.textContent ?? "";
+  await act(async () => {
+    root.unmount();
+  });
+  container.remove();
+  return text;
 }
 
 function rebuilding(overrides: Partial<RecoveryState> = {}): RecoveryState {
@@ -76,8 +90,8 @@ function rebuilding(overrides: Partial<RecoveryState> = {}): RecoveryState {
 }
 
 describe("C-26 old business state is never presented as continuous", () => {
-  it("labels a retained old-epoch business state as stale while rebuilding", () => {
-    const markup = render(
+  it("labels a retained old-epoch business state as stale while rebuilding", async () => {
+    const markup = await render(
       rebuilding({
         businessState: {
           kind: "stale",
@@ -95,8 +109,8 @@ describe("C-26 old business state is never presented as continuous", () => {
     expect(markup).not.toContain("continuous");
   });
 
-  it("does not upgrade an unknown business state into a usable one", () => {
-    const markup = render(
+  it("does not upgrade an unknown business state into a usable one", async () => {
+    const markup = await render(
       rebuilding({
         businessState: {
           kind: "unknown",

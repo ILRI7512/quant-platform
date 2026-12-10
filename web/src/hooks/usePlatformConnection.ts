@@ -46,6 +46,7 @@ import {
   createRecoveryState,
   failFreshAttempt,
   failRebuildEvidence,
+  guardIntegrityBinding,
   isCurrentCallback,
   isFreshFrame,
   retryRecovery,
@@ -538,9 +539,16 @@ export function usePlatformConnection(
         }
       },
       onEvent: (event, fence) => {
+        // D-09: a business frame is the point where an integrity record that
+        // cannot be attributed to the observed epoch becomes observable. Fail
+        // closed before the consumption gate so the stale record is never used.
+        const guarded = guardIntegrityBinding(recoveryRef.current);
+        if (guarded !== recoveryRef.current) {
+          publishRecovery(guarded);
+        }
         // D-04: an event from a superseded stream is not allowed to advance
         // the sequence or the business view. canConsume is the only gate.
-        if (!canConsume(recoveryRef.current, fence)) {
+        if (!canConsume(guarded, fence)) {
           return;
         }
         setPushEvents((current) => pushCapped(current, [event], 50));

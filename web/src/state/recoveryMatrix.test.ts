@@ -11,6 +11,7 @@ import {
   createIntegrityRecord,
   createRecoveryState,
   failFreshAttempt,
+  guardIntegrityBinding,
   isCurrentBusiness,
   switchObservedEpoch,
 } from "./recoveryController";
@@ -225,13 +226,22 @@ describe("D33-F matrix completion", () => {
 
     expect(switched.status).toBe("switched");
     expect(switched.state.phase).toBe("rebuilding");
-    expect(switched.state.batch).toBe(2);
+    // T6: the batch is the transaction identity and does not move; the new
+    // attempt invalidates the evidence and every callback from the old one.
+    expect(switched.state.batch).toBe(1);
+    expect(switched.state.attempt).toBe(2);
+    expect(switched.state.observedEpoch).toBe(E2);
+    expect(switched.state.integrity).toMatchObject({ kind: "unproven", epoch: E2, gaps: [] });
+    expect(switched.state.streamGen).toBe(7);
+    expect(switched.state.gen).toBe(3);
 
     const afterOldProbe = applyProbeOutcome(switched.state, oldFence, "success");
     expect(afterOldProbe).toBe(switched.state);
     expect(afterOldProbe.phase).toBe("rebuilding");
-    expect(afterOldProbe.batch).toBe(2);
-    expect(canConsume(afterOldProbe, { streamGen: 8 })).toBe(false);
+    expect(afterOldProbe.batch).toBe(1);
+    expect(afterOldProbe.attempt).toBe(2);
+    expect(afterOldProbe.observedEpoch).toBe(E2);
+    expect(canConsume(afterOldProbe, { streamGen: 7 })).toBe(false);
   });
 
   it("D-03 rejects a business result from an older generation", () => {
@@ -269,28 +279,43 @@ describe("D33-F matrix completion", () => {
     expect(result.state.integrity?.kind).not.toBe("local_gap");
   });
 
-  // Matrix D-09 expects a fatal transition. The current controller keeps the
-  // phase and only refuses consumption, so this test pins the safe half that
-  // exists today; the fatal transition is reported as follow-up work.
-  it("D-09 refuses consumption when the integrity record cannot be attributed", () => {
-    const state = steadyState({
-      integrity: {
-        kind: "verified",
-        epoch: E2,
-        gaps: [],
-        source: "welcome",
-        recordedAtStreamGen: 7,
-      },
+  it("D-09 fails closed when the integrity record cannot be attributed", () => {
+    const old = createIntegrityRecord({
+      kind: "verified",
+      epoch: E2,
+      gaps: [],
+      source: "welcome",
+      recordedAtStreamGen: 7,
     });
+    const state = steadyState({ integrity: old });
 
-    expect(canConsume(state, { streamGen: 7 })).toBe(false);
-    expect(state.integrity?.epoch).toBe(E2);
-    expect(state.observedEpoch).toBe(E1);
+    const guarded = guardIntegrityBinding(state);
+    expect(guarded.phase).toBe("fatal");
+    expect(guarded.transportState).toBe("closed");
+    expect(guarded.epochVerified).toBe(false);
+    expect(guarded.finalTicketVerified).toBe(false);
+    expect(guarded.pendingRecoveryTxn).toBe(false);
+    expect(guarded.freshChannels).toBe("unverified");
+    expect(guarded.integrity).toMatchObject({
+      kind: "epoch_unverified",
+      epoch: null,
+      reason: "mismatch",
+    });
+    expect(guarded.integrityDiagnosticSnapshot).toBe(old);
+    expect(guarded.observedEpoch).toBe(E1);
+    expect(guarded.streamGen).toBe(7);
+    expect(guarded.batch).toBe(2);
+    expect(guarded.attempt).toBe(1);
+    expect(guarded.gen).toBe(3);
+    expect(canConsume(guarded, { streamGen: 7 })).toBe(false);
+
+    // A record bound to the observed epoch is not an implementation defect.
+    const bound = steadyState();
+    expect(guardIntegrityBinding(bound)).toBe(bound);
+    expect(canConsume(bound, { streamGen: 7 })).toBe(true);
   });
 
-  // Matrix C-10 expects a fatal transition. The current callback refuses the
-  // Welcome and leaves the phase untouched; this pins that safe refusal.
-  it("C-10 cannot open consumption from a Fresh Welcome without a confirmation ticket", () => {
+  it("C-10 fails closed on a Fresh Welcome without a confirmation ticket", () => {
     const state = freshConnecting({ txnTicket: null });
     const result = applyWelcomeCallback(
       state,
@@ -299,8 +324,16 @@ describe("D33-F matrix completion", () => {
     );
 
     expect(result.accept).toBe(false);
-    expect(result.state.phase).toBe("freshConnecting");
+    expect(result.state.phase).toBe("fatal");
+    expect(result.state.transportState).toBe("closed");
+    expect(result.state.streamGen).toBe(9);
+    expect(result.state.batch).toBe(2);
+    expect(result.state.attempt).toBe(1);
+    expect(result.state.gen).toBe(0);
     expect(result.state.txnTicket).toBeNull();
+    expect(result.state.pendingRecoveryTxn).toBe(false);
+    expect(result.state.integrity).toBe(state.integrity);
+    expect(result.state.businessState.kind).toBe("stale");
     expect(canConsume(result.state, { streamGen: 9 })).toBe(false);
   });
 
