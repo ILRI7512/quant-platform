@@ -137,6 +137,11 @@ export function applyFatalCallback(
   state: RecoveryState,
   fence: StreamFence,
 ): RecoveryState {
+  // A user stop and a fatal are both terminal: neither may be replaced by a
+  // callback that arrives later, even on the live stream.
+  if (state.phase === "stopped" || state.phase === "fatal") {
+    return state;
+  }
   if (!isFreshFrame(state, fence)) {
     return state;
   }

@@ -838,6 +838,10 @@ describe("PushChannel recovery rejection", () => {
     const stale = applyFatalCallback(steady, { streamGen: steady.streamGen - 1 });
     expect(stale).toBe(steady);
     expect(stale.phase).toBe("steady");
+
+    const stopped = { ...steady, phase: "stopped" as const };
+    expect(applyFatalCallback(stopped, { streamGen: stopped.streamGen })).toBe(stopped);
+    expect(applyFatalCallback(fatal, { streamGen: fatal.streamGen })).toBe(fatal);
   });
 
   it("D-01 discards a probe result from an older attempt", () => {
