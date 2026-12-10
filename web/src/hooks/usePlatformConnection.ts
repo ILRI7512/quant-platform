@@ -11,18 +11,42 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { CLIENT_ID, SystemApi, createTransport } from "../api/grpcWeb";
 import { PushChannel } from "../api/pushChannel";
+import type { ReplayCompleteInfo } from "../api/pushChannel";
 import { Channel } from "../gen/quant/v1/events_pb";
 import type {
   ComponentHealth,
   Echo,
+  GapInterval,
   Handshake,
   HealthEvent,
   HealthReport,
   PushEvent,
   PushState,
+  RecoveryState,
   ServerInfo,
+  StreamFence,
+  TransactionFence,
   TransportLogEntry,
+  WelcomeObservation,
 } from "../models";
+import {
+  applyGapReport,
+  applyInitialWelcome,
+  type IntegrityUpdateResult,
+  applyOrdinaryWelcome,
+  beginRecovery,
+  canConfirm,
+  canConsume,
+  canProbe,
+  commitFreshWelcome,
+  completeRecoveryEvidence,
+  confirmRecovery,
+  createRecoveryState,
+  isCurrentCallback,
+  isFreshFrame,
+  retryRecovery,
+  stopRecovery,
+} from "../state/recoveryController";
 
 /** Everything the dashboard renders. */
 export interface ConnectionView {
@@ -70,6 +94,108 @@ function requestId(prefix: string): string {
   return `web-${prefix}-${Math.random().toString(16).slice(2, 10)}`;
 }
 
+/**
+ * D-01: a unary probe result may only become evidence while the transaction
+ * that started it is still current. The fence is the one captured when the
+ * probe began, never one re-read from the live state on return.
+ */
+export function applyProbeEvidence(
+  state: RecoveryState,
+  fence: TransactionFence,
+): RecoveryState {
+  if (state.phase !== "rebuilding" || !isCurrentCallback(state, fence)) {
+    return state;
+  }
+  return completeRecoveryEvidence(state, fence);
+}
+
+/**
+ * H-15: every replay-complete report enters through the same integrity gate.
+ * A report from a superseded stream, batch or attempt is discarded before any
+ * gap is normalized or merged, and the archive history is never touched here.
+ */
+export function applyReplayCompleteReport(
+  state: RecoveryState,
+  report: {
+    readonly epoch: string;
+    readonly gaps: readonly GapInterval[];
+    readonly fence: TransactionFence;
+  },
+): IntegrityUpdateResult {
+  return applyGapReport(state, {
+    epoch: report.epoch,
+    gaps: report.gaps,
+    fence: report.fence,
+  });
+}
+
+/**
+ * A transport-fatal callback is terminal. A stale one is ignored entirely, so
+ * an old socket cannot stop the live generation.
+ */
+export function applyFatalCallback(
+  state: RecoveryState,
+  fence: StreamFence,
+): RecoveryState {
+  if (!isFreshFrame(state, fence)) {
+    return state;
+  }
+  return { ...stopRecovery(state), phase: "fatal" };
+}
+
+/** The outcome of one Welcome at the application boundary. */
+export interface WelcomeCallbackResult {
+  readonly state: RecoveryState;
+  readonly action: "applied" | "committed" | "dropped";
+  /** Whether the transport may open on this Welcome. */
+  readonly accept: boolean;
+  /** Whether the rebuild now needs the unary probe. */
+  readonly probe: boolean;
+}
+
+/**
+ * The single Welcome gate. It is used by the hook and by the D33-B tests, so
+ * there is one place where stream, batch and attempt are compared.
+ */
+export function applyWelcomeCallback(
+  state: RecoveryState,
+  welcome: WelcomeObservation,
+  fence: TransactionFence,
+): WelcomeCallbackResult {
+  if (state.phase === "idle") {
+    const next = applyInitialWelcome(state, welcome);
+    return {
+      state: next,
+      action: "applied",
+      accept: next.phase !== "fatal",
+      probe: canProbe(next),
+    };
+  }
+  if (state.phase === "steady") {
+    if (!isCurrentCallback(state, fence)) {
+      return { state, action: "dropped", accept: false, probe: false };
+    }
+    const next = applyOrdinaryWelcome(state, welcome);
+    return { state: next, action: "applied", accept: true, probe: canProbe(next) };
+  }
+  if (state.phase === "freshConnecting") {
+    if (!isCurrentCallback(state, fence)) {
+      return { state, action: "dropped", accept: false, probe: false };
+    }
+    const result = commitFreshWelcome(state, welcome);
+    const committed = result.status === "committed";
+    return {
+      state: result.state,
+      action: committed ? "committed" : "applied",
+      accept: committed,
+      probe: canProbe(result.state),
+    };
+  }
+  // S7: a recovery transaction, a stop or a fatal state ignores an ordinary
+  // Welcome. The probe may still be refreshed against the new stream.
+  return { state, action: "dropped", accept: false, probe: canProbe(state) };
+}
+
 /** Wires the two transports into one view. */
 export function usePlatformConnection(baseUrl = ""): {
   view: ConnectionView;
@@ -88,14 +214,69 @@ export function usePlatformConnection(baseUrl = ""): {
   const [resyncRequired, setResyncRequired] = useState(false);
   const [historyIncomplete, setHistoryIncomplete] = useState(false);
 
-  /**
-   * Set while a resynchronisation is waiting for the application to reload its
-   * state. The channel will not reconnect until this clears, so everything the
-   * app shows has to be rebuilt before consumption resumes.
-   */
-  const resyncPending = useRef(false);
   /** Lets the channel's refusal callback reload without a dependency cycle. */
   const refreshRef = useRef<() => void>(() => {});
+
+  /** The authoritative recovery snapshot; components never mutate it. */
+  const recoveryRef = useRef<RecoveryState>(createRecoveryState());
+  /** The fence captured when the in-flight unary probe began. */
+  const probeFence = useRef<TransactionFence | null>(null);
+
+  const publishRecovery = useCallback((next: RecoveryState) => {
+    recoveryRef.current = next;
+    setResyncRequired(
+      next.phase === "rebuilding" ||
+        next.phase === "rebuildFailed" ||
+        next.phase === "awaitingConfirmation" ||
+        next.phase === "freshConnecting",
+    );
+  }, []);
+
+  /**
+   * Starts the unary probe only while a rebuild is actually waiting for it.
+   * The fence is captured before the request leaves, so a late result from an
+   * older stream or attempt can never be promoted into evidence.
+   */
+  const requestProbe = useCallback(() => {
+    const state = recoveryRef.current;
+    // Only a live rebuild can turn a probe into evidence. `rebuildFailed` is
+    // deliberately excluded: retrying it needs an explicit user action, not a
+    // silent probe loop.
+    if (state.phase !== "rebuilding" || probeFence.current !== null) {
+      return;
+    }
+    probeFence.current = {
+      streamGen: state.streamGen,
+      batch: state.batch,
+      attempt: state.attempt,
+    };
+    refreshRef.current();
+  }, []);
+
+  /**
+   * Retries a rebuild whose Fresh attempt was refused. This is only reachable
+   * from a user action and never opens consumption; it starts one new attempt
+   * and asks for fresh evidence.
+   */
+  const retryRebuild = useCallback((): boolean => {
+    const channel = channelRef.current;
+    const state = recoveryRef.current;
+    if (channel === null || state.phase !== "rebuildFailed") {
+      return false;
+    }
+    const fence: TransactionFence = {
+      streamGen: channel.currentStreamGen,
+      batch: state.batch,
+      attempt: state.attempt,
+    };
+    const next = retryRecovery(state, fence);
+    if (next === state) {
+      return false;
+    }
+    publishRecovery(next);
+    requestProbe();
+    return true;
+  }, [publishRecovery, requestProbe]);
 
   const appendLog = useCallback((entry: TransportLogEntry) => {
     setLog((current) => pushCapped(current, [entry]));
@@ -117,14 +298,62 @@ export function usePlatformConnection(baseUrl = ""): {
       clientId: CLIENT_ID,
       channels: [Channel.HEALTH, Channel.LOG, Channel.SYSTEM],
       onLog: appendLog,
-      onStateChange: setPushState,
-      onEvent: (event) => {
+      readRecoveryState: () => recoveryRef.current,
+      onStateChange: (next) => {
+        setPushState(next);
+        if (next !== "open" && recoveryRef.current.transportState !== "closed") {
+          recoveryRef.current = { ...recoveryRef.current, transportState: "closed" };
+        }
+      },
+      onStreamOpen: (fence: StreamFence) => {
+        // One new socket is one new generation. Keeping the captured value
+        // here, rather than reading it later, is what makes every callback
+        // below testable against the stream that produced it.
+        recoveryRef.current = { ...recoveryRef.current, streamGen: fence.streamGen };
+      },
+      onEvent: (event, fence) => {
+        // D-04: an event from a superseded stream is not allowed to advance
+        // the sequence or the business view. canConsume is the only gate.
+        if (!canConsume(recoveryRef.current, fence)) {
+          return;
+        }
         setPushEvents((current) => pushCapped(current, [event], 50));
         if (event.kind === "health") {
           setFrames((current) => pushCapped(current, [{ sequence: event.sequence, status: event.health.status, components: [event.health] }], 50));
         }
       },
-      onHistoryIncomplete: (info) => {
+      onWelcome: (welcome: WelcomeObservation, fence: TransactionFence) => {
+        const result = applyWelcomeCallback(recoveryRef.current, welcome, fence);
+        if (result.action === "dropped") {
+          appendLog({
+            at: new Date(),
+            level: "warn",
+            source: "websocket",
+            message: "discarded a Welcome from a superseded generation or phase",
+          });
+          if (result.probe) {
+            requestProbe();
+          }
+          return false;
+        }
+        publishRecovery(result.state);
+        if (result.probe) {
+          requestProbe();
+        }
+        if (result.action === "committed") {
+          appendLog({
+            at: new Date(),
+            level: "info",
+            source: "websocket",
+            message: "Fresh Welcome committed; consumption resumed on the new generation",
+          });
+        }
+        return result.accept;
+      },
+      onHistoryIncomplete: (info, fence) => {
+        if (!isFreshFrame(recoveryRef.current, fence)) {
+          return;
+        }
         // Not a failure: the connection is usable, but the hole has to be
         // visible so nobody reads the partial history as the whole story.
         setHistoryIncomplete(true);
@@ -135,10 +364,47 @@ export function usePlatformConnection(baseUrl = ""): {
           message: `history before sequence ${info.firstAvailableSequence.toString()} is no longer retained`,
         });
       },
-      onResynchronisationRequired: (request) => {
+      onReplayComplete: (info: ReplayCompleteInfo, fence: TransactionFence) => {
+        const state = recoveryRef.current;
+        if (!isFreshFrame(state, fence) || state.observedEpoch === null) {
+          return;
+        }
+        // H-15: the integrity gate runs before any normalization. The real
+        // ReplayComplete frame carries no intervals yet, so production passes
+        // an empty set; the gate itself is the same one H-15 exercises.
+        const result = applyReplayCompleteReport(state, {
+          epoch: state.observedEpoch,
+          gaps: [],
+          fence,
+        });
+        if (result.status === "applied") {
+          publishRecovery(result.state);
+        }
+        if (info.containsGap) {
+          appendLog({
+            at: new Date(),
+            level: "warn",
+            source: "websocket",
+            message: "replay window reported a gap without interval detail; integrity left unchanged",
+          });
+        }
+      },
+      onResynchronisationRequired: (request, fence) => {
+        const state = recoveryRef.current;
+        if (!isFreshFrame(state, fence)) {
+          appendLog({
+            at: new Date(),
+            level: "warn",
+            source: "websocket",
+            message: "discarded a recovery refusal from a superseded stream",
+          });
+          return;
+        }
         // Nothing derived from the old stream survives: the application rebuilds
-        // from scratch and confirms when it is done.
-        setResyncRequired(true);
+        // from scratch. A steady controller starts one new transaction; one
+        // already rebuilding keeps its current transaction.
+        const next = state.phase === "steady" ? beginRecovery(state) : state;
+        publishRecovery(next);
         setPushEvents([]);
         setFrames([]);
         appendLog({
@@ -147,10 +413,14 @@ export function usePlatformConnection(baseUrl = ""): {
           source: "websocket",
           message: `server refused the recovery (${request.source}); rebuilding application state`,
         });
-        resyncPending.current = true;
-        refreshRef.current();
+        requestProbe();
       },
-      onFatal: (detail) => {
+      onFatal: (detail, fence) => {
+        const next = applyFatalCallback(recoveryRef.current, fence);
+        if (next === recoveryRef.current) {
+          return;
+        }
+        publishRecovery(next);
         setError(detail);
       },
     });
@@ -166,6 +436,15 @@ export function usePlatformConnection(baseUrl = ""): {
   const refresh = useCallback(() => {
     setBusy(true);
     setError(null);
+    // A manual refresh during a rebuild is also a probe, but it captures the
+    // fence now rather than reading one back from the future.
+    if (recoveryRef.current.phase === "rebuilding" && probeFence.current === null) {
+      probeFence.current = {
+        streamGen: recoveryRef.current.streamGen,
+        batch: recoveryRef.current.batch,
+        attempt: recoveryRef.current.attempt,
+      };
+    }
     void (async () => {
       try {
         const [version, negotiated, report] = await Promise.all([
@@ -176,26 +455,26 @@ export function usePlatformConnection(baseUrl = ""): {
         setServer(version);
         setHandshake(negotiated);
         setHealth(report);
-        // The rebuild is only "done" once this call has landed: only then may
-        // the channel reconnect from a fresh position.
-        if (resyncPending.current) {
-          resyncPending.current = false;
-          setResyncRequired(false);
-          channelRef.current?.resumeConsumption();
-          appendLog({
-            at: new Date(),
-            level: "info",
-            source: "websocket",
-            message: "application state rebuilt; resuming consumption from scratch",
-          });
+        const probe = probeFence.current;
+        probeFence.current = null;
+        if (probe !== null) {
+          // A probe is evidence and nothing more. It never confirms, never
+          // advances gen, and never resumes consumption on its own.
+          const next = applyProbeEvidence(recoveryRef.current, probe);
+          if (next !== recoveryRef.current) {
+            publishRecovery(next);
+          } else if (recoveryRef.current.phase === "rebuilding") {
+            requestProbe();
+          }
         }
       } catch (failure) {
+        probeFence.current = null;
         setError(String(failure));
       } finally {
         setBusy(false);
       }
     })();
-  }, [api, appendLog]);
+  }, [api, appendLog, publishRecovery, requestProbe]);
   refreshRef.current = refresh;
 
   /** Round-trips a payload, proving request/response and correlation ids. */
@@ -252,10 +531,24 @@ export function usePlatformConnection(baseUrl = ""): {
     if (channel === null) {
       return;
     }
-    if (resyncPending.current) {
-      // A refusal is waiting on the application, not on the transport: pressing
-      // the button means "retry the rebuild", never "reuse the old position".
-      refreshRef.current();
+    const state = recoveryRef.current;
+    if (state.phase === "rebuildFailed") {
+      retryRebuild();
+      return;
+    }
+    if (state.phase === "rebuilding") {
+      // A rebuild is waiting on evidence, not on a socket: retry the probe and
+      // never reuse the refused position.
+      requestProbe();
+      return;
+    }
+    if (
+      state.phase === "awaitingConfirmation" ||
+      state.phase === "freshConnecting" ||
+      state.phase === "stopped" ||
+      state.phase === "fatal"
+    ) {
+      // Confirmation is the only way forward; reconnect must not imply it.
       return;
     }
     if (channel.currentState === "resync_required") {
@@ -264,31 +557,42 @@ export function usePlatformConnection(baseUrl = ""): {
     }
     channel.close();
     channel.connect();
-  }, []);
+  }, [requestProbe, retryRebuild]);
 
   /** Closes the push channel without tearing down the app. */
   const disconnectPush = useCallback(() => {
+    publishRecovery(stopRecovery(recoveryRef.current));
     channelRef.current?.close();
-  }, []);
+  }, [publishRecovery]);
 
   /**
-   * Called by the application once it has rebuilt its state: only from here may
-   * the channel reconnect, and it does so from a fresh position.
+   * Called by the application once it has rebuilt its state. This is the only
+   * path that may confirm a recovery and open a Fresh connection.
    */
   const resumeConsumption = useCallback(() => {
     const channel = channelRef.current;
     if (channel === null) {
       return;
     }
-    if (channel.currentState === "resync_required") {
-      channel.resumeConsumption();
+    const state = recoveryRef.current;
+    const fence: TransactionFence = {
+      streamGen: channel.currentStreamGen,
+      batch: state.batch,
+      attempt: state.attempt,
+    };
+    if (!canConfirm(state, fence)) {
+      // Without awaitingConfirmation there is nothing to confirm. A failed
+      // Fresh attempt starts one new attempt; a live rebuild only re-probes.
+      if (state.phase === "rebuildFailed") {
+        retryRebuild();
+      } else if (state.phase === "rebuilding") {
+        requestProbe();
+      }
       return;
     }
-    // The rebuild is still in flight; reload and let `refresh` resume.
-    resyncPending.current = true;
-    setResyncRequired(true);
-    refreshRef.current();
-  }, []);
+    publishRecovery(confirmRecovery(state, fence));
+    channel.resumeConsumption();
+  }, [publishRecovery, requestProbe, retryRebuild]);
 
   const view: ConnectionView = {
     server,

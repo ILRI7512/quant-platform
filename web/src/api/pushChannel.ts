@@ -39,9 +39,14 @@ import type {
   HistoryIncomplete,
   PushEvent,
   PushState,
+  RecoveryState,
   ResyncRequest,
+  StreamFence,
+  TransactionFence,
   TransportLogEntry,
+  WelcomeObservation,
 } from "../models";
+import { isFreshFrame } from "../state/recoveryController";
 
 /** Default endpoint; the dev proxy forwards `/ws` to the engine. */
 export const DEFAULT_URL = "/ws";
@@ -73,6 +78,31 @@ export interface SocketLike {
 /** `WebSocket.OPEN`, restated so a fake need not reference the global. */
 const SOCKET_OPEN = 1;
 
+/** The frame that closes a replay window, already decoded. */
+export interface ReplayCompleteInfo {
+  readonly through: bigint;
+  readonly replayed: bigint;
+  readonly containsGap: boolean;
+}
+
+/** Maps the numeric channel enum to the controller's protocol names. */
+function channelName(channel: Channel): string {
+  switch (channel) {
+    case Channel.HEALTH:
+      return "HEALTH";
+    case Channel.LOG:
+      return "LOG";
+    case Channel.MARKET:
+      return "MARKET";
+    case Channel.ORDERS:
+      return "ORDERS";
+    case Channel.SYSTEM:
+      return "SYSTEM";
+    default:
+      return "UNSPECIFIED";
+  }
+}
+
 /** Constructor options. */
 export interface PushChannelOptions {
   /** Endpoint; a relative value is resolved against the page origin. */
@@ -91,18 +121,36 @@ export interface PushChannelOptions {
   readonly pingIntervalMs?: number;
   /** How long to wait for `Welcome` before calling the attempt failed. */
   readonly handshakeTimeoutMs?: number;
-  /** Called for each decoded event. */
-  readonly onEvent?: (event: PushEvent) => void;
+  /**
+   * Reads the authoritative recovery snapshot.
+   *
+   * The channel never owns the recovery state machine: it only captions
+   * callbacks with the generation in force when their input arrived, so the
+   * upper layer can apply the D33-A predicates before mutating anything.
+   */
+  readonly readRecoveryState?: () => RecoveryState;
+  /** Called for each decoded event, with the stream generation that produced it. */
+  readonly onEvent?: (event: PushEvent, fence: StreamFence) => void;
   /** Called for connection diagnostics. */
   readonly onLog?: (entry: TransportLogEntry) => void;
   /** Called when the state changes. */
   readonly onStateChange?: (state: PushState) => void;
+  /** Called once per newly created socket, before any frame can arrive. */
+  readonly onStreamOpen?: (fence: StreamFence) => void;
+  /**
+   * Called for every Welcome before the channel acts on it. The fence contains
+   * the stream generation plus the recovery transaction current at arrival.
+   */
+  readonly onWelcome?: (
+    welcome: WelcomeObservation,
+    fence: TransactionFence,
+  ) => boolean | void;
   /**
    * Called when the server turned out to be a different process than the one
    * the cached sequence came from, so previously delivered state is stale.
    * Receives the new epoch.
    */
-  readonly onResync?: (epoch: string) => void;
+  readonly onResync?: (epoch: string, fence: StreamFence) => void;
   /**
    * Called once when the server refused to recover this client's position.
    *
@@ -111,7 +159,7 @@ export interface PushChannelOptions {
    * layer is expected to rebuild its state and call
    * {@link PushChannel.resumeConsumption}.
    */
-  readonly onResynchronisationRequired?: (request: ResyncRequest) => void;
+  readonly onResynchronisationRequired?: (request: ResyncRequest, fence: StreamFence) => void;
   /**
    * Called when the server honoured the replay but no longer retains the
    * history in front of it (`history_complete = false`).
@@ -119,9 +167,11 @@ export interface PushChannelOptions {
    * This is not a refusal: the connection stays usable. It is reported so the
    * upper layer can decide whether a full refresh is warranted.
    */
-  readonly onHistoryIncomplete?: (info: HistoryIncomplete) => void;
+  readonly onHistoryIncomplete?: (info: HistoryIncomplete, fence: StreamFence) => void;
+  /** Called once the replay window closes, with its captured transaction fence. */
+  readonly onReplayComplete?: (info: ReplayCompleteInfo, fence: TransactionFence) => void;
   /** Called when the channel cannot recover by retrying at all. */
-  readonly onFatal?: (reason: string) => void;
+  readonly onFatal?: (reason: string, fence: StreamFence) => void;
   /**
    * How many consecutive refusals to tolerate.
    *
@@ -207,6 +257,8 @@ export class PushChannel {
 
   private socket: SocketLike | null = null;
   private state: PushState = "idle";
+  /** Incremented exactly once for every socket this channel creates. */
+  private streamGen = 0;
   private lastSequence = 0n;
   /**
    * Epoch of the process {@link lastSequence} belongs to.
@@ -259,6 +311,44 @@ export class PushChannel {
   /** Channels currently subscribed. */
   public get channels(): readonly Channel[] {
     return this.channelSet;
+  }
+
+  /** Generation of the current socket; increments exactly once per attempt. */
+  public get currentStreamGen(): number {
+    return this.streamGen;
+  }
+
+  /**
+   * Reads the recovery snapshot without letting a consumer exception break the
+   * transport. A missing reader means the channel is being exercised alone.
+   */
+  private recoveryState(): RecoveryState | null {
+    try {
+      return this.options.readRecoveryState?.() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The fencing key for a transport frame produced by the current socket. */
+  private frameFence(): StreamFence {
+    return { streamGen: this.streamGen };
+  }
+
+  /** The fencing key for a recovery callback current at this moment. */
+  private transactionFence(): TransactionFence {
+    const state = this.recoveryState();
+    return {
+      streamGen: this.streamGen,
+      batch: state?.batch ?? 0,
+      attempt: state?.attempt ?? 0,
+    };
+  }
+
+  /** Whether the controller still considers this stream current. */
+  private frameIsCurrent(): boolean {
+    const state = this.recoveryState();
+    return state === null || isFreshFrame(state, this.frameFence());
   }
 
   /**
@@ -394,6 +484,11 @@ export class PushChannel {
     );
     const socket = this.socketFactory(this.url);
     this.socket = socket;
+    // One socket, one generation. The increment happens before any handler is
+    // installed, so every callback below can caption itself with the stream it
+    // belongs to.
+    this.streamGen += 1;
+    this.options.onStreamOpen?.(this.frameFence());
 
     socket.onopen = () => {
       if (this.socket !== socket) {
@@ -475,6 +570,14 @@ export class PushChannel {
       return;
     }
 
+    // First fence: a frame from a superseded stream must not move any
+    // transport or application state, not even its sequence.
+    const frameFence = this.frameFence();
+    if (!this.frameIsCurrent()) {
+      this.log("warn", `dropped a frame from stale stream generation ${frameFence.streamGen}`);
+      return;
+    }
+
     switch (decoded.kind) {
       case "welcome": {
         const requested = this.lastSequence;
@@ -492,9 +595,34 @@ export class PushChannel {
             `server epoch changed (${this.epoch} -> ${decoded.epoch}); ` +
               "cached sequence dropped and a resync is required",
           );
-          this.options.onResync?.(decoded.epoch);
+          this.options.onResync?.(decoded.epoch, frameFence);
         }
         this.epoch = decoded.epoch;
+
+        // Caption the Welcome with the recovery transaction in force when it
+        // arrived. The upper layer decides whether that generation is current;
+        // the channel does not reinterpret batch/attempt.
+        const welcome: WelcomeObservation = {
+          streamGen: frameFence.streamGen,
+          epoch: decoded.epoch,
+          resumeAfter: restarted ? 0n : requested,
+          resyncRequired: decoded.resyncRequired,
+          channels: decoded.grantedChannels.map(channelName),
+          historyComplete: decoded.historyComplete,
+        };
+        const callbackFence = this.transactionFence();
+        const accepted = this.options.onWelcome?.(welcome, callbackFence);
+        if (accepted === false) {
+          // S7: the application refused this Welcome (a recovery transaction is
+          // in progress, a Fresh ticket no longer matches, or the stream is
+          // stale). The transport must not advance the position or open the
+          // consumption gate on its behalf.
+          this.log(
+            "warn",
+            "discarded a Welcome the application refused; transport stays closed to consumption",
+          );
+          return;
+        }
 
         // A refused recovery is not a connection: entering `open` here is what
         // let the client keep re-offering the same dead position.
@@ -525,7 +653,7 @@ export class PushChannel {
             resumeAfter: restarted ? 0n : requested,
             firstAvailableSequence: decoded.firstAvailableSequence,
             historyComplete: false,
-          });
+          }, frameFence);
           this.log(
             "warn",
             `history before ${decoded.firstAvailableSequence.toString()} is no longer retained`,
@@ -570,6 +698,7 @@ export class PushChannel {
             decoded.reason === CloseReason.UNAUTHORIZED
               ? "the server refused this client's credential"
               : "the server reported a protocol error",
+            frameFence,
           );
           return;
         }
@@ -590,6 +719,16 @@ export class PushChannel {
             `(${decoded.replayed.toString()} frame(s))` +
             (decoded.containsGap ? ", window contains a gap" : ""),
         );
+        // A late callback from an old stream or an old attempt is discarded by
+        // the upper layer's isCurrentCallback gate; this fence is what it sees.
+        this.options.onReplayComplete?.(
+          {
+            through: decoded.through,
+            replayed: decoded.replayed,
+            containsGap: decoded.containsGap,
+          },
+          this.transactionFence(),
+        );
         return;
       }
       case "event": {
@@ -607,7 +746,7 @@ export class PushChannel {
         // resumption correct: the client must resume after the last frame it
         // actually consumed, whatever its type.
         this.advanceTo(decoded.sequence);
-        this.options.onEvent?.(decoded.event);
+        this.options.onEvent?.(decoded.event, frameFence);
         return;
       }
       case "ignore":
@@ -675,7 +814,10 @@ export class PushChannel {
    * Idempotent on purpose: `Welcome` and `GoingAway` describe one refusal, and
    * only the first of them may reach the upper layer.
    */
-  private enterResyncRequired(request: ResyncRequest): void {
+  private enterResyncRequired(
+    request: ResyncRequest,
+    fence: StreamFence = this.frameFence(),
+  ): void {
     if (this.state === "resync_required") {
       this.log("info", "resynchronisation already required; ignoring the repeat");
       return;
@@ -687,6 +829,7 @@ export class PushChannel {
     if (this.resyncAttempts > this.maxResyncAttempts) {
       this.enterFatal(
         `the server refused recovery ${this.resyncAttempts} times in a row`,
+        fence,
       );
       return;
     }
@@ -699,17 +842,17 @@ export class PushChannel {
     );
     if (!this.resyncNotified) {
       this.resyncNotified = true;
-      this.options.onResynchronisationRequired?.(request);
+      this.options.onResynchronisationRequired?.(request, fence);
     }
   }
 
   /** Enters `failed`: retrying cannot fix the reported condition. */
-  private enterFatal(detail: string): void {
+  private enterFatal(detail: string, fence: StreamFence = this.frameFence()): void {
     this.discardSocket();
     this.clearTimers();
     this.setState("failed");
     this.log("error", `fatal: ${detail}; not retrying`);
-    this.options.onFatal?.(detail);
+    this.options.onFatal?.(detail, fence);
   }
 
   /** Closes the current attempt and schedules the next one. */

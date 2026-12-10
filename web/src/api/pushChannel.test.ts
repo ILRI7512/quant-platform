@@ -9,6 +9,20 @@ import {
 } from "../gen/quant/v1/events_pb";
 import { PushChannel } from "./pushChannel";
 import {
+  applyFatalCallback,
+  applyProbeEvidence,
+  applyReplayCompleteReport,
+  applyWelcomeCallback,
+} from "../hooks/usePlatformConnection";
+import {
+  beginRecovery,
+  canConsume,
+  confirmRecovery,
+  createIntegrityRecord,
+  createRecoveryState,
+} from "../state/recoveryController";
+import type { GapInterval, RecoveryState, WelcomeObservation } from "../models";
+import {
   FakeClock,
   FakeSocket,
   SocketFactory,
@@ -70,6 +84,53 @@ function harness(
   });
 
   return { channel, clock, factory, events, log, states, resyncRequests, incomplete, fatal, epochs };
+}
+
+/** A steady, fully verified controller snapshot bound to one epoch. */
+function steadyState(overrides: Partial<RecoveryState> = {}): RecoveryState {
+  const epoch = "epoch-b";
+  return createRecoveryState({
+    phase: "steady",
+    transportState: "open",
+    streamGen: 4,
+    observedEpoch: epoch,
+    epochVerified: true,
+    finalTicketVerified: true,
+    businessState: {
+      kind: "valid",
+      epoch,
+      source: "memory",
+      since: null,
+      proof: null,
+    },
+    integrity: createIntegrityRecord({
+      kind: "verified",
+      epoch,
+      source: "welcome",
+      recordedAtStreamGen: 4,
+    }),
+    freshChannels: "verified",
+    batch: 2,
+    attempt: 1,
+    gen: 3,
+    ...overrides,
+  });
+}
+
+/** A Welcome observation with every optional field spelled out. */
+function welcomeAt(
+  streamGen: number,
+  overrides: Partial<WelcomeObservation> = {},
+): WelcomeObservation {
+  return {
+    streamGen,
+    epoch: "epoch-b",
+    resumeAfter: 0n,
+    resyncRequired: false,
+    channels: ["SYSTEM", "HEALTH", "LOG"],
+    historyComplete: true,
+    ...overrides,
+  };
 }
 
 /**
@@ -668,7 +729,7 @@ describe("PushChannel recovery rejection", () => {
     expect(channel.sequence).toBe(0n);
   });
 
-  it("C-18 does not read a later fresh welcome as proof the application is ready", () => {
+  it("C-18 (transport) does not read a later fresh welcome as proof the application is ready", () => {
     const { channel, factory, events, states } = harness({ pingIntervalMs: 0 });
     channel.connect();
     const socket = factory.latest;
@@ -681,6 +742,293 @@ describe("PushChannel recovery rejection", () => {
     expect(channel.currentState).toBe("resync_required");
     expect(states).not.toContain("open");
     expect(events).toHaveLength(0);
+  });
+
+  it("D-05 opens exactly one generation per socket and ignores the old socket", () => {
+    const clock = new FakeClock();
+    const factory = new SocketFactory();
+    const opened: number[] = [];
+    const welcomes: number[] = [];
+    let recovery = createRecoveryState();
+
+    const channel = new PushChannel({
+      url: "/ws",
+      clientId: "web-ui/0.1.0",
+      channels: [Channel.HEALTH, Channel.LOG, Channel.SYSTEM],
+      socketFactory: factory.factory,
+      scheduler: clock,
+      random: () => 0,
+      readRecoveryState: () => recovery,
+      onStreamOpen: (fence) => {
+        opened.push(fence.streamGen);
+        recovery = { ...recovery, streamGen: fence.streamGen };
+      },
+      onWelcome: (welcome) => {
+        welcomes.push(welcome.streamGen);
+      },
+    });
+
+    channel.connect();
+    expect(channel.currentStreamGen).toBe(1);
+    const first = factory.created[0]!;
+    first.open();
+    first.deliver(welcomeFrame({ sequence: 5, epoch: "epoch-a" }));
+    expect(channel.sequence).toBe(5n);
+    expect(welcomes).toEqual([1]);
+
+    channel.resumeConsumption();
+    expect(channel.currentStreamGen).toBe(2);
+    const second = factory.created[1]!;
+    second.open();
+    second.deliver(welcomeFrame({ sequence: 0, epoch: "epoch-a" }));
+    expect(welcomes).toEqual([1, 2]);
+    expect(channel.sequence).toBe(0n);
+
+    // A frame from the superseded socket is not consumed at all: no callback,
+    // no sequence movement, no epoch adoption.
+    first.deliver(welcomeFrame({ sequence: 99, epoch: "epoch-z" }));
+    expect(welcomes).toEqual([1, 2]);
+    expect(channel.sequence).toBe(0n);
+    expect(opened).toEqual([1, 2]);
+  });
+
+  it("C-18 (application) stops at awaitingConfirmation after a probe", () => {
+    const steady = steadyState();
+    const rebuilding = beginRecovery(steady);
+    const fence = {
+      streamGen: rebuilding.streamGen,
+      batch: rebuilding.batch,
+      attempt: rebuilding.attempt,
+    };
+
+    const awaiting = applyProbeEvidence(rebuilding, fence);
+
+    // The probe is evidence: it freezes the transaction but never confirms it,
+    // never advances gen, and never opens the consumption gate.
+    expect(awaiting.phase).toBe("awaitingConfirmation");
+    expect(awaiting.gen).toBe(steady.gen);
+    expect(awaiting.pendingRecoveryTxn).toBe(true);
+    expect(canConsume(awaiting, { streamGen: awaiting.streamGen })).toBe(false);
+
+    // Only the explicit confirmation path may move on.
+    const confirmed = confirmRecovery(awaiting, fence);
+    expect(confirmed.phase).toBe("freshConnecting");
+    expect(confirmed.gen).toBe(steady.gen);
+  });
+
+  it("does not promote a probe while the Fresh attempt is in rebuildFailed", () => {
+    const steady = steadyState();
+    const failed: RecoveryState = { ...beginRecovery(steady), phase: "rebuildFailed" };
+    const fence = {
+      streamGen: failed.streamGen,
+      batch: failed.batch,
+      attempt: failed.attempt,
+    };
+    expect(applyProbeEvidence(failed, fence)).toBe(failed);
+    expect(applyProbeEvidence(failed, fence).phase).toBe("rebuildFailed");
+  });
+
+  it("fatal is terminal for the live stream and ignored from a stale one", () => {
+    const steady = steadyState();
+    const fatal = applyFatalCallback(steady, { streamGen: steady.streamGen });
+    expect(fatal.phase).toBe("fatal");
+    expect(fatal.pendingRecoveryTxn).toBe(false);
+    expect(canConsume(fatal, { streamGen: fatal.streamGen })).toBe(false);
+
+    const stale = applyFatalCallback(steady, { streamGen: steady.streamGen - 1 });
+    expect(stale).toBe(steady);
+    expect(stale.phase).toBe("steady");
+  });
+
+  it("D-01 discards a probe result from an older attempt", () => {
+    const steady = steadyState();
+    const rebuilding: RecoveryState = { ...beginRecovery(steady), attempt: 2 };
+    const stale = {
+      streamGen: rebuilding.streamGen,
+      batch: rebuilding.batch,
+      attempt: 1,
+    };
+
+    expect(applyProbeEvidence(rebuilding, stale)).toBe(rebuilding);
+    expect(applyProbeEvidence(rebuilding, stale).phase).toBe("rebuilding");
+
+    const current = { ...stale, attempt: 2 };
+    const awaiting = applyProbeEvidence(rebuilding, current);
+    expect(awaiting.phase).toBe("awaitingConfirmation");
+    expect(awaiting.attempt).toBe(2);
+  });
+
+  it("D-04 drops an event from an older stream generation", () => {
+    const steady = steadyState();
+    expect(canConsume(steady, { streamGen: steady.streamGen - 1 })).toBe(false);
+    expect(canConsume(steady, { streamGen: steady.streamGen })).toBe(true);
+  });
+
+  it("D-05 drops a Welcome from an older stream generation", () => {
+    const steady = steadyState();
+    const oldWelcome = welcomeAt(steady.streamGen - 1, {
+      epoch: "epoch-a",
+      resumeAfter: 9n,
+    });
+    const result = applyWelcomeCallback(steady, oldWelcome, {
+      streamGen: steady.streamGen - 1,
+      batch: steady.batch,
+      attempt: steady.attempt,
+    });
+
+    expect(result.action).toBe("dropped");
+    expect(result.state).toBe(steady);
+    expect(result.state.phase).toBe("steady");
+    expect(result.state.observedEpoch).toBe("epoch-b");
+    expect(result.state.streamGen).toBe(steady.streamGen);
+  });
+
+  it("D-05 drops a Welcome from an older transaction on the current stream", () => {
+    const steady = steadyState();
+    const result = applyWelcomeCallback(steady, welcomeAt(steady.streamGen), {
+      streamGen: steady.streamGen,
+      batch: steady.batch - 1,
+      attempt: steady.attempt,
+    });
+
+    expect(result.action).toBe("dropped");
+    expect(result.state).toBe(steady);
+  });
+
+  it("H-15 discards a stale replay report before it can touch integrity", () => {
+    const archivedGaps: readonly GapInterval[] = [
+      { fromSequence: 10n, toSequence: 20n },
+    ];
+    const steady = steadyState({
+      integrityHistory: [
+        { epoch: "epoch-a", gaps: archivedGaps, archivedAtStreamGen: 2 },
+      ],
+    });
+    const newGaps: readonly GapInterval[] = [
+      { fromSequence: 50n, toSequence: 60n },
+    ];
+
+    const staleStream = applyReplayCompleteReport(steady, {
+      epoch: "epoch-a",
+      gaps: newGaps,
+      fence: {
+        streamGen: steady.streamGen - 1,
+        batch: steady.batch,
+        attempt: steady.attempt,
+      },
+    });
+
+    expect(staleStream.status).toBe("stale_fence");
+    expect(staleStream.state).toBe(steady);
+    expect(staleStream.state.integrityHistory).toBe(steady.integrityHistory);
+    expect(staleStream.state.integrity?.kind).toBe("verified");
+
+    const staleBatch = applyReplayCompleteReport(steady, {
+      epoch: "epoch-b",
+      gaps: newGaps,
+      fence: {
+        streamGen: steady.streamGen,
+        batch: steady.batch - 1,
+        attempt: steady.attempt,
+      },
+    });
+
+    expect(staleBatch.status).toBe("stale_fence");
+    expect(staleBatch.state).toBe(steady);
+    expect(staleBatch.state.integrityHistory).toHaveLength(1);
+  });
+
+  it("the first Welcome moves idle to steady and opens consumption", () => {
+    const idle = createRecoveryState();
+    const result = applyWelcomeCallback(idle, welcomeAt(1, { resumeAfter: 0n }), {
+      streamGen: 1,
+      batch: 0,
+      attempt: 0,
+    });
+
+    expect(result.action).toBe("applied");
+    expect(result.accept).toBe(true);
+    expect(result.state.phase).toBe("steady");
+    expect(result.state.streamGen).toBe(1);
+    expect(result.state.observedEpoch).toBe("epoch-b");
+    expect(canConsume(result.state, { streamGen: 1 })).toBe(true);
+  });
+
+  it("a Fresh Welcome commits only after confirmation, then closes at gen plus one", () => {
+    const steady = steadyState();
+    const rebuilding = beginRecovery(steady);
+    const fence = {
+      streamGen: rebuilding.streamGen,
+      batch: rebuilding.batch,
+      attempt: rebuilding.attempt,
+    };
+    const awaiting = applyProbeEvidence(rebuilding, fence);
+    const freshConnecting = confirmRecovery(awaiting, fence);
+    expect(freshConnecting.phase).toBe("freshConnecting");
+
+    const result = applyWelcomeCallback(
+      freshConnecting,
+      welcomeAt(freshConnecting.streamGen, { resumeAfter: 0n }),
+      {
+        streamGen: freshConnecting.streamGen,
+        batch: freshConnecting.batch,
+        attempt: freshConnecting.attempt,
+      },
+    );
+
+    expect(result.action).toBe("committed");
+    expect(result.accept).toBe(true);
+    expect(result.state.phase).toBe("steady");
+    expect(result.state.gen).toBe(steady.gen + 1);
+    expect(canConsume(result.state, { streamGen: result.state.streamGen })).toBe(true);
+  });
+
+  it("S7 ignores an ordinary Welcome while a transaction is rebuilding", () => {
+    const steady = steadyState();
+    const rebuilding = beginRecovery(steady);
+    const result = applyWelcomeCallback(rebuilding, welcomeAt(rebuilding.streamGen), {
+      streamGen: rebuilding.streamGen,
+      batch: rebuilding.batch,
+      attempt: rebuilding.attempt,
+    });
+
+    expect(result.action).toBe("dropped");
+    expect(result.accept).toBe(false);
+    expect(result.state).toBe(rebuilding);
+    expect(result.state.phase).toBe("rebuilding");
+  });
+
+  it("S7 keeps the transport closed to consumption when the application refuses a Welcome", () => {
+    const factory = new SocketFactory();
+    const states: string[] = [];
+    let recovery: RecoveryState = createRecoveryState();
+    const channel = new PushChannel({
+      url: "/ws",
+      socketFactory: factory.factory,
+      pingIntervalMs: 0,
+      readRecoveryState: () => recovery,
+      onStateChange: (next) => states.push(next),
+      onStreamOpen: (fence) => {
+        recovery = { ...recovery, streamGen: fence.streamGen };
+      },
+      onWelcome: (welcome, fence) => {
+        const result = applyWelcomeCallback(recovery, welcome, fence);
+        recovery = result.state;
+        return result.accept;
+      },
+    });
+
+    channel.connect();
+    const socket = factory.latest;
+    socket.open();
+    // A transaction is in progress when the transport reconnects on its own.
+    recovery = { ...recovery, phase: "rebuilding", batch: 1, attempt: 1 };
+    socket.deliver(welcomeFrame({ sequence: 7 }));
+
+    expect(states).not.toContain("open");
+    expect(channel.currentState).not.toBe("open");
+    expect(channel.sequence).toBe(0n);
+    expect(recovery.phase).toBe("rebuilding");
   });
 
   it("C-19 resumes consumption only after the upper layer confirms", () => {
