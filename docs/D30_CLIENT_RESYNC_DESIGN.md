@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 状态 | **设计审查完成；D-30-D 已实施（2026-12-10），C-11…C-26 已执行；D33-F 补齐测试矩阵后仍为 Conditional Pass** |
+| 状态 | **设计审查完成；D-30-D 已实施并正式关闭（PASS / Closed，2026-12-11）；C-11…C-28 已执行并通过，详见 §9.4** |
 | 基线提交 | `65bfe63`（设计复审时）；实施基于 `5be9a89` |
 | 实施提交 | 见 `CHANGELOG.md` 的 D-30-D 条目 |
 | 覆盖范围 | `web/src/api/pushChannel.ts`、`frames.ts`、`hooks/usePlatformConnection.ts`、`App.tsx` 的状态消费面 |
@@ -366,7 +366,7 @@ public resumeConsumption(options?: { appliedThrough?: number }): void;
 
 ---
 
-## 9. 测试矩阵（C-11…C-26 已执行；C-27…C-28 需专用引擎配置未执行）
+## 9. 测试矩阵（C-11…C-28 已执行；C-27…C-28 由专用 live 阶段验证）
 
 新建编号族从 **C-11** 起（C-01…C-09 已占用，C-10 已并入 S-03 且不复用）。层级：`unit` = Vitest + `FakeSocket`/`FakeClock`（`testing.ts:21/73`）；`web-int` = Vitest + 真实调度器与本地 ws 桩；`live` = `live.test.ts` 连真实引擎。
 
@@ -414,7 +414,7 @@ public resumeConsumption(options?: { appliedThrough?: number }): void;
 | C-10 / D-09 / D-02 行为偏差 | ✅ 按冻结设计 v8 §17 修正，并补充状态迁移、integrity 与消费门断言 |
 | C-27 / C-28 | ✅ 已由专用 live 阶段执行，见 §9.2 |
 
-**D-30-D 结论不变：仍为 Conditional Pass。** D33-F 只补齐客户端测试矩阵与 C-26；C-27/C-28 已于 2026-12-10 由真实引擎 live 测试通过（见 §9.2），但 D-30-D 是否转正式通过仍须人工验收，不由本轮自行判定。
+**D-30-D 已正式关闭（PASS / Closed，2026-12-11）。** D33-F 补齐客户端测试矩阵与 C-26；C-27/C-28 已于 2026-12-10 由真实引擎 live 测试通过（见 §9.2）。正式验收记录见 §9.4。
 
 **C-21 与规则的冲突及取舍**：本表原写「epoch 变化 → 触发 `onResynchronisationRequired({reason:"epoch_changed"})`」，但任务书规则 D 要求「保留原有 epoch 变化处理兼容性」。实现按任务书执行：epoch 变化仍走既有路径（丢弃旧位置、把新 epoch 交给上层、连接保持 `open`），**不进入 `resync_required`**，也不覆盖 `sequence = 0`。因此 C-21 的断言改为「`onEpochChange` 恰好 1 次、`sequence === 0n`、状态为 `open`、`onResynchronisationRequired` 零调用」。协议没有细分拒绝原因，客户端也不猜。
 
@@ -423,6 +423,51 @@ public resumeConsumption(options?: { appliedThrough?: number }): void;
 【代码】`testing.ts:224` 的 `goingAwayFrame(sequence, retryAfterMs)` **不接受 `reason`**。要写 C-14/C-24 必须扩展这个工厂（增加第三个参数）。这属于测试设施，不属生产协议。
 
 **实施时已解决**：`goingAwayFrame(sequence, retryAfterMs, reason = CloseReason.SHUTDOWN, message = "server is shutting down")`，默认值保持旧行为，现有调用点未改。
+
+### 9.4 D-30-D 正式验收（2026-12-11）
+
+| 项 | 值 |
+| --- | --- |
+| 阶段 | D-30-D |
+| 最终结论 | **PASS / Closed** |
+| 验收基线 | `b251d780a66f47e35e830a1aff2788f1a7ed655a` |
+| 验收日期 | 2026-12-11 |
+| 验收范围 | C-11…C-28（含 C-27/C-28 真实引擎 live） |
+
+**完成条件**
+
+- C-11…C-28 全部通过；Web Job 与 End-to-end Job 均已覆盖。
+- C-17 修复前记录为 **61 sockets**，修复后为 **1 socket**。
+- C-27 真实引擎 live 验证通过：淘汰后一次 `resync_required`，不再重建 socket。
+- C-28 真实引擎 live 验证通过：范围扩张后一次 `resync_required`，无第三次握手。
+- CI 四个 Job 全部 success。
+- 无剩余真实阻断问题。
+
+**关键 CI 证据**
+
+| 用途 | Commit | CI Run |
+| --- | --- | --- |
+| D-30-D 实现 | `d1be007` | `48353700560` |
+| D33-F 最终修正 | `331c4c8` | `48570403647` |
+| C-27/C-28 真实引擎验证 | `b251d78` | `48582401800` |
+
+`48582401800` 的 Rust、Web、Python、End-to-end 四个 Job 均成功；End-to-end 日志确认 C-27、C-28 两条 live 测试通过。
+
+**C-17 证据限制（保留）**
+
+C-17 修复前 61 sockets、修复后 1 socket 的证据来自提交信息、设计记录和修复前代码路径核对。**未保留独立失败 CI Run 或原始失败日志。** 该限制属于历史证据归档强度问题，不影响本次 PASS 结论，但不得表述为存在独立 CI 失败记录。
+
+**保留技术债（非阻断）**
+
+1. C-27 与恢复桥接中途淘汰不是同一路径。
+2. `journal_capacity < event_buffer` 仅在专用测试配置中产生 warning。
+3. C-27 使用 `GetHealth` 审计 LOG 生成测试事件。
+4. C-28 复用小 journal 测试阶段，但自身不依赖 journal 淘汰。
+5. M3_4 与 D30 文档的部分归属表述及状态摘要滞后。
+
+上述事项不构成 D-30-D 正式关闭的阻断条件。
+
+**状态引用说明**：`docs/D33_CLIENT_RECOVERY_BOUNDARY_DESIGN.md` v8 是 2026-12-10 的冻结设计快照，其中“D-30-D Conditional Pass”等表述为设计当时的历史记录，不作为当前状态来源；D-30-D 的当前状态以本 §9.4 为准。
 
 ---
 
@@ -465,7 +510,7 @@ public resumeConsumption(options?: { appliedThrough?: number }): void;
 | D-30-C | Gap / ReplayComplete / `resync_required` 三条路径统一 | D-30-B、D-13-C | 4 |
 | D-13-C | `Gap` 帧与 `contains_gap` | — | 可与 D-30-D 并行 |
 
-D-30-D 的完成条件：C-11…C-28 全绿，且 C-17 在修复前必须被证明为红。C-27/C-28 已由专用 live 阶段执行；D-30-D 仍待人工验收。
+D-30-D 的完成条件（已于 2026-12-11 满足）：C-11…C-28 全绿，且 C-17 在修复前被证明为红。C-27/C-28 已由专用 live 阶段执行；D-30-D 状态为 **PASS / Closed**，正式验收记录见 §9.4。
 
 ---
 
