@@ -35,6 +35,7 @@ import {
   type IntegrityUpdateResult,
   applyOrdinaryWelcome,
   applyProbeOutcome,
+  type ProbeOutcome,
   beginRecovery,
   canConfirm,
   canConsume,
@@ -93,6 +94,123 @@ export const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
 
 export interface PlatformConnectionOptions {
   readonly probeTimeoutMs?: number;
+}
+
+/**
+ * One unary probe request. The ticket is the request identity: two probes in
+ * the same stream/batch/attempt still have different tickets, so an older one
+ * can never settle the newer one.
+ */
+export interface ProbeTicket {
+  readonly id: number;
+  readonly fence: TransactionFence;
+}
+
+interface ActiveProbe {
+  readonly ticket: ProbeTicket;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly onTimeout: (fence: TransactionFence) => void;
+}
+
+/**
+ * Owns the single in-flight unary probe. Every mutation checks ticket identity
+ * first, so a late success, failure or timeout from a superseded request is a
+ * no-op. It never schedules a retry of its own.
+ */
+export class ProbeRequestGate {
+  private nextId = 0;
+  private active: ActiveProbe | null = null;
+  private disposed = false;
+
+  /** Starts one request, superseding any older one. Null after disposal. */
+  start(
+    fence: TransactionFence,
+    timeoutMs: number,
+    onTimeout: (fence: TransactionFence) => void,
+  ): ProbeTicket | null {
+    this.cancel();
+    if (this.disposed) {
+      return null;
+    }
+    const ticket: ProbeTicket = { id: (this.nextId += 1), fence };
+    const timer = setTimeout(() => {
+      this.expire(ticket);
+    }, timeoutMs);
+    this.active = { ticket, timer, onTimeout };
+    return ticket;
+  }
+
+  /** True only for the one request that may still settle. */
+  isCurrent(ticket: ProbeTicket): boolean {
+    return !this.disposed && this.active !== null && this.active.ticket === ticket;
+  }
+
+  /** The fence of the live request, if any. */
+  currentFence(): TransactionFence | null {
+    return this.disposed || this.active === null ? null : this.active.ticket.fence;
+  }
+
+  /**
+   * Atomically proves the ticket is still current and releases its timer.
+   * Returns the fence to apply, or null when the request is stale.
+   */
+  take(ticket: ProbeTicket): TransactionFence | null {
+    if (!this.isCurrent(ticket)) {
+      return null;
+    }
+    this.clearActive();
+    return ticket.fence;
+  }
+
+  /** Fires a deadline only when it still belongs to the live request. */
+  expire(ticket: ProbeTicket): boolean {
+    if (!this.isCurrent(ticket)) {
+      return false;
+    }
+    const active = this.active;
+    this.clearActive();
+    if (active !== null) {
+      active.onTimeout(ticket.fence);
+    }
+    return true;
+  }
+
+  /** Drops the live request and its timer; a later result is stale. */
+  cancel(): void {
+    this.clearActive();
+  }
+
+  /** Component teardown: no late result may settle or fire a deadline. */
+  dispose(): void {
+    this.disposed = true;
+    this.clearActive();
+  }
+
+  /** React StrictMode runs cleanup and setup again on the same instance. */
+  resume(): void {
+    this.disposed = false;
+  }
+
+  private clearActive(): void {
+    if (this.active !== null) {
+      clearTimeout(this.active.timer);
+      this.active = null;
+    }
+  }
+}
+
+/** Applies a probe result only when its ticket is still the live request. */
+export function applyProbeTicket(
+  gate: ProbeRequestGate,
+  ticket: ProbeTicket,
+  state: RecoveryState,
+  outcome: ProbeOutcome,
+): { readonly state: RecoveryState; readonly settled: boolean } {
+  const fence = gate.take(ticket);
+  if (fence === null) {
+    return { state, settled: false };
+  }
+  return { state: applyProbeOutcome(state, fence, outcome), settled: true };
 }
 
 /** Actions the dashboard can trigger. */
@@ -259,20 +377,28 @@ export function usePlatformConnection(
 
   /** Lets the channel's refusal callback reload without a dependency cycle. */
   const refreshRef = useRef<() => void>(() => {});
+  /** Orders unary refreshes so a stale completion cannot clear a new one's busy. */
+  const refreshSeq = useRef(0);
 
   /** The authoritative recovery snapshot; components never mutate it. */
   const recoveryRef = useRef<RecoveryState>(recovery);
-  /** The fence captured when the in-flight unary probe began. */
-  const probeFence = useRef<TransactionFence | null>(null);
-  /** The pending probe deadline; cleared by any outcome. */
-  const probeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /**
+   * The one live unary probe. Request identity lives in the gate, not in a
+   * shared fence ref: a late result can only settle the ticket it was issued.
+   */
+  const probeGateRef = useRef<ProbeRequestGate | null>(null);
+  if (probeGateRef.current === null) {
+    probeGateRef.current = new ProbeRequestGate();
+  }
+  const probeGate = probeGateRef.current;
 
-  const clearProbeTimer = useCallback(() => {
-    if (probeTimer.current !== null) {
-      clearTimeout(probeTimer.current);
-      probeTimer.current = null;
-    }
-  }, []);
+  // Component teardown invalidates any in-flight request and its deadline.
+  useEffect(() => {
+    probeGate.resume();
+    return () => {
+      probeGate.dispose();
+    };
+  }, [probeGate]);
 
   const publishRecovery = useCallback((next: RecoveryState) => {
     const previous = recoveryRef.current;
@@ -311,29 +437,6 @@ export function usePlatformConnection(
     );
   }, []);
 
-  const armProbeTimeout = useCallback((fence: TransactionFence) => {
-    clearProbeTimer();
-    probeTimer.current = setTimeout(() => {
-      if (
-        probeFence.current === null ||
-        probeFence.current.streamGen !== fence.streamGen ||
-        probeFence.current.batch !== fence.batch ||
-        probeFence.current.attempt !== fence.attempt
-      ) {
-        return;
-      }
-      probeFence.current = null;
-      const next = applyProbeOutcome(recoveryRef.current, fence, "timeout");
-      if (next !== recoveryRef.current) {
-        setRecoveryFailure({
-          kind: "probe_timeout",
-          detail: `the unary probe did not finish within ${probeTimeoutMs} ms`,
-        });
-        publishRecovery(next);
-      }
-    }, probeTimeoutMs);
-  }, [clearProbeTimer, probeTimeoutMs, publishRecovery]);
-
   /**
    * Starts the unary probe only while a rebuild is actually waiting for it.
    * The fence is captured before the request leaves, so a late result from an
@@ -344,18 +447,24 @@ export function usePlatformConnection(
     // Only a live rebuild can turn a probe into evidence. `rebuildFailed` is
     // deliberately excluded: retrying it needs an explicit user action, not a
     // silent probe loop.
-    if (state.phase !== "rebuilding" || probeFence.current !== null) {
+    if (state.phase !== "rebuilding") {
       return;
     }
-    const fence: TransactionFence = {
-      streamGen: state.streamGen,
-      batch: state.batch,
-      attempt: state.attempt,
-    };
-    probeFence.current = fence;
-    armProbeTimeout(fence);
+    const active = probeGate.currentFence();
+    if (active !== null) {
+      if (
+        active.streamGen === state.streamGen &&
+        active.batch === state.batch &&
+        active.attempt === state.attempt
+      ) {
+        return;
+      }
+      // The transaction moved on: the older request may still be in flight,
+      // but it can no longer settle anything.
+      probeGate.cancel();
+    }
     refreshRef.current();
-  }, [armProbeTimeout]);
+  }, [probeGate]);
 
   /**
    * Retries a rebuild whose Fresh attempt was refused. This is only reachable
@@ -377,13 +486,12 @@ export function usePlatformConnection(
     if (next === state) {
       return false;
     }
-    clearProbeTimer();
-    probeFence.current = null;
+    probeGate.cancel();
     setRecoveryFailure(null);
     publishRecovery(next);
     requestProbe();
     return true;
-  }, [clearProbeTimer, publishRecovery, requestProbe]);
+  }, [probeGate, publishRecovery, requestProbe]);
 
   const appendLog = useCallback((entry: TransportLogEntry) => {
     setLog((current) => pushCapped(current, [entry]));
@@ -421,6 +529,11 @@ export function usePlatformConnection(
         const next = { ...recoveryRef.current, streamGen: fence.streamGen };
         if (next.streamGen !== recoveryRef.current.streamGen) {
           publishRecovery(next);
+          // A probe issued on the old stream can never describe the new one.
+          // Replacing it is not a retry loop: it is one probe per generation.
+          if (next.phase === "rebuilding") {
+            requestProbe();
+          }
         }
       },
       onEvent: (event, fence) => {
@@ -532,6 +645,8 @@ export function usePlatformConnection(
         if (next === recoveryRef.current) {
           return;
         }
+        // A fatal ends the transaction; its probe must not fire later.
+        probeGate.cancel();
         publishRecovery(next);
         setError(detail);
       },
@@ -542,22 +657,33 @@ export function usePlatformConnection(
       channel.close();
       channelRef.current = null;
     };
-  }, [appendLog, publishRecovery]);
+  }, [appendLog, probeGate, publishRecovery, requestProbe]);
 
   /** Runs the unary probe set: version, handshake, health. */
   const refresh = useCallback(() => {
     setBusy(true);
     setError(null);
-    // A manual refresh during a rebuild is also a probe, but it captures the
-    // fence now rather than reading one back from the future.
-    if (recoveryRef.current.phase === "rebuilding" && probeFence.current === null) {
+    const seq = (refreshSeq.current += 1);
+    // A probe belongs to the transaction that was current when the request
+    // left. The ticket is captured here and is the only thing its callbacks
+    // may use; `probeGate.currentFence()` is never re-read after an await.
+    let request: ProbeTicket | null = null;
+    if (recoveryRef.current.phase === "rebuilding" && probeGate.currentFence() === null) {
       const fence: TransactionFence = {
         streamGen: recoveryRef.current.streamGen,
         batch: recoveryRef.current.batch,
         attempt: recoveryRef.current.attempt,
       };
-      probeFence.current = fence;
-      armProbeTimeout(fence);
+      request = probeGate.start(fence, probeTimeoutMs, (timedFence) => {
+        const next = applyProbeOutcome(recoveryRef.current, timedFence, "timeout");
+        if (next !== recoveryRef.current) {
+          setRecoveryFailure({
+            kind: "probe_timeout",
+            detail: `the unary probe did not finish within ${probeTimeoutMs} ms`,
+          });
+          publishRecovery(next);
+        }
+      });
     }
     void (async () => {
       try {
@@ -569,19 +695,21 @@ export function usePlatformConnection(
         setServer(version);
         setHandshake(negotiated);
         setHealth(report);
-        const probe = probeFence.current;
-        probeFence.current = null;
-        clearProbeTimer();
-        if (probe !== null) {
-          // A probe is evidence and nothing more. It never confirms, never
-          // advances gen, and never resumes consumption on its own.
-          const next = applyProbeOutcome(recoveryRef.current, probe, "success");
-          if (next !== recoveryRef.current) {
+        if (request !== null) {
+          // A stale ticket proves this response belongs to a request that was
+          // superseded, timed out or cancelled. It may not touch the live one.
+          const result = applyProbeTicket(probeGate, request, recoveryRef.current, "success");
+          if (!result.settled) {
+            return;
+          }
+          if (result.state !== recoveryRef.current) {
+            // A probe is evidence and nothing more. It never confirms, never
+            // advances gen, and never resumes consumption on its own.
             setRecoveryFailure(null);
-            publishRecovery(next);
+            publishRecovery(result.state);
           } else if (
             recoveryRef.current.phase === "rebuilding" &&
-            isCurrentCallback(recoveryRef.current, probe)
+            isCurrentCallback(recoveryRef.current, request.fence)
           ) {
             // The unary probe succeeded but the transaction still lacks one of
             // E1/E3/E4/E5. Re-probing would loop forever, so fail closed and
@@ -591,33 +719,32 @@ export function usePlatformConnection(
               detail:
                 "the rebuild evidence is incomplete for this transaction; nothing is retried automatically",
             });
-            publishRecovery(failRebuildEvidence(recoveryRef.current, probe));
+            publishRecovery(failRebuildEvidence(recoveryRef.current, request.fence));
           }
         }
       } catch (failure) {
-        const probe = probeFence.current;
-        probeFence.current = null;
-        clearProbeTimer();
-        if (probe !== null) {
-          const next = applyProbeOutcome(recoveryRef.current, probe, "failure");
-          if (next !== recoveryRef.current) {
+        if (request !== null) {
+          const result = applyProbeTicket(probeGate, request, recoveryRef.current, "failure");
+          if (!result.settled) {
+            return;
+          }
+          if (result.state !== recoveryRef.current) {
             setRecoveryFailure({
               kind: "probe_failed",
               detail: String(failure),
             });
-            publishRecovery(next);
+            publishRecovery(result.state);
           }
         }
         setError(String(failure));
       } finally {
-        setBusy(false);
+        if (refreshSeq.current === seq) {
+          setBusy(false);
+        }
       }
     })();
-  }, [api, appendLog, armProbeTimeout, clearProbeTimer, publishRecovery, requestProbe]);
+  }, [api, probeGate, probeTimeoutMs, publishRecovery]);
   refreshRef.current = refresh;
-
-  // A pending deadline must not survive the component that owns it.
-  useEffect(() => () => clearProbeTimer(), [clearProbeTimer]);
 
   /** Round-trips a payload, proving request/response and correlation ids. */
   const runEcho = useCallback(() => {
@@ -703,12 +830,11 @@ export function usePlatformConnection(
 
   /** Closes the push channel without tearing down the app. */
   const disconnectPush = useCallback(() => {
-    clearProbeTimer();
-    probeFence.current = null;
+    probeGate.cancel();
     setRecoveryFailure(null);
     publishRecovery(stopRecovery(recoveryRef.current));
     channelRef.current?.close();
-  }, [clearProbeTimer, publishRecovery]);
+  }, [probeGate, publishRecovery]);
 
   /**
    * Called by the application once it has rebuilt its state. This is the only
@@ -735,12 +861,11 @@ export function usePlatformConnection(
       }
       return;
     }
-    clearProbeTimer();
-    probeFence.current = null;
+    probeGate.cancel();
     setRecoveryFailure(null);
     publishRecovery(confirmRecovery(state, fence));
     channel.resumeConsumption();
-  }, [clearProbeTimer, publishRecovery, requestProbe, retryRebuild]);
+  }, [probeGate, publishRecovery, requestProbe, retryRebuild]);
 
   // Only an explicit user retry may leave rebuildFailed; this action adds no
   // retry loop of its own.
