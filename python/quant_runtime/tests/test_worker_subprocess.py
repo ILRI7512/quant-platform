@@ -1,15 +1,15 @@
-"""Real-subprocess tests for the worker's stdin handling.
+"""Real-subprocess tests for the worker runtime contract.
 
-test_worker.py deliberately drives the loop with in-process streams. These two
-tests are the exception: the defect they guard exists only when stdin is a real
-BufferedReader (sys.stdin.buffer), where read(n) waits for n bytes or EOF. An
-in-memory stream cannot reproduce that, so a unit test would pass while the
-supervisor's shutdown hangs.
+test_worker.py deliberately drives the loop with in-process streams. These
+tests are the exception: they cover behavior that only exists against a real
+process -- a real BufferedReader on stdin, a real heartbeat clock, and the
+absence of any socket creation while the worker runs.
 
 They do not exercise supervisor lifecycle (M3.4). They only prove the M3.3
-worker's stdin contract: a short stop line is acted on while stdin is still
-open, and an oversized line does not prevent the following stop from being
-acted on.
+worker contract: a short stop line is acted on while stdin is still open, an
+oversized line does not prevent the following stop from being acted on, the
+configured heartbeat cadence is observable, and normal startup, heartbeat and
+shutdown create no socket.
 """
 
 from __future__ import annotations
@@ -28,6 +28,29 @@ from typing import Any
 _RUNTIME_ROOT = Path(__file__).resolve().parents[1]
 _STOP_LINE = b'{"type":"stop"}\n'
 _OVERSIZED_LINE = b"x" * 8193 + b"\n"
+
+_SOCKET_AUDIT_SITECUSTOMIZE = "\n".join(
+    [
+        "import os",
+        "import sys",
+        "",
+        '_events_path = os.environ.get("WORKER_SOCKET_AUDIT_PATH")',
+        "",
+        "",
+        "if _events_path:",
+        '    with open(_events_path, "w", encoding="ascii") as handle:',
+        '        handle.write("sitecustomize-loaded\\n")',
+        "",
+        "",
+        "    def _record_socket_event(event, args):",
+        '        if event.startswith("socket."):',
+        '            with open(_events_path, "a", encoding="ascii") as handle:',
+        '                handle.write(event + "\\n")',
+        "                handle.flush()",
+        "",
+        "    sys.addaudithook(_record_socket_event)",
+    ]
+)
 
 
 class _WorkerProcess:
@@ -120,12 +143,29 @@ class _WorkerProcess:
                 self.proc.stdout.close()
 
 
-def _start_worker() -> _WorkerProcess:
+def _python_env(
+    extra: dict[str, str] | None = None,
+    prepend_path: Path | None = None,
+) -> dict[str, str]:
     env = os.environ.copy()
     existing = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = str(_RUNTIME_ROOT / "src") + (
-        os.pathsep + existing if existing else ""
-    )
+    parts = [str(_RUNTIME_ROOT / "src")]
+    if prepend_path is not None:
+        parts.insert(0, str(prepend_path))
+    if existing:
+        parts.append(existing)
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    if extra is not None:
+        env.update(extra)
+    return env
+
+
+def _start_worker(
+    interval_ms: int = 100,
+    *,
+    extra_env: dict[str, str] | None = None,
+    prepend_path: Path | None = None,
+) -> _WorkerProcess:
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -133,10 +173,10 @@ def _start_worker() -> _WorkerProcess:
             "quant_runtime",
             "worker",
             "--heartbeat-interval-ms",
-            "100",
+            str(interval_ms),
         ],
         cwd=_RUNTIME_ROOT,
-        env=env,
+        env=_python_env(extra_env, prepend_path),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -186,4 +226,88 @@ def test_stop_after_an_oversized_line_on_a_real_subprocess() -> None:
     # The discarded line must not become a protocol message.
     assert all(
         payload["type"] in {"hello", "heartbeat", "bye"} for payload in payloads
+    )
+
+
+def test_heartbeats_follow_the_configured_interval() -> None:
+    """The sequence check in test_worker.py cannot prove the cadence.
+
+    Read four consecutive beats and time their arrival with time.monotonic().
+    The configured interval is 200 ms; each gap must stay within 0.6x-2x of
+    it. The lower bound rejects a beat that is far too fast (a zero or 50 ms
+    interval), and the upper bound rejects the 1000 ms default or a missing
+    beat, while leaving room for Windows' timer granularity and CI scheduling.
+    """
+    interval_ms = 200
+    with _start_worker(interval_ms=interval_ms) as worker:
+        hello = worker.next_payload()
+        assert hello["type"] == "hello"
+
+        arrivals: list[float] = []
+        seqs: list[int] = []
+        for _ in range(4):
+            beat = worker.next_payload()
+            assert beat["type"] == "heartbeat"
+            seqs.append(beat["seq"])
+            arrivals.append(time.monotonic())
+
+        worker.send(_STOP_LINE)
+        returncode = worker.wait_for_exit()
+        payloads = [hello, *worker.remaining_payloads()]
+
+    assert returncode == 0
+    assert seqs == [1, 2, 3, 4], f"heartbeat sequence was {seqs}"
+    assert payloads[-1]["type"] == "bye"
+
+    intervals = [later - earlier for earlier, later in zip(arrivals, arrivals[1:])]
+    lower = interval_ms / 1000.0 * 0.6
+    upper = interval_ms / 1000.0 * 2.0
+    assert all(lower <= interval <= upper for interval in intervals), (
+        f"configured {interval_ms}ms; observed "
+        f"{[round(interval * 1000, 1) for interval in intervals]}ms"
+    )
+
+
+def test_no_socket_is_created_during_startup_heartbeat_or_stop(tmp_path: Path) -> None:
+    """Run the real entry point under an audit hook that records socket events.
+
+    This is a runtime check, not a source check: it catches an indirect
+    dependency that creates a socket even when worker.py does not import
+    socket directly. The hook records every socket.* audit event, including
+    socket.__new__, so a connection attempt is not required.
+    """
+    site_dir = tmp_path / "site-packages"
+    site_dir.mkdir()
+    (site_dir / "sitecustomize.py").write_text(
+        _SOCKET_AUDIT_SITECUSTOMIZE, encoding="ascii"
+    )
+    events_path = tmp_path / "socket-events.txt"
+    with _start_worker(
+        interval_ms=50,
+        extra_env={"WORKER_SOCKET_AUDIT_PATH": str(events_path)},
+        prepend_path=site_dir,
+    ) as worker:
+        hello = worker.next_payload()
+        assert hello["type"] == "hello"
+
+        beat = worker.next_payload()
+        assert beat["type"] == "heartbeat"
+        assert beat["seq"] >= 1
+
+        worker.send(_STOP_LINE)
+        returncode = worker.wait_for_exit()
+        payloads = [hello, beat, *worker.remaining_payloads()]
+
+    assert returncode == 0
+    assert payloads[-1]["type"] == "bye"
+    events = (
+        events_path.read_text(encoding="ascii").splitlines()
+        if events_path.exists()
+        else []
+    )
+    assert events[:1] == ["sitecustomize-loaded"], (
+        "the audit hook did not run; the socket check would be vacuous"
+    )
+    assert events[1:] == [], (
+        f"socket creation or connection was observed: {events[1:]}"
     )

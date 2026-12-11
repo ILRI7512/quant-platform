@@ -2,7 +2,7 @@
 
 - 版本：1.0
 - 日期：2026-12-08
-- 状态：**标准已定，验收未开始。M3.1 阶段门已交付（§4bis）；M3.2 已通过人工验收（§4ter、§4ter.5）；M3.3 已实现并交付阶段门（§4quater），等待人工验收**
+- 状态：**标准已定，M3 整体验收未完成。M3.1 阶段门已交付（§4bis）；M3.2 已通过人工验收（§4ter、§4ter.5）；M3.3 验收证据核对通过（ACCEPTED，§4quater、§4quater.6），待人工审查确认**
 - 对应计划：`docs/M3_IMPLEMENTATION_PLAN.md`
 - 上位决策：[ADR-0015](adr/0015-worker-supervision.md)（Accepted）
 
@@ -63,7 +63,7 @@ M3 通过需要**同时**满足五个条件。任一不满足即为不通过：
 | P-3 | 超长行被截断并计数，不断流 | 喂入 8 KiB+ 行 | 待验 |
 | P-4 | `heartbeat.at` 不影响活性判定 | 喂入伪造的未来时间戳，仍按到达时间判定 | 待验 |
 | P-5 | 对外 proto 与协议版本未变 | `git diff proto/` 为空；`PROTOCOL_VERSION` 不变 | 待验 |
-| P-6 | D-13 已修复：落后 pump 恢复后不再谎报已同步 | 专门的回归测试 | 待验 |
+| P-6 | D-13 已修复：落后 pump 恢复后不再谎报已同步 | 专门的回归测试 | **通过**（2026-12-11，§4quater.6；`p6_a_real_pump_lag_is_never_reported_as_a_complete_resume`） |
 | P-7 | D-19 有书面结论 | 评审记录（改或不改 + 理由） | 待验 |
 | P-8 | D-21 已接线或已删除 | 配置项被读取，或已移除且文档同步 | 待验 |
 
@@ -480,6 +480,44 @@ buffered its output would never wake a waiter」。两者相反。后果是删�
 - 不声称 worker 连接引擎 —— **那是 M4**。
 - 不声称 Windows `.cmd`/`.bat` 的启动行为已验证 —— **D-27 保持开放至 M3.4**。
 
+### 4quater.6 验收记录（2026-12-11）
+
+| 项 | 值 |
+| --- | --- |
+| 阶段 | M3.3（worker stdio 协议运行时） |
+| 结论 | **通过（ACCEPTED）**；待人工审查确认 |
+| 日期 | 2026-12-11 |
+| 已提交依据 | `83f323f`（stdin 读取修复；已推送并通过 CI） |
+| 本轮证据 | 工作树中的 `python/quant_runtime/tests/test_worker_subprocess.py`（4 项）与 `crates/engine-server/tests/push_channel.rs` 的 P-6 专项（1 项）；截至记录时尚未提交 |
+
+本轮逐项核对 `docs/M3.3_TASK_BRIEF.md` §5.1 的八项要求：
+
+| # | 要求 | 证据 | 结论 |
+| --- | --- | --- | --- |
+| 1 | 首行 hello，字段含 protocol/worker/version/pid | `test_hello_has_the_exact_field_set_from_the_adr`、`test_hello_serialises_to_the_documented_byte_sequence`；真实子进程用例同时校验首行类型与 pid | PASS |
+| 2 | 按配置间隔持续 heartbeat，seq 单调 | `test_heartbeats_follow_the_configured_interval`（200 ms，连续 4 拍，seq 1–4，相邻间隔 0.6x–2x）、`test_heartbeats_are_monotonic_and_precede_the_farewell` | PASS |
+| 3 | stdin 收到 stop 后输出 bye、退出码 0，且不要求关闭 stdin | `test_stop_is_honoured_on_a_real_subprocess_without_closing_stdin`（真实 Popen，stdin 保持打开）、`test_stop_produces_bye_and_a_zero_exit` | PASS |
+| 4 | stdin EOF 后退出码 0，不输出 bye | `test_eof_exits_zero_without_a_bye` | PASS |
+| 5 | 未知行、未知字段、非法 JSON 不崩溃且心跳不断 | `test_unparseable_input_does_not_stop_the_heartbeat`（garbage/blank/unknown-type/array/invalid-utf8）、`test_stop_is_accepted_in_every_shape_the_supervisor_may_send`（含 with-unknown-field） | PASS |
+| 6 | 协议线纯 ASCII | `test_every_line_is_pure_ascii`、`test_every_line_ends_with_a_bare_newline`；golden 字节序列用例固定编码 | PASS |
+| 7 | 不 import grpc、不打开 socket | `test_the_worker_module_does_not_import_grpc`、`test_the_package_does_not_load_grpc_on_import`；`test_no_socket_is_created_during_startup_heartbeat_or_stop` 在真实子进程中用 `sys.addaudithook` 记录 `socket.*` 事件并断言为空。**边界**：这是 Python 运行时的审计证据，不是 OS 级沙箱证明；源码检索未见 `socket` 或网络库导入，worker 运行路径只依赖标准库与 `quant_runtime.protocol` | PASS |
+| 8 | 超长行安全丢弃，进程不崩溃、读线程不退出，其后 stop 仍生效 | `test_stop_after_an_oversized_line_on_a_real_subprocess`（真实 Popen，8193 字节后 stop 仍生效，说明读线程仍在运行）；`test_a_line_one_byte_over_the_bound_is_discarded` 等边界用例 | PASS |
+
+P-6 / D-13 专项：`p6_a_real_pump_lag_is_never_reported_as_a_complete_resume`（`crates/engine-server/tests/push_channel.rs:1848`，辅助函数 `:129`）。测试在 current-thread runtime 上先发布 1 条基线事件，再同步发布 3000 条（事件总线容量 1024），使 pump 真实发生 `Lagged`；随后从 journal 的 `replay_after` 中找到真实 `Gap`（非手工注入），断言其序号晚于客户端恢复位置。客户端以 `baseline` 和同 epoch 恢复并声明 `gap-frames` 能力，断言 `Welcome.history_complete=true`、`resync_required=false`；`recover_bounded` 后断言 `ReplayComplete.contains_gap=true`、重放帧中包含该 `Gap`、`through >= gap.sequence`、`replayed == before.len()`。这证明落后 pump 的恢复窗口不会被报告为完整同步。
+
+现场门禁（2026-12-11）：
+
+| 命令 | 结果 |
+| --- | --- |
+| `python -m pytest tests -q`（`python/quant_runtime`） | **115 passed, 10 skipped**（125 collected；M3.3 四个文件 68 项，即 26+25+13+4；既有 57 项保留，即 47 passed + 10 skipped） |
+| `cargo test --workspace` | **363 passed, 0 failed**；其中 `push_channel` 44 passed |
+| `cargo fmt --all -- --check` | 干净 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 零告警 |
+| `git diff --check` | 退出码 0 |
+| 稳定性复跑 | 真实子进程 4 项连续 5 次通过（1.40–1.42 s）；P-6 专项连续 5 次通过（0.07–0.10 s） |
+
+**能力边界。** 本节只完成 M3.3 阶段门与 P-6；不声称 supervisor 能拉起 worker、不声称心跳被超时判定、不声称 worker 连接引擎，也不声称 Windows `.cmd`/`.bat` 启动已验证（D-27 仍开放）。这些分别属于 M3.4、M3.5、M4。M3.4 未启动、未授权；§2 其余条目仍按 M3 整体验收口径处理。
+
 ---
 
 ## 5. 验收结论（M3 完成后填写）
@@ -497,7 +535,7 @@ buffered its output would never wake a waiter」。两者相反。后果是删�
 | --- | --- | --- |
 | D-09 | `crates/worker-supervisor` 交付，F-1…F-10 全绿 | 待关 |
 | D-20 | `WorkerSupervisor` 成为 `HealthProbe` 的第二个实现，H-1…H-6 全绿 | 待关 |
-| D-13 | P-6 通过，且在任何 worker 真正运行之前完成 | 待关 |
+| D-13 | P-6 通过，且在任何 worker 真正运行之前完成 | **已关闭**（2026-12-11，§4quater.6） |
 | D-19 | P-7 有书面结论 | 待关 |
 | D-21 | P-8 完成 | 待关 |
 | D-23 | 要么修好，要么在 `TECHNICAL_DEBT.md` 显式记为接受的风险 | 待关 |

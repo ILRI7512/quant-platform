@@ -121,6 +121,48 @@ async fn handshake_resuming_with_scope(
     .await
 }
 
+/// Resumes a connection that also declares the `gap-frames` capability.
+///
+/// A client that wants the server to replay a recorded `Gap` must negotiate
+/// the capability first; the scope it sends is the one it was granted before
+/// the disconnect, which is what makes `history_complete` meaningful.
+async fn handshake_resuming_with_features(
+    socket: &mut Socket,
+    subscribe: Vec<pb_events::Channel>,
+    resume_after: u64,
+    epoch: &str,
+    features: Vec<&str>,
+) -> pb_events::Welcome {
+    let resume_scope = subscribe.iter().map(|c| *c as i32).collect();
+    send(
+        socket,
+        pb_events::ClientMessage {
+            request_id: "hello-resume-features".to_owned(),
+            body: Some(pb_events::client_message::Body::Hello(pb_events::Hello {
+                protocol: Some(pb_common::ProtocolVersion { major: 1, minor: 0 }),
+                client: "integration-test/1.0".to_owned(),
+                subscribe: subscribe.iter().map(|c| *c as i32).collect(),
+                resume_after,
+                epoch: epoch.to_owned(),
+                features: Some(pb_events::Features {
+                    supported: features.into_iter().map(str::to_owned).collect(),
+                }),
+                resume_scope,
+            })),
+        },
+    )
+    .await;
+
+    match next_binary(socket)
+        .await
+        .expect("a Welcome is required")
+        .body
+    {
+        Some(pb_events::server_message::Body::Welcome(welcome)) => welcome,
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+}
+
 /// Same as [`handshake_resuming_with_scope`], but the scope is raw wire values.
 ///
 /// Needed to send a channel this server does not know: a newer client may name
@@ -1791,6 +1833,106 @@ async fn g05_an_evicted_gap_makes_a_fresh_history_incomplete() {
     );
     // Dropping the socket is enough: G-05 is about what the Welcome admits,
     // not about how a session that will never reach zero is later reclaimed.
+}
+
+/// P-6 / D-13: a real pump lag must not be reported to a resuming client as
+/// a complete history.
+///
+/// The current-thread runtime is the load generator: while this test publishes
+/// more events than the bus retains, the pump cannot run and necessarily sees
+/// `Lagged`. The journal therefore records a real `Gap`, not an injected one.
+/// A client resuming at the pre-lag position must either be told to resync or
+/// receive that Gap before a terminator that admits the hole; a clean
+/// completion would be the original D-13 false-sync.
+#[tokio::test(flavor = "current_thread")]
+async fn p6_a_real_pump_lag_is_never_reported_as_a_complete_resume() {
+    let mut config =
+        Config::from_toml_str(include_str!("../../../config/test.toml")).expect("test config");
+    // Keep the baseline and the post-lag suffix in the ring: the client must
+    // encounter the Gap, not an eviction that would mask it with a resync.
+    config.websocket.journal_capacity = 4096;
+    let engine = TestEngine::start_with(config).await;
+    let journal = engine.journal_handle();
+
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "before-pump-lag");
+    wait_for_journal_at_least(&journal, 1).await;
+    let baseline = journal.last_sequence();
+    let epoch = journal.epoch();
+
+    // No await in this loop: on a current-thread runtime the pump cannot drain
+    // the bus, so publishing more than `BUS_CAPACITY` events forces a real
+    // `Lagged` rather than a unit-test call to `record_gap`.
+    for index in 0..3_000 {
+        engine.app.events().log(
+            &context(),
+            "info",
+            "integration-test",
+            &format!("pump-lag-{index}"),
+        );
+    }
+
+    let mut gap = None;
+    for _ in 0..500 {
+        if let quant_engine_server::ws::Replay::Messages { messages, .. } =
+            journal.replay_after(0, &epoch, |_| true)
+        {
+            if let Some(message) = messages.iter().find(|message| {
+                matches!(message.body, Some(pb_events::server_message::Body::Gap(_)))
+            }) {
+                gap = Some(message.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let gap = gap.expect("a real Lagged must journal a Gap");
+    assert!(
+        gap.sequence > baseline,
+        "the Gap must occupy a position after the client's last applied frame"
+    );
+
+    let mut socket = connect(&engine).await;
+    let welcome = handshake_resuming_with_features(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        baseline,
+        &epoch,
+        vec!["gap-frames"],
+    )
+    .await;
+
+    // The window is retained in this scenario (4096 slots for ~1,025 frames),
+    // so the server must take the replay path and expose the Gap. A resync
+    // here would make the test vacuous: it would no longer prove that a
+    // resuming client sees the hole before any successful terminator.
+    assert!(
+        welcome.history_complete && !welcome.resync_required,
+        "this scenario must exercise the retained-window replay path"
+    );
+
+    let (complete, before) = recover_bounded(&mut socket, 4096).await;
+    assert!(
+        complete.contains_gap,
+        "P-6: a replay across a real pump lag must not report a clean window"
+    );
+    assert!(
+        before
+            .iter()
+            .any(|message| matches!(message.body, Some(pb_events::server_message::Body::Gap(_)))),
+        "the Gap itself must be replayed before the terminator"
+    );
+    assert!(
+        complete.through >= gap.sequence,
+        "the terminator must cover the Gap position"
+    );
+    assert_eq!(
+        complete.replayed,
+        before.len() as u64,
+        "the count must describe the frames actually written"
+    );
 }
 
 /// G-06: a session that lags the fan-out ends; it must not invent a Gap.
