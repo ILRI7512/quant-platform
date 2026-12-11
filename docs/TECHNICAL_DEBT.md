@@ -307,13 +307,13 @@ B-3（D-13-B）的剩余两项验收已关闭。本节只记录证据与由此�
 
 | 项 | 证据 | 结果 |
 | --- | --- | --- |
-| G-07 | `a_lagged_receiver_during_the_bridge_is_detected_before_the_terminator`（LB-03）与 `a_bridge_under_continuous_writes_terminates`（BR-01），`crates/engine-server/tests/push_channel.rs` | ✅ 桥接期真实 `Lagged` 不产生 `ReplayComplete`，只 `GoingAway(SubscriberOverflow)`；持续写入下 `through` 固定为桥接快照水位，桥接帧不丢不重 |
+| G-07 | `a_lagged_receiver_during_the_bridge_is_detected_before_the_terminator`（LB-03）与 `a_bridge_terminates_while_a_continuous_publisher_is_running`（BR-01，独立 Tokio 持续发布器；原 `a_bridge_under_continuous_writes_terminates` 保留为有界辅助），`crates/engine-server/tests/push_channel.rs` | ✅ 桥接期真实 `Lagged` 不产生 `ReplayComplete`，只 `GoingAway(SubscriberOverflow)`；持续写入下 `through` 固定为桥接快照水位，桥接帧不丢不重，实时帧从 `through+1` 起稠密接续 |
 | RB-08 | 复用 `d37_a_replayed_gap_makes_the_terminator_report_an_incomplete_window`；六条断言逐项映射见 `docs/D13_B_TEST_MATRIX.md` §7.1 | ✅ 真实 Gap 入 Journal/入回放，`contains_gap=true` 与前置 Gap 帧一致；未新建等价测试 |
 | D-37 | 上述 RB-08 用例即 D-37 的守门测试 | 保持 closed，不重复计债 |
-| 测试设施 | `RecoveryGate`（`crates/engine-server/src/ws/session.rs`）：`SessionConfig` 默认 `None`，无配置/环境入口；未 `arm()` 为空操作 | 仅测试路径注入，生产默认行为不变 |
+| 测试设施 | `RecoveryGate`（`crates/engine-server/src/ws/session.rs`）：`SessionConfig` 默认 `None`，无配置/环境入口；未 `arm()` 为空操作。`snapshot` 只记录桥接快照水位，供测试对账，不参与任何会话决策 | 仅测试路径注入，生产默认行为不变 |
 
-**门禁**：`cargo test -p quant-engine-server --test push_channel` 42 passed；
-`cargo test --workspace` 361 passed；Python 111 passed + 10 skipped；Web 256 passed + 28 skipped；
+**门禁**：`cargo test -p quant-engine-server --test push_channel` 43 passed；
+`cargo test --workspace` 362 passed；Python 111 passed + 10 skipped；Web 256 passed + 28 skipped；
 `pwsh -File scripts/integration.ps1` 全阶段通过；CI 四 Job 见对应提交记录。
 
 本轮未发现新的 P0/P1 代码债。新增一条测试设施债：

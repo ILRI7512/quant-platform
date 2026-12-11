@@ -59,7 +59,7 @@
 | 设计期发现（v3） | ①`through` 取值定案为 **N2**（桥接快照水位），`through=N1` 会使桥接帧全部 `> through`、R-01 无法去重；②`replayed = initial + bridge`，只计 `send()` 返回 `Ok`；③**订阅必须推迟到初始重放之后**（现 `session.rs:106` 订阅早于 `read_hello`，重放期间零轮询必然积满环）；④新增协议前提 `Hello.resume_scope`（字段 6，`features` 让位到 7），用于解决"订阅范围变化后仍推进全局水位"的不安全假设；⑤`ReplayComplete` 语义定为"恢复事务成功"，失败路径**不发**终止帧（推翻 v1 的"总是发送"）；⑥v2 的前置 I-8 由「订阅后置 + 阶段 4 溢出探针 + 终止帧仅成功路径」取代 |
 | 设计期发现（v3.1） | ①**N1 与初始重放不同源**：`last_sequence()` 与 `replay_after()` 各自 `lock()`，两次锁之间可 `push()` → 禁止该拼装，改为单锁 `replay_snapshot()`（设计 §2.5，前置 P-6）；②**N2 与桥接内容不同源**：同理，`bridge_snapshot()` 必须单锁返回 `{through, frames, complete}`；③**Fresh + 淘汰的 N1 定义错误**：v3 写 `N1 = first_available-1`，会让桥接区间把初始重放已发的消息再发一遍，改为 `N1 = 快照末号`；④**文档内部订阅顺序冲突**：§6.1 要求后移、§6.2 却写"保留现状"，v3.1 全文统一；⑤测试矩阵统计笔误（`I` 类 38 → 42），v3.1 改为脚本机械重算并附可执行校验 |
 | 新增前置（v3.1） | **P-6 `SharedJournal::replay_snapshot()` / `bridge_snapshot()`**：单锁返回水位+判定+消息；临界区内禁止 `send()`/`await`/`try_recv()`。v3 的"调用方可自行采样 `last_sequence()`"已作废——该路径必然产生竞态 |
-| 状态 | ✅ **已关闭（2026-12-11）**：服务端契约（`replay_snapshot()` / `bridge_snapshot()` 单锁、订阅后置、桥接补发、R-01 过滤、`ReplayComplete`、`resume_scope`、`first_available_sequence`、`history_complete`）此前已落地；本轮补齐 G-07（LB-03/BR-01，确定性 `RecoveryGate` 注入）并核对 RB-08（复用 D-37 真实 socket 用例）。`cargo test -p quant-engine-server --test push_channel` 42 passed；工作区 361 passed；Python 111 passed + 10 skipped；Web 256 passed + 28 skipped；集成全阶段通过。`contains_gap=true` 的生产路径由 B-4 提供。 |
+| 状态 | ✅ **已关闭（2026-12-11）**：服务端契约（`replay_snapshot()` / `bridge_snapshot()` 单锁、订阅后置、桥接补发、R-01 过滤、`ReplayComplete`、`resume_scope`、`first_available_sequence`、`history_complete`）此前已落地；本轮补齐 G-07（LB-03，以及 BR-01 的独立 Tokio 持续发布用例，确定性 `RecoveryGate` 注入）并核对 RB-08（复用 D-37 真实 socket 用例）。`cargo test -p quant-engine-server --test push_channel` 43 passed；工作区 362 passed；Python 111 passed + 10 skipped；Web 256 passed + 28 skipped；集成全阶段通过。`contains_gap=true` 的生产路径由 B-4 提供。 |
 | 阻断修复（v3.2） | ①`ReplayOutcome::Unavailable` 不再进入成功恢复流程：`handshake()` 返回 `HandshakeOutcome::Resynchronise`，`run()` 只发 `GoingAway(ResyncRequired)`，不订阅、不桥接、不发 `ReplayComplete`；②`resume_scope` 改为**集合覆盖**判定（`declared_scope` / `scope_proves_coverage`）：空集或含未知枚举一律不可读，`G ⊆ P` 才算覆盖，Fresh 豁免。新增 10 项 Rust 集成用例；旧客户端行为约定同步写入 `JOURNAL_GAP_PROTOCOL.md` §7.2 与 `CHANGELOG.md` |
 
 **B-3 的依赖与阻塞**：
@@ -208,7 +208,7 @@ D-13-B 的服务端契约已实现并测到边界，下表六项为 2026-12-09 �
 
 | 项 | 原始要求 | 实际证据 | 结果 |
 | --- | --- | --- | --- |
-| G-07 | 重放期间广播溢出/接收端 `Lagged` 时，服务端不得错误宣告恢复成功；落为矩阵 LB-03 / BR-01 | 新增 `a_lagged_receiver_during_the_bridge_is_detected_before_the_terminator`、`a_bridge_under_continuous_writes_terminates`（`crates/engine-server/tests/push_channel.rs`） | ✅ |
+| G-07 | 重放期间广播溢出/接收端 `Lagged` 时，服务端不得错误宣告恢复成功；落为矩阵 LB-03 / BR-01 | 新增 `a_lagged_receiver_during_the_bridge_is_detected_before_the_terminator`、`a_bridge_terminates_while_a_continuous_publisher_is_running`（`crates/engine-server/tests/push_channel.rs`；原 `a_bridge_under_continuous_writes_terminates` 保留为有界辅助） | ✅ |
 | RB-08 | 真实 Gap 路径下 `ReplayComplete.contains_gap` 与回放内容一致 | 复用 D-37 用例 `d37_a_replayed_gap_makes_the_terminator_report_an_incomplete_window`；逐条映射见矩阵 §7.1 | ✅ 不重复计测试 |
 
 **G-07 的确定性触发**：新增测试专用 `RecoveryGate`（`crates/engine-server/src/ws/session.rs`），
@@ -219,12 +219,17 @@ D-13-B 的服务端契约已实现并测到边界，下表六项为 2026-12-09 �
 
 - LB-03：`event_buffer=1`，桥接帧写出前发布 3 条真实事件；断言无 `ReplayComplete`，
   仅 `GoingAway(SubscriberOverflow)` 且 message 含 `during recovery`。
-- BR-01：`event_buffer=16`，桥接前后持续发布；断言 `through == 快照水位`、
-  `replayed == 实际写出数`、桥接帧序号严格递增且落在 `(resume_after, snapshot]`，
-  终止帧后的两条实时帧恰为 `snapshot+1`/`snapshot+2`。
+- BR-01：`event_buffer=64`；独立 Tokio 发布器在第二次握手前启动，20 ms 间隔持续
+  发布真实事件（最多 512 条，每个事件等 Journal 前进），两个暂停点各再前进 3 条，
+  读到 8 条实时帧后以原子信号停止并排空到最终序号。断言 `through == gate.snapshot()`、
+  `replayed == 实际写出数`、桥接帧严格递增且落在 `(resume_after, through]` 并含
+  `> bridge_base` 的持续发布帧、实时帧从 `through+1` 起稠密，最终帧数恰为
+  `final_sequence - through`。原 `a_bridge_under_continuous_writes_terminates` 保留，
+  但其“前后各两条”不足以单独满足矩阵的持续发布要求。
 
-**结果**：`cargo test -p quant-engine-server --test push_channel` 42 passed, 0 failed
-（原 40 项 + 本轮 2 项）；工作区 361 passed；其余门禁结果见 §4.3 对应提交与 CI。
+**结果**：`cargo test -p quant-engine-server --test push_channel` 43 passed, 0 failed
+（B-3 收尾时 42 项 + 本轮新增持续发布 1 项）；工作区 362 passed；其余门禁结果见
+§4.3 对应提交与 CI。
 矩阵其余 50 项本轮未重新执行，仍按设计清单处理。
 
 ---

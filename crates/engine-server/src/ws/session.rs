@@ -74,6 +74,7 @@ impl SessionEnd {
 pub struct RecoveryGate {
     armed: AtomicBool,
     stage: AtomicU8,
+    snapshot: AtomicU64,
     reached: tokio::sync::Notify,
     proceed: tokio::sync::Notify,
 }
@@ -87,7 +88,26 @@ impl RecoveryGate {
     /// Arms the gate. A gate that was never armed is a no-op, so a test can
     /// connect an ordinary client before the connection under test.
     pub fn arm(&self) {
+        self.snapshot.store(0, Ordering::SeqCst);
         self.armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Records the bridge watermark of an armed recovery.
+    ///
+    /// This is observation only: the session's decisions never read it. It lets
+    /// a test compare the `ReplayComplete.through` it received with the exact
+    /// snapshot the server took, even while a publisher keeps writing between
+    /// the snapshot and the test observing the stage.
+    pub fn record_snapshot(&self, through: u64) {
+        if self.armed.load(Ordering::SeqCst) {
+            self.snapshot.store(through, Ordering::SeqCst);
+        }
+    }
+
+    /// Bridge watermark recorded by [`Self::record_snapshot`].
+    #[must_use]
+    pub fn snapshot(&self) -> u64 {
+        self.snapshot.load(Ordering::SeqCst)
     }
 
     async fn pause(&self, stage: u8) {
@@ -231,6 +251,10 @@ pub async fn run(
     // copying the frames under one lock is what keeps the two halves of the
     // recovery from overlapping or leaving a hole between them.
     let bridge = journal.bridge_snapshot(handshake.through, keep);
+    // Test-only observation of the exact snapshot, before any bridge write.
+    if let Some(gate) = &config.recovery_gate {
+        gate.record_snapshot(bridge.through);
+    }
     if !bridge.complete {
         // Do not send a success frame: the client would advance past an
         // interval it will never receive.

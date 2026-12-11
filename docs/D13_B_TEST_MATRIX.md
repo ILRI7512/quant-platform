@@ -103,7 +103,7 @@
 
 | 编号 | 测试名 | 层 | 前置 | 操作 | 预期 | 状态 | 依赖 | 设施 |
 |---|---|---|---|---|---|---|---|---|
-| BR-01 | `a_bridge_under_continuous_writes_terminates` | I | 桥接期间持续发布（不停） | 恢复 | 在有限步内进入实时阶段；`through` 取桥接快照值 | impl | D13B | 持续发布 |
+| BR-01 | `a_bridge_terminates_while_a_continuous_publisher_is_running`（原 `a_bridge_under_continuous_writes_terminates` 见 §7） | I | 桥接期间持续发布（不停） | 恢复 | 在有限步内进入实时阶段；`through` 取桥接快照值 | impl | D13B | 持续发布 |
 | BR-02 | `the_bridge_is_bounded_by_the_journal_capacity` | P | 任意发布速率 | 统计桥接投递帧数 | `bridge_written <= journal_capacity` | impl | D13B | 属性测试 |
 | BR-03 | `an_eviction_during_the_bridge_sends_no_terminator` | I | 桥接快照后 `(N1, N2]` 被淘汰 | 恢复 | 失败，不发终止帧 | impl | D13B | 小环容量 |
 | BR-04 | `a_frame_held_by_the_probe_is_sent_after_the_terminator` | I | 阶段 4 探针取到一帧 `> through` | 恢复 | 该帧在终止帧**之后**按序投递，不丢不重 | impl | D13B | 发布节流 |
@@ -271,7 +271,7 @@ status {'now': 3, 'impl': 45, 'blk-C': 1, 'blk-30': 4} 53
 |---|---|---|---|
 | RB-08 | `d37_a_replayed_gap_makes_the_terminator_report_an_incomplete_window` | `crates/engine-server/tests/push_channel.rs` | ✅ 复用 D-37，不重复计测试 |
 | LB-03 | `a_lagged_receiver_during_the_bridge_is_detected_before_the_terminator` | 同上 | ✅ 本轮新增 |
-| BR-01 | `a_bridge_under_continuous_writes_terminates` | 同上 | ✅ 本轮新增 |
+| BR-01 | `a_bridge_terminates_while_a_continuous_publisher_is_running`（原 `a_bridge_under_continuous_writes_terminates` 保留为有界辅助用例） | 同上 | ✅ 本轮新增持续发布用例 |
 
 ### 7.1 RB-08 与 D-37 的逐条映射
 
@@ -298,17 +298,24 @@ D-37 用例逐条覆盖如下，因此不另写第二份等价测试：
   向真实 Journal 发布 3 条事件并等待 Journal 前进，再放行。断言客户端**没有**
   收到 `ReplayComplete`，只收到 `GoingAway(SubscriberOverflow)`，且 message 含
   `during recovery`。
-- **BR-01**：`event_buffer = 16`；在桥接前后各持续发布真实事件。断言
-  `through == 桥接快照水位`、`replayed == 实际写出的桥接帧数`、所有桥接帧序号严格
-  递增且落在 `(resume_after, snapshot]`，终止帧之后两条实时帧恰好是
-  `snapshot+1`、`snapshot+2`，不丢不重。
+- **BR-01**：新增用例 `a_bridge_terminates_while_a_continuous_publisher_is_running`，
+  `event_buffer = 64`。独立 Tokio 发布器在第二次握手前启动，以 20 ms 间隔持续发布
+  真实 log 事件，最多 512 条；每个事件等待 Journal 前进后才发布下一条，测试用原子
+  停止信号收尾，不靠随机 sleep。两个阶段各在暂停点等待 Journal 再前进 3 条，随后
+  读取 8 条实时帧；停止发布器后一直读到 `final_sequence`。断言：发布器在快照阶段
+  仍在运行、`through == gate.snapshot()`、`replayed == 实际写出数`、桥接帧严格递增
+  且落在 `(resume_after, through]`、桥接帧中包含 `> bridge_base` 的持续发布帧、
+  终止帧后的实时帧从 `through+1` 起稠密无缺，且最终恰好收到
+  `final_sequence - through` 条。原 `a_bridge_under_continuous_writes_terminates`
+  只发布快照前后各两条，已不足以单独满足矩阵的“持续发布（不停）”，保留为回归
+  辅助，不删除、不弱化。
 
 ### 7.3 本轮执行结果
 
 | 层级 | 命令 | 结果 |
 |---|---|---|
-| Rust（目标套件） | `cargo test -p quant-engine-server --test push_channel` | 42 passed, 0 failed |
-| Rust（工作区） | `cargo test --workspace` | 361 passed, 0 failed |
+| Rust（目标套件） | `cargo test -p quant-engine-server --test push_channel` | 43 passed, 0 failed |
+| Rust（工作区） | `cargo test --workspace` | 362 passed, 0 failed |
 | Python | `python -m pytest tests -q`（`python/quant_runtime`） | 111 passed, 10 skipped |
 | Web | `npm run typecheck` / `npm run lint` / `npm test` / `npm run build` | 通过；256 passed, 28 skipped |
 | 集成 | `pwsh -File scripts/integration.ps1` | All integration stages passed |

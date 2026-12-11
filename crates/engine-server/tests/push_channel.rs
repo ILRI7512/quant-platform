@@ -11,15 +11,19 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use common::TestEngine;
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
 use quant_engine::config::Config;
+use quant_engine_api::EngineApp;
 use quant_engine_api::RequestContext;
 use quant_proto::v1::common as pb_common;
 use quant_proto::v1::events as pb_events;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -1067,8 +1071,20 @@ async fn two_subscribers_do_not_duplicate_one_event_in_the_journal() {
 async fn recover(
     socket: &mut Socket,
 ) -> (pb_events::ReplayComplete, Vec<pb_events::ServerMessage>) {
+    recover_bounded(socket, 32).await
+}
+
+/// Like [`recover`], but allows a larger pre-terminator window.
+///
+/// A test that runs a continuous publisher across the bridge can have more
+/// than 32 genuinely bridged frames; the fixed limit in `recover` is a guard
+/// against a non-terminating recovery, not a protocol maximum.
+async fn recover_bounded(
+    socket: &mut Socket,
+    limit: usize,
+) -> (pb_events::ReplayComplete, Vec<pb_events::ServerMessage>) {
     let mut before = Vec::new();
-    for _ in 0..32 {
+    for _ in 0..limit {
         let frame = next_binary(socket).await.expect("recovery must terminate");
         if let Some(pb_events::server_message::Body::ReplayComplete(complete)) = &frame.body {
             return (*complete, before);
@@ -2131,4 +2147,238 @@ async fn a_bridge_under_continuous_writes_terminates() {
             "each live frame must arrive once and in order after the terminator"
         );
     }
+}
+
+/// Load generator for BR-01: one Tokio task that keeps publishing real log
+/// events until the test signals it to stop.
+///
+/// The publisher is not a batch: it starts before the resumed handshake and
+/// runs across the bridge snapshot, the bridge writes and the live phase. Each
+/// event is waited on at the journal before the next one, so the test knows
+/// exactly how many sequences it caused and can drain to the final one.
+const CONTINUOUS_PUBLISH_INTERVAL: Duration = Duration::from_millis(20);
+const CONTINUOUS_PUBLISH_MAX_EVENTS: u64 = 512;
+
+struct ContinuousPublisher {
+    stop: Arc<AtomicBool>,
+    published: Arc<AtomicU64>,
+    handle: JoinHandle<()>,
+}
+
+impl ContinuousPublisher {
+    fn start(app: EngineApp, journal: quant_engine_server::ws::SharedJournal) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let published = Arc::new(AtomicU64::new(0));
+        let task_stop = Arc::clone(&stop);
+        let task_published = Arc::clone(&published);
+        let handle = tokio::spawn(async move {
+            let mut index = 0u64;
+            while index < CONTINUOUS_PUBLISH_MAX_EVENTS && !task_stop.load(Ordering::SeqCst) {
+                let before = journal.last_sequence();
+                app.events().log(
+                    &context(),
+                    "info",
+                    "integration-test",
+                    &format!("continuous-{index}"),
+                );
+                task_published.fetch_add(1, Ordering::SeqCst);
+                wait_for_journal_at_least(&journal, before + 1).await;
+                index += 1;
+                if index < CONTINUOUS_PUBLISH_MAX_EVENTS && !task_stop.load(Ordering::SeqCst) {
+                    tokio::time::sleep(CONTINUOUS_PUBLISH_INTERVAL).await;
+                }
+            }
+        });
+        Self {
+            stop,
+            published,
+            handle,
+        }
+    }
+
+    fn published(&self) -> u64 {
+        self.published.load(Ordering::SeqCst)
+    }
+
+    fn is_running(&self) -> bool {
+        !self.stop.load(Ordering::SeqCst)
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    async fn finish(self) -> u64 {
+        let published = self.published.load(Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(10), self.handle)
+            .await
+            .expect("the continuous publisher must stop within 10s")
+            .expect("the continuous publisher must not panic");
+        published
+    }
+}
+
+/// BR-01: a publisher that runs continuously across the bridge must still end
+/// in a finite, exact recovery.
+///
+/// Unlike the bounded two-by-two test above, this one starts an independent
+/// Tokio task before the resumed handshake and never pauses it at a batch
+/// boundary. The test only synchronizes on real journal watermarks and the
+/// recovery gate, then stops the task with an atomic signal once live frames
+/// have been observed. The assertions cover the bridge snapshot, the bridge
+/// frame interval, the live continuation and the exact final sequence count.
+#[tokio::test]
+async fn a_bridge_terminates_while_a_continuous_publisher_is_running() {
+    // 64 is small enough that a runaway bridge would overflow, and large enough
+    // for the 20 ms publisher to keep the phase gates short. It is not enlarged
+    // to hide an unbounded backlog.
+    let mut config =
+        Config::from_toml_str(include_str!("../../../config/test.toml")).expect("test config");
+    config.websocket.event_buffer = 64;
+    let gate = Arc::new(quant_engine_server::ws::session::RecoveryGate::default());
+    let engine = TestEngine::start_with_recovery_gate(config, Arc::clone(&gate)).await;
+    let journal = engine.journal_handle();
+
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "seed-1");
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "seed-2");
+    wait_for_journal_at_least(&journal, 2).await;
+
+    let mut first = connect(&engine).await;
+    let welcome = handshake(&mut first, vec![pb_events::Channel::Log]).await;
+    let (first_complete, _) = recover(&mut first).await;
+    let resume_after = first_complete.through;
+    drop(first);
+    gate.arm();
+
+    let publisher = ContinuousPublisher::start(engine.app.clone(), journal.clone());
+
+    let mut socket = connect(&engine).await;
+    let resumed = handshake_resuming_with_scope(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        resume_after,
+        &welcome.epoch,
+        vec![pb_events::Channel::Log],
+    )
+    .await;
+    assert!(
+        !resumed.resync_required,
+        "the retained position must be recoverable"
+    );
+
+    gate.wait_for(quant_engine_server::ws::session::RecoveryGate::BEFORE_BRIDGE_SNAPSHOT)
+        .await;
+    let bridge_base = journal.last_sequence();
+    let published_at_bridge_gate = publisher.published();
+    wait_for_journal_at_least(&journal, bridge_base + 3).await;
+    assert!(
+        publisher.published() > published_at_bridge_gate,
+        "the publisher must keep writing while the bridge snapshot is held"
+    );
+    gate.release();
+
+    gate.wait_for(quant_engine_server::ws::session::RecoveryGate::AFTER_BRIDGE_SNAPSHOT)
+        .await;
+    let through = gate.snapshot();
+    assert!(
+        through > 0,
+        "the bridge must have a real snapshot watermark"
+    );
+    assert!(
+        publisher.is_running(),
+        "the publisher must still be running when the bridge snapshot is taken"
+    );
+    let published_at_snapshot_gate = publisher.published();
+    let sequence_at_snapshot_gate = journal.last_sequence();
+    wait_for_journal_at_least(&journal, sequence_at_snapshot_gate + 3).await;
+    assert!(
+        publisher.published() > published_at_snapshot_gate,
+        "the publisher must keep writing after the snapshot and before release"
+    );
+    gate.release();
+
+    let (complete, before) = recover_bounded(&mut socket, 128).await;
+    assert!(!complete.contains_gap, "this window has no holes");
+    assert_eq!(
+        complete.through, through,
+        "the terminator must name the exact bridge snapshot watermark"
+    );
+    assert_eq!(
+        complete.replayed,
+        before.len() as u64,
+        "the count must describe the frames actually written"
+    );
+
+    let mut bridged = Vec::new();
+    for frame in &before {
+        assert!(
+            frame.sequence > resume_after && frame.sequence <= through,
+            "every bridged frame must lie inside (resume_after, through]"
+        );
+        bridged.push(frame.sequence);
+    }
+    assert!(
+        bridged.windows(2).all(|pair| pair[0] < pair[1]),
+        "the bridge must not duplicate or reorder frames: {bridged:?}"
+    );
+    assert!(
+        bridged.iter().any(|sequence| *sequence > bridge_base),
+        "the bridge must contain frames written by the continuous publisher \
+         after the before-snapshot gate, not only the initial replay"
+    );
+
+    // Read enough live frames to prove the session reached the live phase under
+    // load, then stop the publisher and drain exactly to its final sequence.
+    let mut live = Vec::new();
+    while live.len() < 8 {
+        let frame = next_binary(&mut socket)
+            .await
+            .expect("live frames above the bridge must follow the terminator");
+        let expected = through + 1 + live.len() as u64;
+        assert_eq!(
+            frame.sequence, expected,
+            "each live frame must arrive once and in order after the terminator"
+        );
+        live.push(frame.sequence);
+    }
+    let published_at_live = publisher.published();
+    assert!(
+        published_at_live > published_at_snapshot_gate,
+        "the publisher must still be producing when live frames arrive"
+    );
+
+    publisher.stop();
+    let published = publisher.finish().await;
+    let final_sequence = journal.last_sequence();
+    assert!(
+        final_sequence >= through + live.len() as u64,
+        "the publisher must have caused at least the observed live frames"
+    );
+    assert!(
+        published >= 8,
+        "the continuous publisher must publish a non-trivial stream, got {published}"
+    );
+
+    while (live.len() as u64) < final_sequence - through {
+        let frame = next_binary(&mut socket)
+            .await
+            .expect("every journalled live frame must reach the client");
+        let expected = through + 1 + live.len() as u64;
+        assert_eq!(
+            frame.sequence, expected,
+            "the live phase must be dense through the final published sequence"
+        );
+        live.push(frame.sequence);
+    }
+    assert_eq!(
+        live.len() as u64,
+        final_sequence - through,
+        "the client must receive exactly the live frames the publisher caused"
+    );
 }
