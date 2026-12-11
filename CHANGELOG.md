@@ -7,6 +7,37 @@
 
 ---
 
+## [Unreleased] — B-4（D-13-C / D-13-D / D-13-E：Gap、能力协商、控制帧谓词）
+
+### 新增
+
+- **`Gap` 帧**（`ServerMessage` oneof `13`）
+  `{ after_sequence: uint64 = 1, lost_count: uint64 = 2 }`。pump 在事件总线 `Lagged`
+  时写入并广播；`sequence` 为正号（占据 Journal 位置），`after_sequence` 是丢失区间前
+  最后一个已记录帧，`lost_count` 是自该锚点起累计丢失的事件数。Gap 不受频道订阅过滤
+  影响；它不是控制帧，不推进客户端业务水位。
+- **`Features` 消息**（`quant.v1.events.Features`，`repeated string supported = 1`）。
+- **`Hello.features`（字段 `7`） / `Welcome.features`（字段 `8`）**
+  客户端声明能力，服务端在 `Welcome` 回显双方支持的集合。当前唯一能力为 `gap-frames`。
+
+### 变更
+
+- 声明了 `Hello.features` 但缺少 `gap-frames` 的连接在握手阶段被
+  `GoingAway(PROTOCOL_ERROR, retry_after_ms=0)` 拒绝：不写 `Welcome`、不重放、不产生
+  业务副作用。
+- 未声明 `features` 的旧客户端仍可连接；一旦需要发送 `Gap`（重放或实时），服务端发送
+  `GoingAway(PROTOCOL_ERROR, retry_after_ms=0)` 并关闭，**不发送**该 `Gap`，也不发送
+  `ReplayComplete`。
+- `ReplayComplete.contains_gap` 不再硬编码 `false`，按本次重放是否实际包含 `Gap` 置位。
+- 服务端新增单一 `classify_body` 控制帧谓词，供回放过滤、实时过滤与频道映射共用；
+  WebSocket 与 gRPC 共享同一分类（gRPC 不承载 `ServerMessage`，新增 oneof 变体会在编译期
+  强制补分类）。
+
+**兼容提醒**：旧服务端 `Welcome.features` 为空时，新客户端把流标为 `unverified`（K-01）；
+按能力门语义，旧服务端不会发送 Gap。
+
+---
+
 ## [Unreleased] — D-13 / D-13-B（Journal 恢复边界）
 
 ### 新增
@@ -95,7 +126,7 @@
 
 ### 未包含
 
-- `Gap` 帧（`oneof 13` 保留）与 `contains_gap = true` 的生产路径：**未实现**，属 D-13-C。
-- 客户端三水位：**未实现**，属 D-30。
+- ~~`Gap` 帧（`oneof 13` 保留）与 `contains_gap = true` 的生产路径~~：已于 2026-12-11 随 B-4 落地（见上节）。
+- ~~客户端三水位~~：已于 2026-12-11 随 B-5 落地。
 - ~~Web 客户端重同步闭环~~：已在 D-30-D 完成（见「已修复」），余 C-26…C-28 见 D-33。
-- 实时阶段总线溢出（`Lagged`）的可观测化：**未实现**，仍只写 `warn!` 日志。
+- ~~实时阶段总线溢出（`Lagged`）的可观测化~~：已于 2026-12-11 随 B-4 落地，`Lagged` 写入正号 `Gap`。

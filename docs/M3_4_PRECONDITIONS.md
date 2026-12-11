@@ -9,13 +9,13 @@
 
 ## 0. 结论
 
-**当前仍不可开工。** 有 **2 项 BLOCKER 未满足**（B-4 / B-6），其中 D-13-B 的服务端部分已于 2026-12-09 落地（B-3 为 🟡，未 ✅）；B-10（D-30-D）与 B-5（D-30-A）均已正式关闭。
+**当前仍不可开工。** 有 **1 项 BLOCKER 未满足**（B-6），其中 D-13-B 的服务端部分已于 2026-12-09 落地（B-3 为 🟡，未 ✅）；B-10（D-30-D）、B-5（D-30-A）与 B-4（D-13-C/D/E）均已正式关闭。
 
 > **B-10（本次新增 BLOCKER）已关闭**：D-13-B 让服务端学会拒绝不可证明的恢复，Web 客户端
 > 曾把"被拒绝"当成网络抖动，形成恒定 1 次/秒的无限重握手（债号 **D-32**，S1/P0）。
 > 设计见 [`D30_CLIENT_RESYNC_DESIGN.md`](D30_CLIENT_RESYNC_DESIGN.md)；实现与正式验收记录见该文档 §9.2/§9.4（PASS / Closed，2026-12-11）。
 >
-> **B-5（D-30-A）已关闭**：客户端把 `received` 与 `applied` 分离，只推进连续成功应用前缀，恢复位置取 `max(applied, retentionFloor)`；2026-12-11 实施并通过本地门禁与 CI。B-4、B-6 仍为 BLOCKER。
+> **B-5（D-30-A）已关闭**：客户端把 `received` 与 `applied` 分离，只推进连续成功应用前缀，恢复位置取 `max(applied, retentionFloor)`；2026-12-11 实施并通过本地门禁与 CI。B-4 已于 2026-12-11 关闭；B-6 仍为 BLOCKER。
 
 | 类别 | 数量 |
 | --- | --- |
@@ -59,7 +59,7 @@
 | 设计期发现（v3） | ①`through` 取值定案为 **N2**（桥接快照水位），`through=N1` 会使桥接帧全部 `> through`、R-01 无法去重；②`replayed = initial + bridge`，只计 `send()` 返回 `Ok`；③**订阅必须推迟到初始重放之后**（现 `session.rs:106` 订阅早于 `read_hello`，重放期间零轮询必然积满环）；④新增协议前提 `Hello.resume_scope`（字段 6，`features` 让位到 7），用于解决"订阅范围变化后仍推进全局水位"的不安全假设；⑤`ReplayComplete` 语义定为"恢复事务成功"，失败路径**不发**终止帧（推翻 v1 的"总是发送"）；⑥v2 的前置 I-8 由「订阅后置 + 阶段 4 溢出探针 + 终止帧仅成功路径」取代 |
 | 设计期发现（v3.1） | ①**N1 与初始重放不同源**：`last_sequence()` 与 `replay_after()` 各自 `lock()`，两次锁之间可 `push()` → 禁止该拼装，改为单锁 `replay_snapshot()`（设计 §2.5，前置 P-6）；②**N2 与桥接内容不同源**：同理，`bridge_snapshot()` 必须单锁返回 `{through, frames, complete}`；③**Fresh + 淘汰的 N1 定义错误**：v3 写 `N1 = first_available-1`，会让桥接区间把初始重放已发的消息再发一遍，改为 `N1 = 快照末号`；④**文档内部订阅顺序冲突**：§6.1 要求后移、§6.2 却写"保留现状"，v3.1 全文统一；⑤测试矩阵统计笔误（`I` 类 38 → 42），v3.1 改为脚本机械重算并附可执行校验 |
 | 新增前置（v3.1） | **P-6 `SharedJournal::replay_snapshot()` / `bridge_snapshot()`**：单锁返回水位+判定+消息；临界区内禁止 `send()`/`await`/`try_recv()`。v3 的"调用方可自行采样 `last_sequence()`"已作废——该路径必然产生竞态 |
-| 状态 | 🟡 **服务端契约已实现**（2026-12-09，D-13-B 实施轮）：`replay_snapshot()` / `bridge_snapshot()` 单锁、订阅后置、桥接补发、R-01 过滤、`ReplayComplete`、`resume_scope`、`first_available_sequence`、`history_complete` 全部落地，Rust 341 项 / Python 111 项 / Web 49 项（离线）+ 24 项（live）/ 端到端全绿。**仍未 ✅**：`contains_gap=true` 无生产路径（阻塞于 B-4）、G-07 的负载级乱序验证未做、`RB-08` 未执行。 |
+| 状态 | 🟡 **服务端契约已实现**（2026-12-09，D-13-B 实施轮）：`replay_snapshot()` / `bridge_snapshot()` 单锁、订阅后置、桥接补发、R-01 过滤、`ReplayComplete`、`resume_scope`、`first_available_sequence`、`history_complete` 全部落地，Rust 341 项 / Python 111 项 / Web 49 项（离线）+ 24 项（live）/ 端到端全绿。**仍未 ✅**：G-07 的负载级乱序验证未做、`RB-08` 未执行；`contains_gap=true` 的生产路径已由 B-4 提供。 |
 | 阻断修复（v3.2） | ①`ReplayOutcome::Unavailable` 不再进入成功恢复流程：`handshake()` 返回 `HandshakeOutcome::Resynchronise`，`run()` 只发 `GoingAway(ResyncRequired)`，不订阅、不桥接、不发 `ReplayComplete`；②`resume_scope` 改为**集合覆盖**判定（`declared_scope` / `scope_proves_coverage`）：空集或含未知枚举一律不可读，`G ⊆ P` 才算覆盖，Fresh 豁免。新增 10 项 Rust 集成用例；旧客户端行为约定同步写入 `JOURNAL_GAP_PROTOCOL.md` §7.2 与 `CHANGELOG.md` |
 
 **B-3 的依赖与阻塞**：
@@ -71,7 +71,7 @@
 | R-01 裁决 | **已裁定并实施**（过滤点：`bus.recv()` 的 `Ok(message)` 分支、`message_in()` 之前；`sequence==0` 豁免；`Lagged` 不受过滤影响） |
 | 结构改造（已实施） | 「订阅后置 + 单次 Journal 桥接」：`frames.subscribe()` 已从 `run()` 开头移到初始重放成功之后，`Handshake` 交出 `granted/through/initial_written`；两次快照各自单锁。**未引入 ADR-0017**——未改变 ADR-0016 的任何决定 |
 | 测试设施缺口 | 确定性触发 `Lagged` 需可注入的容量/发送延迟钩子；`TestEngine::start_with(Config)` 可设小 `event_buffer`，但无法稳定拉长重放窗口。矩阵中 23 条需新建设施（v3.1 重算） |
-| 被 B-3 阻塞 | B-4（`Gap` 需要 `contains_gap` 与 `through` 边界）、B-6（客户端三水位需要去重上界） |
+| 被 B-3 阻塞 | B-6（客户端三水位需要去重上界）；B-4 已于 2026-12-11 独立实现 |
 
 ### B-4 · D-13-C / D-13-D / D-13-E：Gap 写入、能力协商、控制帧谓词
 
@@ -79,7 +79,7 @@
 | --- | --- |
 | 内容 | pump `Lagged` 分支写 Gap；Gap 无条件放行；`Hello/Welcome.features`；`is_control` 统一两条路径 |
 | 验收 | G-01…G-06、K-01…K-02 全绿；未声明能力的连接收到 `GoingAway(PROTOCOL_ERROR)` 且**不写** Gap |
-| 状态 | ❌ 未实现 |
+| 状态 | ✅ **已实现**（2026-12-11，B-4）。pump `Lagged` 写入正号 `Gap`（锚点 + 累计丢失），Gap 绕过频道订阅过滤；`Hello.features` / `Welcome.features` 协商 `gap-frames`，已协商但缺能力者在握手前 `GoingAway(PROTOCOL_ERROR, retry=0)`，旧客户端在首个 Gap 前 fail-closed；`protocol.rs` 的单一 `classify_body` 供回放过滤、实时过滤与频道映射共用，控制帧不推进水位。G-01…G-06、K-01…K-02 全绿；Rust `push_channel` 39 passed、真实 pump Lagged 单测通过；Web 234 passed + 28 skipped；CI Run `48710358822` 四 Job 全绿。B-6 仍为 BLOCKER，M3.4 仍不可开工。 |
 
 ### B-5 · D-30-A：位置只在应用成功后推进（J-5）
 
@@ -130,7 +130,7 @@
 B-1 (ADR Accepted) ✅
    │
    ├── B-2 (D-13-A) ✅ ──┬── B-3 (D-13-B) 🟡 ──┐
-   │                     ├── B-4 (C/D/E)  ❌ ──┤
+   │                     ├── B-4 (C/D/E)  ✅ ──┤
    │                     │                     ├── B-6 (D-30-B/C) ── M3.4
    │                     └─────────────────────┤
    │                                           │
@@ -205,11 +205,11 @@ D-13-B 的服务端契约已实现并测到边界，但**只覆盖下表六项**
 
 ## 5. 本清单不声称的事
 
-- ~~**不声称任何代码已实现或已修复。** B-2…B-6 全部是 ❌。~~ **已过期**：B-2 ✅、B-3 🟡（服务端契约落地，G-07/RB-08 未做）、B-5 ✅（D-30-A，2026-12-11）、B-6 ❌、B-4 ❌。
+- ~~**不声称任何代码已实现或已修复。** B-2…B-6 全部是 ❌。~~ **已过期**：B-2 ✅、B-3 🟡（服务端契约落地，G-07/RB-08 未做）、B-4 ✅（D-13-C/D/E，2026-12-11）、B-5 ✅（D-30-A，2026-12-11）、B-6 ❌。
 - **不声称 §4 的 53 项测试存在。** 除 S-01…S-05（D-13-A）与本轮新增的 4 项 D-13-B 集成用例、1 项并发用例、2 项 hub 快照用例之外，其余仍只有设计条目。
 - ~~**不声称 B-1 让 D-13 前进了一步。**~~ 已过期：B-1 后经 B-2、B-3 两轮实施，D-13 的服务端部分已落地。
 - **不声称竞态 B 已复现。** 它是从代码推导的 `suspected`，需要负载测试。
-- **不声称 D-13 / D-30 可以关闭。** 两者均为 `open`：D-13 的 `Gap`（D-13-C）与客户端消费侧（D-30）未做。
+- **不声称 D-13 / D-30 可以关闭。** 两者均为 `open`：D-13 的客户端消费侧（D-30）未做（`Gap`/D-13-C 已由 B-4 落地）。
 
 ---
 
