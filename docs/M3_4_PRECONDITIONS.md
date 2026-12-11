@@ -79,7 +79,7 @@
 | --- | --- |
 | 内容 | pump `Lagged` 分支写 Gap；Gap 无条件放行；`Hello/Welcome.features`；`is_control` 统一两条路径 |
 | 验收 | G-01…G-06、K-01…K-02 全绿；未声明能力的连接收到 `GoingAway(PROTOCOL_ERROR)` 且**不写** Gap |
-| 状态 | ✅ **已实现**（2026-12-11）。三水位、连续前缀、有界 pending（默认 1024）、单飞代际 drain、Fresh `retentionFloor`、控制帧不推进均已落地；新增 5 组 D-30-A 测试（连续前缀/恢复位置/消费与积压/异步代际/控制帧）。Web 228 passed + 28 skipped；CI Run `48698393058` 四 Job 全绿。B-4/B-6 仍为 BLOCKER，M3.4 仍不可开工。 |
+| 状态 | ❌ 未实现 |
 
 ### B-5 · D-30-A：位置只在应用成功后推进（J-5）
 
@@ -97,7 +97,7 @@
 | --- | --- |
 | 内容 | `Stream` / `Application` / `Transport` 三维状态；`mustResync` 统一契约；`Gap`、`ReplayComplete`、`resync_required` 三条路径同一恢复契约 |
 | 验收 | C-02…C-04、F-07…F-10 全绿；`resync_required` 与 `Gap` 不得出现两套语义 |
-| 状态 | ✅ **已实现**（2026-12-11）。三水位、连续前缀、有界 pending（默认 1024）、单飞代际 drain、Fresh `retentionFloor`、控制帧不推进均已落地；新增 5 组 D-30-A 测试（连续前缀/恢复位置/消费与积压/异步代际/控制帧）。Web 228 passed + 28 skipped；CI Run `48698393058` 四 Job 全绿。B-4/B-6 仍为 BLOCKER，M3.4 仍不可开工。 |
+| 状态 | ❌ 未实现 |
 
 ### B-10 · D-30-D / D-32：Web 客户端重同步闭环（本轮新增 BLOCKER）
 
