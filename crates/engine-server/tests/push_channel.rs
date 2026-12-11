@@ -1698,6 +1698,37 @@ async fn g02_a_gap_reaches_a_client_subscribed_only_to_logs() {
     }
 }
 
+/// D-37: a replay window that contains a Gap must say so. The terminator is
+/// the client's only evidence that the replayed window is complete, so a hole
+/// inside it cannot be reported as `contains_gap = false`.
+#[tokio::test]
+async fn d37_a_replayed_gap_makes_the_terminator_report_an_incomplete_window() {
+    let engine = TestEngine::start().await;
+    // Journalled before any subscriber exists: the client must encounter it in
+    // the replay, not on the live bus.
+    engine.journal_handle().push_gap(None, 0, 2);
+
+    let mut socket = connect(&engine).await;
+    handshake_with_features(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        vec!["gap-frames"],
+    )
+    .await;
+
+    let (complete, before) = recover(&mut socket).await;
+    assert!(
+        complete.contains_gap,
+        "a Gap inside the replayed window must be reported"
+    );
+    assert!(
+        before
+            .iter()
+            .any(|frame| matches!(frame.body, Some(pb_events::server_message::Body::Gap(_)))),
+        "the Gap itself must be replayed before the terminator"
+    );
+}
+
 /// G-05: a Gap that has already been evicted is still missing history.
 ///
 /// A fresh client starts at zero, so the ring's retained window cannot explain

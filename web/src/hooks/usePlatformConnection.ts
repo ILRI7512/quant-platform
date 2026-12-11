@@ -31,12 +31,12 @@ import type {
 } from "../models";
 import {
   applyGapReport,
+  applyHistoryComplete,
   applyInitialWelcome,
   type IntegrityUpdateResult,
   applyOrdinaryWelcome,
   applyProbeOutcome,
   type ProbeOutcome,
-  beginRecovery,
   canConfirm,
   canConsume,
   canProbe,
@@ -49,9 +49,12 @@ import {
   guardIntegrityBinding,
   isCurrentCallback,
   isFreshFrame,
+  requestResync,
   retryRecovery,
   stopRecovery,
 } from "../state/recoveryController";
+import { enqueuePendingGaps, type PendingGapBatch } from "../state/pendingGapQueue";
+import { projectDimensions, type ConnectionDimensions } from "../state/recoveryDimensions";
 
 /** Everything the dashboard renders. */
 export interface ConnectionView {
@@ -71,6 +74,8 @@ export interface ConnectionView {
   readonly historyIncomplete: boolean;
   /** The authoritative recovery snapshot; components only render it. */
   readonly recovery: RecoveryState;
+  /** B-6: stream, application and transport as three separate facts. */
+  readonly dimensions: ConnectionDimensions;
   /** Whether the human confirmation action is currently legal. */
   readonly canConfirmRecovery: boolean;
   /** Why the last rebuild attempt failed; never part of the phase decision. */
@@ -516,9 +521,7 @@ export function usePlatformConnection(
    * signal that says the stream is not continuous. The queue is tiny and bounded
    * because a server emits one Gap per pump lag, not per lost event.
    */
-  const pendingGaps = useRef<
-    { readonly streamGen: number; readonly gaps: readonly GapInterval[] }[]
-  >([]);
+  const pendingGaps = useRef<PendingGapBatch | null>(null);
 
   // Build the push channel once; it supervises itself from then on.
   useEffect(() => {
@@ -541,6 +544,10 @@ export function usePlatformConnection(
         // user action after a reconnect is not rejected as stale.
         const next = { ...recoveryRef.current, streamGen: fence.streamGen };
         if (next.streamGen !== recoveryRef.current.streamGen) {
+          // D-35: a hole recorded against the previous generation cannot be
+          // attributed to this one. A hole on the new socket arrives after
+          // this point and is recorded against the new generation.
+          pendingGaps.current = null;
           publishRecovery(next);
           // A probe issued on the old stream can never describe the new one.
           // Replacing it is not a retry loop: it is one probe per generation.
@@ -585,10 +592,17 @@ export function usePlatformConnection(
         };
         const state = recoveryRef.current;
         if (state.phase !== "steady" || state.observedEpoch === null) {
-          if (pendingGaps.current.length >= 32) {
-            pendingGaps.current.shift();
+          const previous = pendingGaps.current;
+          const queued = enqueuePendingGaps(previous, fence.streamGen, [interval]);
+          pendingGaps.current = queued.batch;
+          if (queued.collapsed && previous?.collapsed !== true) {
+            appendLog({
+              at: new Date(),
+              level: "warn",
+              source: "websocket",
+              message: "pending Gap evidence exceeded its interval bound; widened to one conservative interval instead of dropping any",
+            });
           }
-          pendingGaps.current.push({ streamGen: fence.streamGen, gaps: [interval] });
           return;
         }
         const result = applyGapReport(state, {
@@ -596,13 +610,24 @@ export function usePlatformConnection(
           gaps: [interval],
           fence,
         });
-        if (result.status === "applied") {
-          publishRecovery(result.state);
-        } else if (result.status !== "unchanged") {
-          if (pendingGaps.current.length >= 32) {
-            pendingGaps.current.shift();
-          }
-          pendingGaps.current.push({ streamGen: fence.streamGen, gaps: [interval] });
+        const recorded = result.status === "applied" ? result.state : state;
+        // B-6 / D-34: a Gap is never a business event. Record the evidence and
+        // leave steady through the one mustResync entry; the channel's applied
+        // prefix now stops before the hole, and every later event is refused by
+        // canConsume until a confirmed Fresh rebuild has completed.
+        const next = requestResync(recorded, fence, "gap");
+        if (next !== state) {
+          publishRecovery(next);
+          appendLog({
+            at: new Date(),
+            level: "warn",
+            source: "websocket",
+            message: "stream gap proved a missing interval; a resync is required before business consumption",
+          });
+          requestProbe();
+        } else if (result.status !== "unchanged" && result.status !== "stale_fence") {
+          const queued = enqueuePendingGaps(pendingGaps.current, fence.streamGen, [interval]);
+          pendingGaps.current = queued.batch;
         }
       },
       onWelcome: (welcome: WelcomeObservation, fence: TransactionFence) => {
@@ -652,24 +677,31 @@ export function usePlatformConnection(
         if (!isFreshFrame(state, fence) || state.observedEpoch === null) {
           return;
         }
-        // H-15: the integrity gate runs before any normalization. The real
-        // ReplayComplete frame carries no intervals yet, so production passes
-        // an empty set; the gate itself is the same one H-15 exercises.
-        const result = applyReplayCompleteReport(state, {
-          epoch: state.observedEpoch,
-          gaps: [],
-          fence,
-        });
-        if (result.status === "applied") {
-          publishRecovery(result.state);
-        }
-        if (info.containsGap) {
+        // B-6 / D-37: the replay terminator is evidence about the window, not
+        // an authorisation. A window that contains a Gap or that starts after
+        // an evicted prefix proves the stream is incomplete; it must leave
+        // steady through the same mustResync entry as a Gap frame. `through`
+        // and `replayed` describe server writes, never business applications.
+        const incomplete = channelRef.current?.currentStreamState === "incomplete";
+        if (info.containsGap || incomplete) {
+          const next = requestResync(state, fence, "replay_complete_incomplete");
+          if (next !== state) {
+            publishRecovery(next);
+            requestProbe();
+          }
           appendLog({
             at: new Date(),
             level: "warn",
             source: "websocket",
-            message: "replay window reported a gap without interval detail; integrity left unchanged",
+            message: `replay window is incomplete (contains_gap=${String(info.containsGap)}); a resync is required`,
           });
+          return;
+        }
+        // H-13: only now may a gap-free, complete history upgrade an unproven
+        // record to verified. It changes evidence, not the consumption phase.
+        const result = applyHistoryComplete(state, state.observedEpoch, true, fence);
+        if (result.status === "applied") {
+          publishRecovery(result.state);
         }
       },
       onResynchronisationRequired: (request, fence) => {
@@ -684,9 +716,14 @@ export function usePlatformConnection(
           return;
         }
         // Nothing derived from the old stream survives: the application rebuilds
-        // from scratch. A steady controller starts one new transaction; one
-        // already rebuilding keeps its current transaction.
-        const next = state.phase === "steady" ? beginRecovery(state) : state;
+        // from scratch. A steady controller starts one new transaction through
+        // the identical mustResync entry; one already rebuilding keeps its
+        // current transaction rather than opening a competing one.
+        const next = requestResync(
+          state,
+          { streamGen: fence.streamGen, batch: state.batch, attempt: state.attempt },
+          "server_resync_required",
+        );
         publishRecovery(next);
         setPushEvents([]);
         setFrames([]);
@@ -754,32 +791,39 @@ export function usePlatformConnection(
       return;
     }
     const queued = pendingGaps.current;
-    if (queued.length === 0) {
+    if (queued === null || queued.gaps.length === 0) {
       return;
     }
-    pendingGaps.current = [];
-    let next = recovery;
-    for (const item of queued) {
-      if (item.streamGen !== recovery.streamGen) {
-        continue;
-      }
-      const result = applyGapReport(next, {
-        epoch: recovery.observedEpoch,
-        gaps: item.gaps,
-        fence: {
-          streamGen: recovery.streamGen,
-          batch: recovery.batch,
-          attempt: recovery.attempt,
-        },
-      });
-      if (result.status === "applied") {
-        next = result.state;
-      }
+    pendingGaps.current = null;
+    if (queued.streamGen !== recovery.streamGen) {
+      return;
     }
+    const fence: TransactionFence = {
+      streamGen: recovery.streamGen,
+      batch: recovery.batch,
+      attempt: recovery.attempt,
+    };
+    const result = applyGapReport(recovery, {
+      epoch: recovery.observedEpoch,
+      gaps: queued.gaps,
+      fence,
+    });
+    const recorded = result.status === "applied" ? result.state : recovery;
+    // A queued hole is still a hole: reaching steady does not make it safe to
+    // consume across it. D-35 keeps the evidence, and this entry makes the
+    // same mustResync decision an in-band Gap would have made.
+    const next = requestResync(recorded, fence, "queued_gap");
     if (next !== recovery) {
       publishRecovery(next);
+      appendLog({
+        at: new Date(),
+        level: "warn",
+        source: "websocket",
+        message: "a previously observed stream gap still requires a resync",
+      });
+      requestProbe();
     }
-  }, [recovery, publishRecovery]);
+  }, [recovery, publishRecovery, requestProbe, appendLog]);
 
   /** Runs the unary probe set: version, handshake, health. */
   const refresh = useCallback(() => {
@@ -1005,6 +1049,15 @@ export function usePlatformConnection(
       attempt: recovery.attempt,
     });
 
+  // B-6: the three facts are projected separately. Transport connectivity and
+  // stream completeness are inputs, never a substitute for application
+  // readiness, which only a completed confirmation can produce.
+  const dimensions: ConnectionDimensions = projectDimensions(
+    recovery,
+    pushState,
+    channelRef.current?.currentStreamState ?? "unverified",
+  );
+
   const view: ConnectionView = {
     server,
     handshake,
@@ -1019,6 +1072,7 @@ export function usePlatformConnection(
     resyncRequired,
     historyIncomplete,
     recovery,
+    dimensions,
     canConfirmRecovery,
     recoveryFailure,
     epochChange,

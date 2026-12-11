@@ -654,7 +654,11 @@ export function applyOrdinaryWelcome(
   };
 
   if (welcome.resyncRequired) {
-    const rebuilding = enterRebuilding(advanced, welcome.streamGen, epoch.epoch, state.batch + 1);
+    const rebuilding = requestResync(
+      advanced,
+      { streamGen: welcome.streamGen, batch: state.batch, attempt: state.attempt },
+      "welcome_resync_required",
+    );
     // E-07/G-1..G-4: the Welcome that refuses the requested position carries
     // both bounds, so the eviction gap is decided here, inside the same
     // transition that leaves steady. It is never inferred from the business
@@ -1168,6 +1172,30 @@ export function beginRecovery(state: RecoveryState): RecoveryState {
     return state;
   }
   return enterRebuilding(state, state.streamGen, epoch, state.batch + 1);
+}
+
+/**
+ * B-6: the single mustResync decision.
+ *
+ * Gap, ReplayComplete, Welcome.resync_required and a server GoingAway all call
+ * this one primitive. It starts a new transaction only from a steady snapshot
+ * whose callback still belongs to the current stream/batch/attempt; every
+ * other phase is already closed to business consumption, so it is left alone
+ * rather than starting a second, competing transaction. It never confirms a
+ * Fresh attempt, never advances a watermark and never opens consumption.
+ */
+export function requestResync(
+  state: RecoveryState,
+  fence: TransactionFence,
+  _reason: string,
+): RecoveryState {
+  if (state.phase !== "steady" || !isCurrentCallback(state, fence)) {
+    return state;
+  }
+  if (state.observedEpoch === null) {
+    return state;
+  }
+  return enterRebuilding(state, state.streamGen, state.observedEpoch, state.batch + 1);
 }
 
 /**

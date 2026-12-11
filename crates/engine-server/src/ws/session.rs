@@ -563,8 +563,13 @@ async fn handshake(
     let granted = channels::normalize(&requested);
 
     let epoch = journal.epoch();
+    // B-4 made a Gap protocol evidence rather than a channel-scoped business
+    // event. That must hold during replay too: filtering it out here would
+    // hand the client a terminally "complete" window with an unreported hole
+    // in it (D-37).
     let keep = |message: &pb_events::ServerMessage| {
-        message_channel(message).is_some_and(|channel| granted.contains(&channel))
+        protocol::is_gap(message)
+            || message_channel(message).is_some_and(|channel| granted.contains(&channel))
     };
 
     // One snapshot under one lock: the watermark it reports and the frames it

@@ -49,6 +49,7 @@ function viewFor(recovery: RecoveryState): ConnectionView {
     resyncRequired: false,
     historyIncomplete: false,
     recovery,
+    dimensions: { stream: "complete", application: "failed", transport: "connected" },
     canConfirmRecovery: false,
     recoveryFailure: null,
     epochChange: null,

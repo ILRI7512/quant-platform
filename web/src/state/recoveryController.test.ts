@@ -24,6 +24,7 @@ import {
   isCurrentCallback,
   isValidIntegrityRecord,
   normalizeGaps,
+  requestResync,
   retryArchiveForEpoch,
   retryRecovery,
   stopRecovery,
@@ -483,6 +484,72 @@ describe("gap reports and archive (H-06..H-16)", () => {
     const result = applyGapReport(state, { epoch: E1, gaps: [interval(10n, 20n)], fence: stale });
     expect(result.status).toBe("stale_fence");
     expect(result.state).toBe(state);
+  });
+});
+
+describe("unified resync entry (B-6 F-07..F-10)", () => {
+  it("leaves steady for a new transaction and never auto-confirms (F-07)", () => {
+    const state = steadyState();
+    const next = requestResync(state, fenceOf(state), "gap");
+
+    expect(next.phase).toBe("rebuilding");
+    expect(next.batch).toBe(state.batch + 1);
+    expect(next.attempt).toBe(1);
+    expect(next.pendingRecoveryTxn).toBe(true);
+    expect(next.txnTicket).toBeNull();
+    expect(next.finalTicketVerified).toBe(false);
+    expect(next.streamGen).toBe(state.streamGen);
+    expect(next.observedEpoch).toBe(E1);
+    // No automatic confirmation, and no consumption while a new transaction is
+    // open: three-dimension readiness is not implied by the socket being open.
+    expect(canConfirm(next, { streamGen: next.streamGen, batch: next.batch, attempt: next.attempt })).toBe(false);
+    expect(canConsume(next, { streamGen: next.streamGen })).toBe(false);
+  });
+
+  it("is idempotent while a transaction is already open (F-08)", () => {
+    const open = steadyState({ phase: "rebuilding" });
+    expect(requestResync(open, fenceOf(open), "gap")).toBe(open);
+  });
+
+  it("ignores a superseded transaction fence (F-09)", () => {
+    const state = steadyState();
+    const stale = { streamGen: state.streamGen, batch: state.batch - 1, attempt: state.attempt };
+    expect(requestResync(state, stale, "gap")).toBe(state);
+  });
+
+  it("ignores a callback before an epoch is observed (F-10)", () => {
+    const state = steadyState({ observedEpoch: null });
+    expect(requestResync(state, fenceOf(state), "gap")).toBe(state);
+  });
+});
+
+describe("gap requires a confirmed rebuild before consumption (D-34)", () => {
+  it("keeps consumption closed from the Gap through the Fresh confirmation", () => {
+    let state = steadyState();
+    const recorded = applyGapReport(state, {
+      epoch: E1,
+      gaps: [interval(5n, 7n)],
+      fence: fenceOf(state),
+    });
+    expect(recorded.status).toBe("applied");
+    state = requestResync(recorded.state, fenceOf(recorded.state), "gap");
+    expect(canConsume(state, { streamGen: state.streamGen })).toBe(false);
+
+    state = completeRecoveryEvidence(state, fenceOf(state));
+    expect(state.phase).toBe("awaitingConfirmation");
+    expect(canConsume(state, { streamGen: state.streamGen })).toBe(false);
+
+    state = confirmRecovery(state, fenceOf(state));
+    expect(state.phase).toBe("freshConnecting");
+    expect(canConsume(state, { streamGen: state.streamGen })).toBe(false);
+
+    const committed = commitFreshWelcome(
+      state,
+      welcome({ streamGen: state.streamGen, epoch: E1, resumeAfter: 0n, historyComplete: true }),
+    );
+    expect(committed.status).toBe("committed");
+    expect(committed.state.phase).toBe("steady");
+    expect(canConsume(committed.state, { streamGen: committed.state.streamGen })).toBe(true);
   });
 });
 

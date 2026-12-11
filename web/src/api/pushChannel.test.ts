@@ -79,6 +79,7 @@ function harness(
   const fatal: string[] = [];
   const epochs: string[] = [];
   const gaps: GapObservation[] = [];
+  const replayCompletes: import("./pushChannel").ReplayCompleteInfo[] = [];
   const welcomes: { welcome: WelcomeObservation; fence: import("../models").TransactionFence }[] = [];
   const freshFailures: { reason: string; fence: import("../models").TransactionFence }[] = [];
   let recovery: RecoveryState | null =
@@ -123,6 +124,7 @@ function harness(
     onResynchronisationRequired: (request) => resyncRequests.push(request),
     onHistoryIncomplete: (info) => incomplete.push(info),
     onGap: (gap) => gaps.push(gap),
+    onReplayComplete: (info) => replayCompletes.push(info),
     onFatal: (reason) => fatal.push(reason),
     onFreshFailure: (reason, fence) => freshFailures.push({ reason, fence }),
     onWelcome: (welcome, fence) => {
@@ -151,6 +153,7 @@ function harness(
     fatal,
     epochs,
     gaps,
+    replayCompletes,
     welcomes,
     freshFailures,
   };
@@ -2066,6 +2069,35 @@ describe("PushChannel B-4 Gap and capability negotiation", () => {
     factory.latest.deliver(logFrame(3, "later"));
     expect(events).toHaveLength(2);
     expect(channel.appliedSequence).toBe(3n);
+  });
+
+  it("keeps the stream incomplete when ReplayComplete reports contains_gap (D-37)", () => {
+    const { channel, factory, replayCompletes } = harness(quick);
+    channel.connect();
+    factory.latest.open();
+    factory.latest.deliver(welcomeFrame({ features: ["gap-frames"] }));
+    factory.latest.deliver(gapFrame({ sequence: 2, afterSequence: 1, lostCount: 1 }));
+    // A window that provably contains a hole cannot be closed as complete, no
+    // matter what it claims about `through` or `replayed`.
+    factory.latest.deliver(replayCompleteFrame(3, 3, true));
+    expect(replayCompletes).toHaveLength(1);
+    expect(replayCompletes[0]?.containsGap).toBe(true);
+    expect(channel.currentStreamState).toBe("incomplete");
+  });
+
+  it("does not advance the applied prefix across an unresolved Gap when the application refuses (D-34)", () => {
+    const { channel, factory } = harness({ ...quick, eventDecisions: [true, false, false] });
+    channel.connect();
+    factory.latest.open();
+    factory.latest.deliver(welcomeFrame({ features: ["gap-frames"] }));
+    factory.latest.deliver(logFrame(1, "before"));
+    factory.latest.deliver(gapFrame({ sequence: 2, afterSequence: 1, lostCount: 1 }));
+    factory.latest.deliver(logFrame(3, "after"));
+    expect(channel.appliedSequence).toBe(1n);
+    expect(channel.receivedSequence).toBe(3n);
+    // The safe resume position never runs past an event the application has
+    // refused, so it cannot skip the evidence that the stream is holed.
+    expect(channel.sequence).toBe(1n);
   });
 
   it("reports a duplicate Gap once", () => {
