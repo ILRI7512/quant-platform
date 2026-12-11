@@ -1,6 +1,6 @@
 # M3.4 前置条件检查清单
 
-> **状态**：清单，**未开工**。本文不声称任何一项已满足。
+> **状态**：清单，**M3.4 未开工**。BLOCKER 项已清零（B-6 于 2026-12-11 关闭），但 B-3 仍为 🟡、§6 完成判据未全部满足；M3.4 仍需人工审查与明确授权。
 > **基线**：`65bfe63`（D-13-B 阻断修复完成；本次新增 B-10）
 > **来源**：第五轮裁决 J-1…J-5；[`JOURNAL_GAP_PROTOCOL.md`](JOURNAL_GAP_PROTOCOL.md) v3.1；[`adr/0016-journal-sequence-model.md`](adr/0016-journal-sequence-model.md)（Accepted）
 > **用途**：M3.4（首个真实 worker spawn）开工前的准入核对表。任何一项 BLOCKER 未满足，M3.4 不得开工。
@@ -9,13 +9,13 @@
 
 ## 0. 结论
 
-**当前仍不可开工。** 有 **1 项 BLOCKER 未满足**（B-6），其中 D-13-B 的服务端部分已于 2026-12-09 落地（B-3 为 🟡，未 ✅）；B-10（D-30-D）、B-5（D-30-A）与 B-4（D-13-C/D/E）均已正式关闭。
+**当前仍不可开工。** BLOCKER 项已清零：B-6（D-30-B/C）于 2026-12-11 正式关闭。D-13-B 的服务端部分仍为 🟡（B-3：G-07 的负载级乱序验证与 RB-08 未执行），§6 的完成判据尚未全部满足；M3.4 仍不得开工，需人工审查与明确授权。B-10（D-30-D）、B-5（D-30-A）、B-4（D-13-C/D/E）、B-2、B-1 均已关闭。
 
 > **B-10（本次新增 BLOCKER）已关闭**：D-13-B 让服务端学会拒绝不可证明的恢复，Web 客户端
 > 曾把"被拒绝"当成网络抖动，形成恒定 1 次/秒的无限重握手（债号 **D-32**，S1/P0）。
 > 设计见 [`D30_CLIENT_RESYNC_DESIGN.md`](D30_CLIENT_RESYNC_DESIGN.md)；实现与正式验收记录见该文档 §9.2/§9.4（PASS / Closed，2026-12-11）。
 >
-> **B-5（D-30-A）已关闭**：客户端把 `received` 与 `applied` 分离，只推进连续成功应用前缀，恢复位置取 `max(applied, retentionFloor)`；2026-12-11 实施并通过本地门禁与 CI。B-4 已于 2026-12-11 关闭；B-6 仍为 BLOCKER。
+> **B-5（D-30-A）已关闭**：客户端把 `received` 与 `applied` 分离，只推进连续成功应用前缀，恢复位置取 `max(applied, retentionFloor)`；2026-12-11 实施并通过本地门禁与 CI。B-4 已于 2026-12-11 关闭；B-6 随后于同日关闭（见下）。
 
 | 类别 | 数量 |
 | --- | --- |
@@ -79,7 +79,7 @@
 | --- | --- |
 | 内容 | pump `Lagged` 分支写 Gap；Gap 无条件放行；`Hello/Welcome.features`；`is_control` 统一两条路径 |
 | 验收 | G-01…G-06、K-01…K-02 全绿；未声明能力的连接收到 `GoingAway(PROTOCOL_ERROR)` 且**不写** Gap |
-| 状态 | ✅ **已实现**（2026-12-11，B-4）。pump `Lagged` 写入正号 `Gap`（锚点 + 累计丢失），Gap 绕过频道订阅过滤；`Hello.features` / `Welcome.features` 协商 `gap-frames`，已协商但缺能力者在握手前 `GoingAway(PROTOCOL_ERROR, retry=0)`，旧客户端在首个 Gap 前 fail-closed；`protocol.rs` 的单一 `classify_body` 供回放过滤、实时过滤与频道映射共用，控制帧不推进水位。G-01…G-06、K-01…K-02 全绿；Rust `push_channel` 39 passed、真实 pump Lagged 单测通过；Web 234 passed + 28 skipped；CI Run `48710358822` 四 Job 全绿。B-6 仍为 BLOCKER，M3.4 仍不可开工。 |
+| 状态 | ✅ **已实现**（2026-12-11，B-4）。pump `Lagged` 写入正号 `Gap`（锚点 + 累计丢失），Gap 绕过频道订阅过滤；`Hello.features` / `Welcome.features` 协商 `gap-frames`，已协商但缺能力者在握手前 `GoingAway(PROTOCOL_ERROR, retry=0)`，旧客户端在首个 Gap 前 fail-closed；`protocol.rs` 的单一 `classify_body` 供回放过滤、实时过滤与频道映射共用，控制帧不推进水位。G-01…G-06、K-01…K-02 全绿；Rust `push_channel` 39 passed、真实 pump Lagged 单测通过；Web 234 passed + 28 skipped；CI Run `48710358822` 四 Job 全绿。B-6 随后于 2026-12-11 关闭；M3.4 仍不可开工（B-3 的 G-07/RB-08 未做）。 |
 
 ### B-5 · D-30-A：位置只在应用成功后推进（J-5）
 
@@ -89,7 +89,7 @@
 | 位置 | `web/src/api/pushChannel.ts:879-905`（事件入队/去重/背压）、`:918-1024`（`resumeAfter` 与单飞 drain）；`web/src/hooks/usePlatformConnection.ts:544-566`（消费结果）、`:690-702`（消费恢复触发） |
 | 验收 | C-01 + **C-05…C-09**（本轮识别缺口；C-10 原拟"控制帧不推进位置"与 S-03 重复，已合并，见 §4 注） |
 | 为什么是 BLOCKER | 若位置在应用前推进，Gap 修好了也会因重连越过未应用事件而漏——D-13 的修复被位置语义打折 |
-| 状态 | ✅ **已实现**（2026-12-11）。三水位、连续前缀、有界 pending（默认 1024）、单飞代际 drain、Fresh `retentionFloor`、控制帧不推进均已落地；新增 5 组 D-30-A 测试（连续前缀/恢复位置/消费与积压/异步代际/控制帧）。Web 228 passed + 28 skipped；CI Run `48698393058` 四 Job 全绿。B-4/B-6 仍为 BLOCKER，M3.4 仍不可开工。 |
+| 状态 | ✅ **已实现**（2026-12-11）。三水位、连续前缀、有界 pending（默认 1024）、单飞代际 drain、Fresh `retentionFloor`、控制帧不推进均已落地；新增 5 组 D-30-A 测试（连续前缀/恢复位置/消费与积压/异步代际/控制帧）。Web 228 passed + 28 skipped；CI Run `48698393058` 四 Job 全绿。B-4/B-6 随后均已关闭；M3.4 仍不可开工（B-3 的 G-07/RB-08 未做）。 |
 
 ### B-6 · D-30-B / D-30-C：三维状态机与三条路径统一
 
@@ -97,7 +97,7 @@
 | --- | --- |
 | 内容 | `Stream` / `Application` / `Transport` 三维状态；`mustResync` 统一契约；`Gap`、`ReplayComplete`、`resync_required` 三条路径同一恢复契约 |
 | 验收 | C-02…C-04、F-07…F-10 全绿；`resync_required` 与 `Gap` 不得出现两套语义 |
-| 状态 | ❌ 未实现 |
+| 状态 | ✅ **已实现**（2026-12-11，B-6）。新增 `web/src/state/recoveryDimensions.ts`（Stream/Application/Transport 三维投影）与 `pendingGapQueue.ts`（Gap 证据区间合并、超限折叠为保守 hull）；`recoveryController.ts` 新增唯一 `requestResync` 入口，`Gap`、`ReplayComplete.contains_gap`/不完整窗口、`Welcome.resync_required`/`GoingAway` 全部经同一事务（不自动确认、不推业务水位）；D-34/D-35/D-37 关闭。Web 250 passed + 28 skipped（`pushChannel` 87、`recoveryController` 104、`pendingGapQueue`/`recoveryDimensions` 新增）；Rust `push_channel` 含真实 socket 回放 Gap 用例；CI Run `48725078727` 四 Job 全绿。B-3 的 G-07/RB-08 仍待做；M3.4 仍不可开工。 |
 
 ### B-10 · D-30-D / D-32：Web 客户端重同步闭环（本轮新增 BLOCKER）
 
@@ -178,7 +178,7 @@ D-13-A 已实现并有测试，但**只覆盖 `S-01`…`S-05` 这五项**；矩�
 **§4.2 D-13-B 的实测状态（2026-12-09）**
 
 D-13-B 的服务端契约已实现并测到边界，但**只覆盖下表六项**；矩阵其余条目
-（`B-3`…`B-5`、`G-07` 的负载版、`D-30` 全部、`RB-08`）仍是设计条目；B-5 已于 2026-12-11 实施，B-3 的 G-07/RB-08 仍待做。
+（`B-3`…`B-5`、`G-07` 的负载版、`D-30` 全部、`RB-08`）仍是设计条目；B-5、B-6 已于 2026-12-11 实施，B-3 的 G-07/RB-08 仍待做。
 
 | 项 | 测试 | 位置 | 状态 |
 | --- | --- | --- | --- |
@@ -205,7 +205,7 @@ D-13-B 的服务端契约已实现并测到边界，但**只覆盖下表六项**
 
 ## 5. 本清单不声称的事
 
-- ~~**不声称任何代码已实现或已修复。** B-2…B-6 全部是 ❌。~~ **已过期**：B-2 ✅、B-3 🟡（服务端契约落地，G-07/RB-08 未做）、B-4 ✅（D-13-C/D/E，2026-12-11）、B-5 ✅（D-30-A，2026-12-11）、B-6 ❌。
+- ~~**不声称任何代码已实现或已修复。** B-2…B-6 全部是 ❌。~~ **已过期**：B-2 ✅、B-3 🟡（服务端契约落地，G-07/RB-08 未做）、B-4 ✅（D-13-C/D/E，2026-12-11）、B-5 ✅（D-30-A，2026-12-11）、B-6 ✅（D-30-B/C，2026-12-11）。
 - **不声称 §4 的 53 项测试存在。** 除 S-01…S-05（D-13-A）与本轮新增的 4 项 D-13-B 集成用例、1 项并发用例、2 项 hub 快照用例之外，其余仍只有设计条目。
 - ~~**不声称 B-1 让 D-13 前进了一步。**~~ 已过期：B-1 后经 B-2、B-3 两轮实施，D-13 的服务端部分已落地。
 - **不声称竞态 B 已复现。** 它是从代码推导的 `suspected`，需要负载测试。
