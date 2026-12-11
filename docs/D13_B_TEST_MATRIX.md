@@ -6,9 +6,9 @@
 | 基线 | `main` @ `0ad0124` |
 | 设计依据 | `docs/D13_B_REPLAY_COMPLETE_DESIGN.md` v3.1 |
 | 条目数 | **53**（v2 的 31 项全部保留，其中 4 项修订；v3 新增 19 项；v3.1 新增 3 项） |
-| 执行数 | **0**——本轮为纯设计，未运行任何一条本节测试 |
+| 执行数 | **3**——仅 B-3 收尾的 RB-08/LB-03/BR-01；其余条目仍为设计快照，见 §7 |
 
-> **首要口径**：本矩阵是**设计测试清单**，不是执行结果。D-13-B 尚未实现，除"现在可执行"两行外，所有条目都不可运行。任何把本矩阵计入测试通过数的报告都是错误的。
+> **首要口径**：本矩阵主体是 2026-12-09 的**设计测试清单**，状态列保留设计时判定。D-13-B 已实现；2026-12-11 的 B-3 收尾只执行并核对了 RB-08、LB-03、BR-01 三项（见 §7），其余条目未在本轮重新执行，不得由本矩阵推算通过数。
 
 ## 1. 图例
 
@@ -217,7 +217,7 @@
 
 **按测试设施**（独立维度，不与状态混算）：需**新建**设施的 23 条，其余 30 条用现有设施（含 `E2E-01` 的「现有 e2e」）→ 53。
 
-**本矩阵没有「已执行」项**：`now` 的 3 条验证的是**当前**行为（`FR-03` 的 Journal 行为、`FL-04` 的截断拒绝、`W-02` 的未知 oneof 容忍），不是 D-13-B 的实现。D-13-B 语境下执行数 **0**。
+**矩阵状态列没有「已执行」项**：`now` 的 3 条验证的是设计时的**当前**行为（`FR-03` 的 Journal 行为、`FL-04` 的截断拒绝、`W-02` 的未知 oneof 容忍），不是 D-13-B 的实现。B-3 收尾实际执行的 RB-08、LB-03、BR-01 是状态列之外的三条例外，见 §7；它们不改变本节 53 项设计计数。
 
 ## 6. 机械校验（v3.1 新增）
 
@@ -261,3 +261,57 @@ status {'now': 3, 'impl': 45, 'blk-C': 1, 'blk-30': 4} 53
 - v3 新增 19 项：NX-01…03、PS-05…07、SC-01…05、PH-01…04、BR-01…04。
 - v3.1 新增 3 项：**NX-04、NX-05**（原子快照 §2.5）、**BR-05**（`> N2` 走实时路径）。
 - 迁移等式：`31 + 19 + 3 = 53`。
+
+## 7. 2026-12-11 B-3 收尾执行记录（RB-08 / LB-03 / BR-01）
+
+本轮基线 `d4a4cd89f5e47075f49a28d25ab31ec856f4583b`。只执行并核对三项，
+**不改写上面 53 项的状态列，也不据此宣称其余条目已执行**。
+
+| 矩阵项 | 实际执行的测试 | 位置 | 结果 |
+|---|---|---|---|
+| RB-08 | `d37_a_replayed_gap_makes_the_terminator_report_an_incomplete_window` | `crates/engine-server/tests/push_channel.rs` | ✅ 复用 D-37，不重复计测试 |
+| LB-03 | `a_lagged_receiver_during_the_bridge_is_detected_before_the_terminator` | 同上 | ✅ 本轮新增 |
+| BR-01 | `a_bridge_under_continuous_writes_terminates` | 同上 | ✅ 本轮新增 |
+
+### 7.1 RB-08 与 D-37 的逐条映射
+
+RB-08 原始要求是“真实 Gap 路径下，终止帧的 `contains_gap` 与回放内容一致”。
+D-37 用例逐条覆盖如下，因此不另写第二份等价测试：
+
+| RB-08 断言 | D-37 中的证据 |
+|---|---|
+| Gap 确实进入服务端 Journal | 在建立任何订阅者之前调用 `journal_handle().push_gap(None, 0, 2)` |
+| Gap 确实进入重放路径 | 客户端以 fresh 握手连接，Gap 不是实时帧 |
+| 回放过滤不会意外排除 Gap | `recover()` 收集到的 `before` 中实际存在 `Body::Gap`；该断言同时守住了 D-37 修复的 `keep` 过滤缺陷 |
+| `ReplayComplete.contains_gap` 与回放内容一致 | 同时断言 `complete.contains_gap == true` 与前置帧含真实 `Gap` |
+| 有 Gap 的不完整历史不能被解释为完整恢复 | 服务端以 `contains_gap=true` 明确标注；Web 侧由 `pushChannel.test.ts` 的 “keeps the stream incomplete when ReplayComplete reports contains_gap (D-37)” 守住 |
+| 断言真实协议帧，不构造预设对象 | 真实 socket + `ServerMessage::decode`；没有手工构造 `contains_gap=true` 的对象 |
+
+### 7.2 G-07 的触发机制与断言
+
+测试注入点为 `crates/engine-server/src/ws/session.rs` 的 `RecoveryGate`：
+只在 `SessionConfig.recovery_gate = Some(gate)` 时生效，生产默认 `None`，配置文件和
+环境变量都无法设置；未调用 `arm()` 时 `pause` 直接返回，所以同一测试可以先建立
+普通连接。两个阶段分别是订阅后/桥接快照前、桥接快照后/桥接写入前。
+
+- **LB-03**：`event_buffer = 1`；在桥接快照已取走、桥接帧尚未写出的位置暂停，
+  向真实 Journal 发布 3 条事件并等待 Journal 前进，再放行。断言客户端**没有**
+  收到 `ReplayComplete`，只收到 `GoingAway(SubscriberOverflow)`，且 message 含
+  `during recovery`。
+- **BR-01**：`event_buffer = 16`；在桥接前后各持续发布真实事件。断言
+  `through == 桥接快照水位`、`replayed == 实际写出的桥接帧数`、所有桥接帧序号严格
+  递增且落在 `(resume_after, snapshot]`，终止帧之后两条实时帧恰好是
+  `snapshot+1`、`snapshot+2`，不丢不重。
+
+### 7.3 本轮执行结果
+
+| 层级 | 命令 | 结果 |
+|---|---|---|
+| Rust（目标套件） | `cargo test -p quant-engine-server --test push_channel` | 42 passed, 0 failed |
+| Rust（工作区） | `cargo test --workspace` | 361 passed, 0 failed |
+| Python | `python -m pytest tests -q`（`python/quant_runtime`） | 111 passed, 10 skipped |
+| Web | `npm run typecheck` / `npm run lint` / `npm test` / `npm run build` | 通过；256 passed, 28 skipped |
+| 集成 | `pwsh -File scripts/integration.ps1` | All integration stages passed |
+
+其余矩阵条目（含 BR-02…BR-05、LB-01…LB-02、LB-04…LB-08 等）本轮**没有重新执行**，
+仍按设计清单处理；不得把本节三项的结果外推为它们已完成。

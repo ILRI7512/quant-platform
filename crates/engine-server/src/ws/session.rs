@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
@@ -62,6 +62,56 @@ impl SessionEnd {
     }
 }
 
+/// Test-only synchronization point inside the recovery sequence.
+///
+/// The production path never installs one: it is not parsed from configuration
+/// and no environment variable can reach it. Integration tests use it to hold
+/// the session at a precise point while they publish into the real frame bus,
+/// so an overflow branch is exercised deterministically instead of by racing a
+/// sleep.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RecoveryGate {
+    armed: AtomicBool,
+    stage: AtomicU8,
+    reached: tokio::sync::Notify,
+    proceed: tokio::sync::Notify,
+}
+
+impl RecoveryGate {
+    /// Stage reached after subscribing and before the bridge snapshot.
+    pub const BEFORE_BRIDGE_SNAPSHOT: u8 = 1;
+    /// Stage reached after the bridge snapshot and before any bridge write.
+    pub const AFTER_BRIDGE_SNAPSHOT: u8 = 2;
+
+    /// Arms the gate. A gate that was never armed is a no-op, so a test can
+    /// connect an ordinary client before the connection under test.
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    async fn pause(&self, stage: u8) {
+        if !self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.stage.store(stage, Ordering::SeqCst);
+        self.reached.notify_waiters();
+        self.proceed.notified().await;
+    }
+
+    /// Waits until the session is parked at `stage`.
+    pub async fn wait_for(&self, stage: u8) {
+        while self.stage.load(Ordering::SeqCst) != stage {
+            self.reached.notified().await;
+        }
+    }
+
+    /// Lets a parked session continue.
+    pub fn release(&self) {
+        self.proceed.notify_one();
+    }
+}
+
 /// Fixed parameters of one session.
 #[derive(Clone)]
 pub struct SessionConfig {
@@ -80,6 +130,9 @@ pub struct SessionConfig {
     /// backlog; the replay ring (`websocket.journal_capacity`) bounds how far
     /// back a *disconnected* client can be caught up.
     pub frame_buffer: usize,
+    /// Test-only recovery synchronization point. Always None in production.
+    #[doc(hidden)]
+    pub recovery_gate: Option<Arc<RecoveryGate>>,
 }
 
 impl Default for SessionConfig {
@@ -90,6 +143,7 @@ impl Default for SessionConfig {
             idle_timeout: Duration::from_secs(90),
             ping_interval: Duration::from_secs(30),
             frame_buffer: 256,
+            recovery_gate: None,
         }
     }
 }
@@ -166,6 +220,13 @@ pub async fn run(
     // first would only make the ring overflow for no benefit.
     let mut bus = frames.subscribe();
 
+    // Test-only: let the caller inject load once the receiver exists but before
+    // the snapshot is taken, so the injected frames really are part of the
+    // bridge rather than a mock of it.
+    if let Some(gate) = &config.recovery_gate {
+        gate.pause(RecoveryGate::BEFORE_BRIDGE_SNAPSHOT).await;
+    }
+
     // The bridge describes (initial watermark, now]. Reading the watermark and
     // copying the frames under one lock is what keeps the two halves of the
     // recovery from overlapping or leaving a hole between them.
@@ -197,6 +258,11 @@ pub async fn run(
         )
         .await;
         return SessionEnd::ProtocolViolation("gap-frames capability not declared".into());
+    }
+
+    // Test-only: hold the bridge writes while the caller loads the bus.
+    if let Some(gate) = &config.recovery_gate {
+        gate.pause(RecoveryGate::AFTER_BRIDGE_SNAPSHOT).await;
     }
 
     let through = bridge.through;

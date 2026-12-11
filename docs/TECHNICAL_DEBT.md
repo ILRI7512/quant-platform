@@ -120,7 +120,7 @@ D-29 **未分配**（编号跳过，留待后续按需使用）。
 握手期间会话不 poll 广播总线，而 `event_buffer = 256` < `journal_capacity = 512`，
 一次满环重放期间的发布即可让该会话在进入实时循环前就 `Lagged`，进而
 `GoingAway` → 重连 → 再次重放，形成可能自持的重连循环。建议并入 D-13-B，并增补
-矩阵用例 G-07（当前 34 项矩阵未覆盖）。
+矩阵用例 G-07（当前 34 项矩阵未覆盖）。**G-07 已于 2026-12-11 由 B-3 收尾关闭，见 §9。**
 
 ### 3ter.3 D-30-D 新增（2026-12-10）
 
@@ -157,7 +157,7 @@ D-13-A（序号模型）已落地，但它**只解开 D-13 的一半**，D-13 �
 
 1. ~~`history_complete` 还没有到达客户端~~ —— **已解除**，见 §3ter.5；
 2. `Gap` 仍不存在，`Lagged` 依旧只写 `warn!` 并静默漏帧（D-13-C）；
-3. 竞态 B（§3ter.1 末段）未验证，G-07 未实现；
+3. ~~竞态 B（§3ter.1 末段）未验证，G-07 未实现~~ —— **G-07 已于 2026-12-11 关闭，见 §9**；
 4. AUD-18 的客户端消费侧（收到 `history_complete == false` 时做什么）属 D-30-A，未实现。
 
 ### 3ter.5 D-13-B 已完成的部分（ReplayComplete 与恢复边界）
@@ -184,7 +184,7 @@ D-13-B 已落地：**客户端现在能知道"这次恢复的历史是否完整"
    这一点已写入字段注释——但**实时阶段的漏帧仍然不可见**，这正是 D-13-C 要解决的。
 2. **G-07**：重放与实时投递的竞态只做了结构保证与一个边界用例
    （`the_recovery_boundary_does_not_duplicate_live_frames`），未做负载下的
-   高并发乱序验证。
+   高并发乱序验证。**该缺口已于 2026-12-11 由 LB-03/BR-01 关闭，见 §9。**
 3. **D-30**：客户端消费侧的三水位模型未实现；`history_complete == false` 时
    目前只记录日志，不改变消费行为。
 4. **范围扩张补偿**：v3.2 只做到"扩张即拒绝恢复"，`G \ P` 的历史回补仍归 D-30；
@@ -300,4 +300,25 @@ K-01…K-02 的结论。B-6（2026-12-11）关闭了其中 D-34、D-35、D-37；
 | D-35 | `usePlatformConnection` 的 `pendingGaps` 上限 32，溢出时 `shift()` 静默丢弃最旧 Gap 报告（恢复尚未到 steady 时） | S3 | P2 | closed（2026-12-11） | B-6 | 已改为 `pendingGapQueue.ts` 的区间合并；超过 32 个不相交区间时折叠为单一保守 hull（`collapsed=true`，保留有界内存），并由 `pendingGapQueue.test.ts` 的邻接合并、非邻接保留、第 33 个区间折叠、200 次观察仍单一区间用例守住 |
 | D-36 | `session::message_channel` 对 `FrameKind::Event` 的嵌套映射仍有 `_ => None`；未来新增业务 `ServerMessage` 变体时编译器不会强制补频道映射，可能静默不投递 | S4 | P3 | open | 下一次协议扩展 | 将 Event 分类与频道映射合并为单一穷尽 match，或在 `protocol.rs` 的变体清单旁加编译期/测试守卫 |
 | D-37 | `ReplayComplete.contains_gap=true` 的回放路径无独立测试断言：`session.rs:204-258` 按真实 Gap 累计，但 `tests/push_channel.rs:1098` 只断言 `!contains_gap` | S3 | P1 | closed（2026-12-11） | B-6 | 已由真实 socket 用例 `d37_a_replayed_gap_makes_the_terminator_report_an_incomplete_window` 守住：`push_gap` 仅入回放 → 握手 → `ReplayComplete.contains_gap=true` 且前置帧含 `Gap`。该测试同时暴露并修复 `session.rs` 回放 `keep` 过滤把 `Gap` 排除的缺陷（B-4/D-37 注释）；Web 侧由 `pushChannel.test.ts` 的 "keeps the stream incomplete when ReplayComplete reports contains_gap (D-37)" 守住 |
+## 9. B-3 收尾（G-07 / RB-08，2026-12-11）
+
+B-3（D-13-B）的剩余两项验收已关闭。本节只记录证据与由此暴露的非阻断项，
+不改写前文的 D-13/D-30 状态，也不宣称 M3.4 可以启动。
+
+| 项 | 证据 | 结果 |
+| --- | --- | --- |
+| G-07 | `a_lagged_receiver_during_the_bridge_is_detected_before_the_terminator`（LB-03）与 `a_bridge_under_continuous_writes_terminates`（BR-01），`crates/engine-server/tests/push_channel.rs` | ✅ 桥接期真实 `Lagged` 不产生 `ReplayComplete`，只 `GoingAway(SubscriberOverflow)`；持续写入下 `through` 固定为桥接快照水位，桥接帧不丢不重 |
+| RB-08 | 复用 `d37_a_replayed_gap_makes_the_terminator_report_an_incomplete_window`；六条断言逐项映射见 `docs/D13_B_TEST_MATRIX.md` §7.1 | ✅ 真实 Gap 入 Journal/入回放，`contains_gap=true` 与前置 Gap 帧一致；未新建等价测试 |
+| D-37 | 上述 RB-08 用例即 D-37 的守门测试 | 保持 closed，不重复计债 |
+| 测试设施 | `RecoveryGate`（`crates/engine-server/src/ws/session.rs`）：`SessionConfig` 默认 `None`，无配置/环境入口；未 `arm()` 为空操作 | 仅测试路径注入，生产默认行为不变 |
+
+**门禁**：`cargo test -p quant-engine-server --test push_channel` 42 passed；
+`cargo test --workspace` 361 passed；Python 111 passed + 10 skipped；Web 256 passed + 28 skipped；
+`pwsh -File scripts/integration.ps1` 全阶段通过；CI 四 Job 见对应提交记录。
+
+本轮未发现新的 P0/P1 代码债。新增一条测试设施债：
+
+| ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| D-38 | `RecoveryGate` 与 `SessionConfig.recovery_gate` 是 `pub` 的测试注入面（`#[doc(hidden)]`、无配置/环境入口）。外部嵌入方若直接构造 `SessionConfig`，可让会话停在恢复阶段；生产二进制与 TOML 均无法触达 | S4 | P3 | open | 下一次测试设施调整 | 用 Cargo feature 或独立 test-support crate 承载该注入面，或改为仅在测试构建中存在的接口；在此之前保持 `doc(hidden)` 与默认 `None` |
 

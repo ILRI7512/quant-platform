@@ -1930,3 +1930,205 @@ async fn capability_negotiation_rejects_a_client_without_gap_frames() {
         "refusing a handshake must not consume a stream position"
     );
 }
+
+/// Waits until the pump has journalled every event up to `target`.
+async fn wait_for_journal_at_least(journal: &quant_engine_server::ws::SharedJournal, target: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while journal.last_sequence() < target {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pump must journal the injected event within 10s"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// G-07 / LB-03: a receiver that overflows during recovery must be detected
+/// before the success terminator, not after it.
+///
+/// The gate parks the session with the bridge snapshot already taken, so the
+/// frames published here cannot be part of that snapshot. They are real pump
+/// output, so the only way the client can learn about them is the live loop;
+/// with an event buffer of one, they are necessarily Lagged. The session must
+/// end with SubscriberOverflow and must never write ReplayComplete.
+#[tokio::test]
+async fn a_lagged_receiver_during_the_bridge_is_detected_before_the_terminator() {
+    let mut config =
+        Config::from_toml_str(include_str!("../../../config/test.toml")).expect("test config");
+    config.websocket.event_buffer = 1;
+    let gate = std::sync::Arc::new(quant_engine_server::ws::session::RecoveryGate::default());
+    let engine = TestEngine::start_with_recovery_gate(config, gate.clone()).await;
+    let journal = engine.journal_handle();
+    gate.arm();
+    let mut socket = connect(&engine).await;
+    handshake_with_features(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        vec!["gap-frames"],
+    )
+    .await;
+
+    gate.wait_for(quant_engine_server::ws::session::RecoveryGate::BEFORE_BRIDGE_SNAPSHOT)
+        .await;
+    gate.release();
+    gate.wait_for(quant_engine_server::ws::session::RecoveryGate::AFTER_BRIDGE_SNAPSHOT)
+        .await;
+
+    let before = journal.last_sequence();
+    for index in 0..3 {
+        engine.app.events().log(
+            &context(),
+            "info",
+            "integration-test",
+            &format!("bridge-overflow-{index}"),
+        );
+    }
+    wait_for_journal_at_least(&journal, before + 3).await;
+    gate.release();
+
+    let mut away = None;
+    let mut terminator = false;
+    while let Some(message) = next_binary(&mut socket).await {
+        match message.body {
+            Some(pb_events::server_message::Body::ReplayComplete(_)) => terminator = true,
+            Some(pb_events::server_message::Body::GoingAway(reason)) => {
+                away = Some(reason);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !terminator,
+        "an overflowed recovery must not announce a success boundary"
+    );
+    let away = away.expect("an overflowed recovery must end the session");
+    assert_eq!(
+        away.reason,
+        pb_events::CloseReason::SubscriberOverflow as i32,
+        "a consumer backlog during recovery is reported as SubscriberOverflow"
+    );
+    assert!(
+        away.message.contains("during recovery"),
+        "the detail must identify the recovery window, got {:?}",
+        away.message
+    );
+}
+
+/// G-07 / BR-01: continuous writes across the bridge snapshot still end in a
+/// terminator whose boundary is exactly the snapshot, and live frames above
+/// that boundary are delivered once, after the terminator.
+#[tokio::test]
+async fn a_bridge_under_continuous_writes_terminates() {
+    let mut config =
+        Config::from_toml_str(include_str!("../../../config/test.toml")).expect("test config");
+    config.websocket.event_buffer = 16;
+    let gate = std::sync::Arc::new(quant_engine_server::ws::session::RecoveryGate::default());
+    let engine = TestEngine::start_with_recovery_gate(config, gate.clone()).await;
+    let journal = engine.journal_handle();
+
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "seed-1");
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "seed-2");
+    wait_for_journal_at_least(&journal, 2).await;
+
+    let mut first = connect(&engine).await;
+    let welcome = handshake(&mut first, vec![pb_events::Channel::Log]).await;
+    let (first_complete, _) = recover(&mut first).await;
+    let resume_after = first_complete.through;
+    drop(first);
+    gate.arm();
+
+    // These are already journalled before the resumed connection exists, so
+    // they arrive in its initial replay.
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "replayed-1");
+    engine
+        .app
+        .events()
+        .log(&context(), "info", "integration-test", "replayed-2");
+    wait_for_journal_at_least(&journal, resume_after + 2).await;
+
+    let mut socket = connect(&engine).await;
+    let resumed = handshake_resuming_with_scope(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        resume_after,
+        &welcome.epoch,
+        vec![pb_events::Channel::Log],
+    )
+    .await;
+    assert!(
+        !resumed.resync_required,
+        "the retained position must be recoverable"
+    );
+
+    gate.wait_for(quant_engine_server::ws::session::RecoveryGate::BEFORE_BRIDGE_SNAPSHOT)
+        .await;
+    let bridge_start = journal.last_sequence();
+    for index in 0..2 {
+        engine.app.events().log(
+            &context(),
+            "info",
+            "integration-test",
+            &format!("bridge-{index}"),
+        );
+    }
+    wait_for_journal_at_least(&journal, bridge_start + 2).await;
+    gate.release();
+
+    gate.wait_for(quant_engine_server::ws::session::RecoveryGate::AFTER_BRIDGE_SNAPSHOT)
+        .await;
+    let snapshot = journal.last_sequence();
+    for index in 0..2 {
+        engine.app.events().log(
+            &context(),
+            "info",
+            "integration-test",
+            &format!("live-{index}"),
+        );
+    }
+    wait_for_journal_at_least(&journal, snapshot + 2).await;
+    gate.release();
+
+    let (complete, before) = recover(&mut socket).await;
+    assert!(!complete.contains_gap, "this window has no holes");
+    assert_eq!(
+        complete.through, snapshot,
+        "the terminator must name the bridge snapshot watermark"
+    );
+    assert_eq!(
+        complete.replayed,
+        before.len() as u64,
+        "the count must describe the frames actually written"
+    );
+    let mut sequences = Vec::new();
+    for frame in &before {
+        assert!(
+            frame.sequence > resume_after && frame.sequence <= snapshot,
+            "every bridged frame must lie inside (resume_after, snapshot]"
+        );
+        sequences.push(frame.sequence);
+    }
+    assert!(
+        sequences.windows(2).all(|pair| pair[0] < pair[1]),
+        "the bridge must not duplicate or reorder frames: {sequences:?}"
+    );
+
+    for expected in [snapshot + 1, snapshot + 2] {
+        let frame = next_binary(&mut socket)
+            .await
+            .expect("live frames above the bridge must follow the terminator");
+        assert_eq!(
+            frame.sequence, expected,
+            "each live frame must arrive once and in order after the terminator"
+        );
+    }
+}

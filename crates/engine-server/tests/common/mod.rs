@@ -68,6 +68,23 @@ impl TestEngine {
         config: Config,
         policy: Option<quant_engine_api::auth::AuthPolicy>,
     ) -> Self {
+        Self::start_with_policy_and_gate(config, policy, None).await
+    }
+
+    /// Boots the engine with an explicit configuration and a test-only
+    /// recovery gate.
+    pub async fn start_with_recovery_gate(
+        config: Config,
+        gate: std::sync::Arc<quant_engine_server::ws::session::RecoveryGate>,
+    ) -> Self {
+        Self::start_with_policy_and_gate(config, None, Some(gate)).await
+    }
+
+    async fn start_with_policy_and_gate(
+        config: Config,
+        policy: Option<quant_engine_api::auth::AuthPolicy>,
+        gate: Option<std::sync::Arc<quant_engine_server::ws::session::RecoveryGate>>,
+    ) -> Self {
         let app = EngineApp::new(BuildInfo::current());
         // Test configurations never enable TLS, so loading material is a no-op
         // here; the `expect` documents that a failure would be a test bug, not
@@ -83,6 +100,7 @@ impl TestEngine {
         // values stay in the configuration file.
         serving.session.idle_timeout = TEST_IDLE_TIMEOUT;
         serving.session.ping_interval = TEST_PING_INTERVAL;
+        serving.session.recovery_gate = gate;
 
         // Port 0, not the configured port: tests run in parallel and the same
         // configured port would collide between them.
