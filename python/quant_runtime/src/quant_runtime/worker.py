@@ -77,6 +77,21 @@ class LineReader:
         """Whether the reader is currently draining an oversized line."""
         return self._contaminated
 
+    def _read_chunk(self) -> bytes:
+        """Return whatever the stream has, without waiting for a full chunk.
+
+        ``BufferedReader.read(n)`` waits until *n* bytes or EOF. A short
+        ``stop`` line therefore sits in the buffer until the supervisor closes
+        stdin or sends enough padding -- neither of which the shutdown
+        protocol does. ``read1(n)`` returns as soon as at least one byte is
+        available. Unbuffered streams (``FileIO``, ``BytesIO``) have no
+        ``read1``, and their ``read(n)`` already returns what is available.
+        """
+        read1 = getattr(self._stream, "read1", None)
+        if read1 is not None:
+            return read1(READ_CHUNK_BYTES)
+        return self._stream.read(READ_CHUNK_BYTES)
+
     def read_line(self) -> bytes | object | None:
         """Return the next line, :data:`OVERSIZE`, or ``None`` at EOF.
 
@@ -116,7 +131,7 @@ class LineReader:
                     self._contaminated = True
                     self._buffer.clear()
 
-            chunk = self._stream.read(READ_CHUNK_BYTES)
+            chunk = self._read_chunk()
             if not chunk:
                 if self._contaminated:
                     self._contaminated = False
