@@ -86,6 +86,26 @@ export interface ReplayCompleteInfo {
   readonly containsGap: boolean;
 }
 
+/**
+ * What the stream itself is known to be.
+ *
+ * This is deliberately small: B-4 only needs the capability verdict
+ * (unverified when the server declared no gap-frames) and the two integrity
+ * observations a Gap frame can produce. The full D-30-C recovery state machine
+ * is a later gate and is not implemented here.
+ */
+export type StreamState = "unverified" | "incomplete" | "complete";
+
+/** A recorded hole, already decoded. */
+export interface GapObservation {
+  /** Journal position of the Gap marker itself; never an applied position. */
+  readonly sequence: bigint;
+  /** Last sequence the server recorded contiguously before the loss. */
+  readonly afterSequence: bigint;
+  /** How many events the pump reports as lost after that anchor. */
+  readonly lostCount: bigint;
+}
+
 /** Maps the numeric channel enum to the controller's protocol names. */
 function channelName(channel: Channel): string {
   switch (channel) {
@@ -142,6 +162,15 @@ export interface PushChannelOptions {
     event: PushEvent,
     fence: StreamFence,
   ) => boolean | void | Promise<boolean | void>;
+  /**
+   * Called for every Gap frame from the current stream.
+   *
+   * Unlike {@link onEvent} this is not gated on consumption: a hole in the
+   * stream is a fact about the stream, and a consumer that is refusing business
+   * frames must still learn it. The channel consumes the marker itself, so the
+   * drain can continue past it without treating it as an applied event.
+   */
+  readonly onGap?: (gap: GapObservation, fence: TransactionFence) => void;
   /** Called for connection diagnostics. */
   readonly onLog?: (entry: TransportLogEntry) => void;
   /** Called when the state changes. */
@@ -305,6 +334,20 @@ export class PushChannel {
     bigint,
     { readonly event: PushEvent; readonly fence: StreamFence }
   >();
+  /**
+   * Highest sequence accounted for either by an applied event or by a Gap.
+   *
+   * It is not a business watermark: it lets the drain step over a recorded hole
+   * without ever reporting the hole as applied. The applied watermark still
+   * only moves when a business frame succeeds.
+   */
+  private consumed = 0n;
+  /** Gap markers not yet stepped over, keyed by their Journal position. */
+  private readonly gapPositions = new Set<bigint>();
+  /** B-4 capability/integrity verdict; empty Welcome.features means unverified. */
+  private streamState: StreamState = "unverified";
+  /** Whether the latest accepted Welcome called its history complete. */
+  private historyComplete = false;
   /** True while one drain loop is awaiting the application. */
   private draining = false;
   /** Invalidates every older drain when the stream or queue is reset. */
@@ -375,6 +418,11 @@ export class PushChannel {
   /** Highest continuously applied event sequence, for diagnostics. */
   public get appliedSequence(): bigint {
     return this.applied;
+  }
+
+  /** What the stream is known to be; see {@link StreamState}. */
+  public get currentStreamState(): StreamState {
+    return this.streamState;
   }
 
   /** Eviction floor from the latest Fresh Welcome, if any. */
@@ -710,6 +758,8 @@ export class PushChannel {
           // Captured from the frame that will decide whether a same-epoch
           // eviction is a proveable gap; the upper layer never re-reads it.
           firstAvailableSequence: decoded.firstAvailableSequence,
+          features: decoded.features,
+          gapFrames: decoded.features.includes("gap-frames"),
         };
         const callbackFence = this.transactionFence();
         const accepted = this.options.onWelcome?.(welcome, callbackFence);
@@ -750,6 +800,13 @@ export class PushChannel {
           this.options.onResync?.(decoded.epoch, frameFence);
         }
         this.epoch = decoded.epoch;
+        this.historyComplete = decoded.historyComplete;
+        // B-4 / K-01: a server that does not declare gap-frames may be an old
+        // build that silently drops holes, so the stream stays unverified. A
+        // declared server starts incomplete until its replay window closes.
+        this.streamState = decoded.features.includes("gap-frames")
+          ? "incomplete"
+          : "unverified";
 
         // A refused recovery is not a connection: entering `open` here is what
         // let the client keep re-offering the same dead position.
@@ -848,6 +905,10 @@ export class PushChannel {
         // The recovery window is closed: everything up to `through` has been
         // delivered. `containsGap` is the server telling us the window itself
         // had a hole — no such frame is produced yet, so this is a guard.
+        if (this.streamState !== "unverified") {
+          this.streamState =
+            decoded.containsGap || !this.historyComplete ? "incomplete" : "complete";
+        }
         this.log(
           "info",
           `recovery complete through ${decoded.through.toString()} ` +
@@ -864,6 +925,43 @@ export class PushChannel {
           },
           this.transactionFence(),
         );
+        return;
+      }
+      case "gap": {
+        const sequence = BigInt(decoded.sequence);
+        if (sequence <= 0n) {
+          this.enterFatal(`gap frame carried invalid sequence ${decoded.sequence}`, frameFence);
+          return;
+        }
+        // A hole is a fact about the stream, not a consumable business frame:
+        // report it even while the business gate is closed or a backlog exists.
+        if (this.streamState !== "unverified") {
+          this.streamState = "incomplete";
+        }
+        if (sequence <= this.consumed || sequence <= this.resumeAfter() || this.gapPositions.has(sequence)) {
+          this.log("info", `ignored duplicate gap sequence ${sequence.toString()}`);
+          return;
+        }
+        if (this.gapPositions.size >= this.maxBufferedEvents) {
+          this.log("error", "gap backlog exceeded; dropping the socket to replay");
+          this.failCurrent("gap backlog exceeded");
+          return;
+        }
+        this.gapPositions.add(sequence);
+        try {
+          this.options.onGap?.(
+            {
+              sequence,
+              afterSequence: decoded.afterSequence,
+              lostCount: decoded.lostCount,
+            },
+            this.transactionFence(),
+          );
+        } catch (error) {
+          this.enterFatal(`gap callback failed at sequence ${sequence.toString()}: ${String(error)}`, frameFence);
+          return;
+        }
+        void this.drain();
         return;
       }
       case "event": {
@@ -884,7 +982,12 @@ export class PushChannel {
         }
         // Already part of the applied prefix, or already waiting: a duplicate
         // must not run the business callback twice.
-        if (sequence <= this.resumeAfter() || this.pending.has(sequence)) {
+        if (
+          sequence <= this.consumed ||
+          sequence <= this.resumeAfter() ||
+          this.gapPositions.has(sequence) ||
+          this.pending.has(sequence)
+        ) {
           this.log("info", `ignored duplicate event sequence ${sequence.toString()}`);
           return;
         }
@@ -924,6 +1027,10 @@ export class PushChannel {
     this.received = 0n;
     this.applied = 0n;
     this.retentionFloor = 0n;
+    this.consumed = 0n;
+    this.gapPositions.clear();
+    this.streamState = "unverified";
+    this.historyComplete = false;
   }
 
   /**
@@ -934,6 +1041,10 @@ export class PushChannel {
    */
   private resetDrain(): void {
     this.pending.clear();
+    // A hole seen on a socket that is going away is replayed on the next one
+    // from the applied prefix, so the local cursor restarts there too.
+    this.gapPositions.clear();
+    this.consumed = this.applied;
     this.drainToken += 1;
     this.draining = false;
     this.received = this.applied;
@@ -952,7 +1063,7 @@ export class PushChannel {
    * returned `false` earlier, so the frame is still in the bounded queue.
    */
   public resumeDrain(): void {
-    if (this.draining || this.pending.size === 0) {
+    if (this.draining || (this.pending.size === 0 && this.gapPositions.size === 0)) {
       return;
     }
     void this.drain();
@@ -976,7 +1087,22 @@ export class PushChannel {
         if (token !== this.drainToken) {
           return;
         }
-        const next = this.resumeAfter() + 1n;
+        const next = this.consumed + 1n;
+        // A Fresh connection may have been told that everything before the
+        // eviction floor is gone. Stepping the cursor to the floor is not an
+        // application: nothing is reported as applied and the applied watermark
+        // stays where it was.
+        if (next <= this.retentionFloor) {
+          this.consumed = this.retentionFloor;
+          continue;
+        }
+        // A Gap is a recorded hole at a real Journal position. Stepping over it
+        // keeps the prefix moving without ever running the business callback or
+        // moving `applied`.
+        if (this.gapPositions.delete(next)) {
+          this.consumed = next;
+          continue;
+        }
         const entry = this.pending.get(next);
         if (entry === undefined) {
           return;
@@ -1012,6 +1138,7 @@ export class PushChannel {
           return;
         }
         this.pending.delete(next);
+        this.consumed = next;
         if (next > this.applied) {
           this.applied = next;
         }

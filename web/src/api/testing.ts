@@ -162,6 +162,8 @@ export function welcomeFrame(options: {
   readonly epoch?: string;
   readonly firstAvailableSequence?: number;
   readonly historyComplete?: boolean;
+  /** Capabilities echoed in Welcome.features; omitted keeps a pre-B-4 server. */
+  readonly features?: readonly string[];
 } = {}): ServerMessage {
   return create(ServerMessageSchema, {
     // Welcome is a control frame: its sequence never advances business
@@ -181,6 +183,55 @@ export function welcomeFrame(options: {
         epoch: options.epoch ?? "test-epoch",
         firstAvailableSequence: BigInt(options.firstAvailableSequence ?? 1),
         historyComplete: options.historyComplete ?? true,
+        ...(options.features === undefined
+          ? {}
+          : {
+              features: {
+                $typeName: "quant.v1.events.Features",
+                supported: [...options.features],
+              },
+            }),
+      },
+    },
+  });
+}
+
+/** Builds a `ServerMessage` carrying a `Gap`. */
+export function gapFrame(options: {
+  readonly sequence: number;
+  readonly afterSequence?: number;
+  readonly lostCount?: number;
+}): ServerMessage {
+  return create(ServerMessageSchema, {
+    sequence: BigInt(options.sequence),
+    requestId: "",
+    body: {
+      case: "gap",
+      value: {
+        $typeName: "quant.v1.events.Gap",
+        afterSequence: BigInt(options.afterSequence ?? 0),
+        lostCount: BigInt(options.lostCount ?? 1),
+      },
+    },
+  });
+}
+
+/** Builds a `ServerMessage` carrying a `ReplayComplete`. */
+export function replayCompleteFrame(
+  through: number,
+  replayed: number,
+  containsGap = false,
+): ServerMessage {
+  return create(ServerMessageSchema, {
+    sequence: 0n,
+    requestId: "",
+    body: {
+      case: "replayComplete",
+      value: {
+        $typeName: "quant.v1.events.ReplayComplete",
+        through: BigInt(through),
+        replayed: BigInt(replayed),
+        containsGap,
       },
     },
   });

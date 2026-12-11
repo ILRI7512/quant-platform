@@ -51,6 +51,14 @@ export function encodeHello(options: {
     resumeAfter: options.resumeAfter,
     epoch: options.epoch,
     resumeScope: [...(options.resumeScope ?? [])],
+    // B-4: a new client always states the capabilities it can honour. An old
+    // server ignores the unknown field and answers with an empty
+    // Welcome.features, which is deliberately read as "unverified" rather than
+    // as agreement.
+    features: {
+      $typeName: "quant.v1.events.Features",
+      supported: ["gap-frames"],
+    },
   };
   return create(ClientMessageSchema, {
     requestId: options.requestId,
@@ -145,6 +153,8 @@ export type DecodedFrame =
       readonly historyComplete: boolean;
       readonly resyncRequired: boolean;
       readonly epoch: string;
+      /** Capabilities the server declared; empty means a pre-negotiation server. */
+      readonly features: readonly string[];
     }
   | { readonly kind: "error"; readonly sequence: number; readonly code: number; readonly message: string }
   | {
@@ -163,6 +173,17 @@ export type DecodedFrame =
       readonly through: bigint;
       readonly replayed: bigint;
       readonly containsGap: boolean;
+    }
+  | {
+      /**
+       * A recorded hole in the stream. It takes a positive Journal position of
+       * its own, but it is not a business event: consuming it must never count
+       * as applying one.
+       */
+      readonly kind: "gap";
+      readonly sequence: number;
+      readonly afterSequence: bigint;
+      readonly lostCount: bigint;
     }
   | { readonly kind: "event"; readonly sequence: number; readonly event: PushEvent }
   | { readonly kind: "ignore" };
@@ -184,6 +205,7 @@ export function classify(message: ServerMessage): DecodedFrame {
         historyComplete: body.value.historyComplete,
         resyncRequired: body.value.resyncRequired,
         epoch: body.value.epoch,
+        features: body.value.features?.supported.slice() ?? [],
       };
     case "error":
       return {
@@ -231,6 +253,13 @@ export function classify(message: ServerMessage): DecodedFrame {
           health: toHealth(body.value),
           sequence,
         },
+      };
+    case "gap":
+      return {
+        kind: "gap",
+        sequence,
+        afterSequence: body.value.afterSequence,
+        lostCount: body.value.lostCount,
       };
     case "pong":
     case "ack":

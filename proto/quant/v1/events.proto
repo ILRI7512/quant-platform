@@ -143,12 +143,43 @@ message ServerMessage {
     quant.v1.common.Ack ack = 11;
     // Sent instead of any of the above when the server is about to stop.
     GoingAway going_away = 12;
-    // Field 13 is reserved for the Gap frame (D-13-C). Closing a recovery
-    // window must not take the number the gap will need.
+    // Signals that the server's own event stream lost events (D-13-C).
+    // Carries a Journal position of its own: it is written into the ring like
+    // any other frame so that it can be replayed and cannot be skipped by a
+    // subscriber that is already behind.
+    Gap gap = 13;
     // Sent once at the end of a successful recovery: the position up to which
     // the client may consider its history contiguous.
     ReplayComplete replay_complete = 14;
   }
+}
+
+// A hole in the recorded event stream.
+//
+// The pump lost events before it could journal them (its internal bus lagged),
+// so the Journal itself is missing a range. The frame records that fact at the
+// position where the server noticed it: sequence numbers after it continue
+// normally, but the client must treat the lost range as unavailable and
+// recover its state another way.
+message Gap {
+  // Highest sequence number the server believes it recorded contiguously.
+  // This is the last frame before the loss, not the first lost frame: a client
+  // can always replay through this number.
+  uint64 after_sequence = 1;
+  // Number of events the pump lost from its internal bus. This is a diagnostic
+  // count from the broadcaster, not a guarantee that exactly this many Journal
+  // positions are missing.
+  uint64 lost_count = 2;
+}
+
+// Capability negotiation. Clients declare the capabilities they require in
+// Hello.features; the server answers in Welcome.features with the subset both
+// sides support. Absent or empty means the pre-negotiation contract, so an old
+// client that cannot express requirements is treated as not requiring any.
+message Features {
+  // Capability tokens, e.g. "gap-frames". Unknown tokens are ignored by the
+  // receiver; a required token missing from Welcome is a hard failure.
+  repeated string supported = 1;
 }
 
 // End of a successful recovery window.
@@ -201,7 +232,10 @@ message Hello {
   // `Welcome.history_complete = false` rather than silently advancing the
   // client past events it never subscribed to.
   //
-  // Field 7 is reserved for capability negotiation (`features`).
+  // Capabilities the client requires on this connection (D-13-E). An old
+  // server ignores field 7 and answers with an empty Welcome.features, which
+  // the client must treat as unverified rather than as agreement.
+  Features features = 7;
   repeated Channel resume_scope = 6;
 }
 
@@ -226,14 +260,18 @@ message Welcome {
   // Lowest sequence number the server can still replay: one past the last
   // evicted frame, or the newest sequence + 1 when nothing has been evicted.
   // Together with `last_sequence` it describes the retained window; a position
-  // below this value cannot be bridged. Field 8 is reserved for `features`,
-  // field 9 was the withdrawn `replayed_through` and is never reused.
+  // below this value cannot be bridged. Field 9 was the withdrawn
+  // `replayed_through` and is never reused.
   uint64 first_available_sequence = 10;
   // False when the replay honoured `resume_after` but the history before it is
   // no longer fully retained. Orthogonal to `resync_required`: that flag says
   // the replay did not happen at all, this one says it happened over a window
   // with a hole in front of it.
   bool history_complete = 11;
+  // Capabilities in force for this connection: the intersection of what the
+  // client required and what the server supports (D-13-E). Empty means the
+  // server did not negotiate, e.g. because it predates this field.
+  Features features = 8;
 }
 
 message Subscribe {

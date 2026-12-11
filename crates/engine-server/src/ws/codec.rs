@@ -88,6 +88,7 @@ mod tests {
                     epoch: "test-epoch".into(),
                     first_available_sequence: 1,
                     history_complete: true,
+                    features: None,
                 },
             )),
         }

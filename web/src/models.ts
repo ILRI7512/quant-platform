@@ -271,6 +271,14 @@ export interface WelcomeObservation {
    * eviction stay explicit about carrying no bound.
    */
   readonly firstAvailableSequence?: bigint | null;
+  /**
+   * Capabilities declared by the server's Welcome. Empty means the server
+   * speaks the pre-negotiation contract; the client must then treat stream
+   * completeness as unverified rather than assume Gap frames will arrive.
+   */
+  readonly features?: readonly string[];
+  /** Convenience mirror of the gap-frames feature bit. */
+  readonly gapFrames?: boolean;
 }
 
 /** The authoritative recovery controller snapshot. */

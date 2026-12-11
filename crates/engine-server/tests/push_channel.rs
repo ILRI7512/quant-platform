@@ -78,6 +78,7 @@ async fn handshake(socket: &mut Socket, subscribe: Vec<pb_events::Channel>) -> p
                 subscribe: subscribe.iter().map(|c| *c as i32).collect(),
                 resume_after: 0,
                 epoch: String::new(),
+                features: None,
                 resume_scope: Vec::new(),
             })),
         },
@@ -147,6 +148,7 @@ async fn hello_resuming(
                 subscribe: subscribe.iter().map(|c| *c as i32).collect(),
                 resume_after,
                 epoch: epoch.to_owned(),
+                features: None,
                 resume_scope,
             })),
         },
@@ -185,6 +187,7 @@ async fn handshake_resuming(
                 subscribe: subscribe.iter().map(|c| *c as i32).collect(),
                 resume_after,
                 epoch: epoch.to_owned(),
+                features: None,
                 resume_scope: Vec::new(),
             })),
         },
@@ -377,6 +380,7 @@ async fn s02_control_frames_carry_no_stream_position() {
                 subscribe: vec![pb_events::Channel::Log as i32],
                 resume_after: 0,
                 epoch: String::new(),
+                features: None,
                 resume_scope: Vec::new(),
             })),
         },
@@ -498,6 +502,7 @@ async fn s02b_an_incompatible_protocol_ends_with_a_sequence_free_error() {
                 subscribe: vec![pb_events::Channel::Log as i32],
                 resume_after: 0,
                 epoch: String::new(),
+                features: None,
                 resume_scope: Vec::new(),
             })),
         },
@@ -1598,5 +1603,299 @@ async fn a_fresh_client_is_not_bound_by_a_previous_scope() {
     assert!(
         !welcome.resync_required,
         "a fresh client has no previous scope to violate"
+    );
+}
+
+/// Sends `Hello` declaring exactly `features` and returns the `Welcome`.
+async fn handshake_with_features(
+    socket: &mut Socket,
+    subscribe: Vec<pb_events::Channel>,
+    features: Vec<&str>,
+) -> pb_events::Welcome {
+    send(
+        socket,
+        pb_events::ClientMessage {
+            request_id: "hello-features".to_owned(),
+            body: Some(pb_events::client_message::Body::Hello(pb_events::Hello {
+                protocol: Some(pb_common::ProtocolVersion { major: 1, minor: 0 }),
+                client: "integration-test/1.0".to_owned(),
+                subscribe: subscribe.iter().map(|c| *c as i32).collect(),
+                resume_after: 0,
+                epoch: String::new(),
+                features: Some(pb_events::Features {
+                    supported: features.into_iter().map(str::to_owned).collect(),
+                }),
+                resume_scope: Vec::new(),
+            })),
+        },
+    )
+    .await;
+
+    match next_binary(socket)
+        .await
+        .expect("a Welcome is required")
+        .body
+    {
+        Some(pb_events::server_message::Body::Welcome(welcome)) => welcome,
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+}
+
+/// Sends a `Hello` that declares capabilities but expects no `Welcome`.
+async fn hello_declaring(socket: &mut Socket, features: Vec<&str>) {
+    send(
+        socket,
+        pb_events::ClientMessage {
+            request_id: "hello-declaring".to_owned(),
+            body: Some(pb_events::client_message::Body::Hello(pb_events::Hello {
+                protocol: Some(pb_common::ProtocolVersion { major: 1, minor: 0 }),
+                client: "integration-test/1.0".to_owned(),
+                subscribe: vec![pb_events::Channel::Log as i32],
+                resume_after: 0,
+                epoch: String::new(),
+                features: Some(pb_events::Features {
+                    supported: features.into_iter().map(str::to_owned).collect(),
+                }),
+                resume_scope: Vec::new(),
+            })),
+        },
+    )
+    .await;
+}
+
+/// G-02: a Gap is protocol evidence, not a channel-scoped business event.
+///
+/// A client subscribed only to LOG must still receive it; filtering it by
+/// channel would leave that client believing its history is contiguous.
+#[tokio::test]
+async fn g02_a_gap_reaches_a_client_subscribed_only_to_logs() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    // The capability is orthogonal to the channel filter under test.
+    handshake_with_features(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        vec!["gap-frames"],
+    )
+    .await;
+
+    let gap = engine.journal_handle().push_gap(None, 0, 2);
+    assert!(engine.frames_handle().publish(gap));
+
+    let message = next_after_recovery(&mut socket)
+        .await
+        .expect("a LOG-only subscriber must still receive a Gap");
+    assert!(
+        message.sequence > 0,
+        "a Gap is journalled and therefore carries a stream position"
+    );
+    match message.body {
+        Some(pb_events::server_message::Body::Gap(gap)) => {
+            assert_eq!(gap.after_sequence, 0);
+            assert_eq!(gap.lost_count, 2);
+        }
+        other => panic!("expected a Gap, got {other:?}"),
+    }
+}
+
+/// G-05: a Gap that has already been evicted is still missing history.
+///
+/// A fresh client starts at zero, so the ring's retained window cannot explain
+/// what came before it. Reporting a complete history here would let the client
+/// treat an unknown prefix as contiguous.
+#[tokio::test]
+async fn g05_an_evicted_gap_makes_a_fresh_history_incomplete() {
+    let mut config =
+        Config::from_toml_str(include_str!("../../../config/test.toml")).expect("test config");
+    config.websocket.journal_capacity = 3;
+    let engine = TestEngine::start_with(config).await;
+
+    // Put a Gap at sequence 1, then push enough events to evict it.
+    engine.journal_handle().push_gap(None, 0, 1);
+    for index in 0..6 {
+        engine.app.events().log(
+            &context(),
+            "info",
+            "integration-test",
+            &format!("gap-evict-probe-{index}"),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if engine.journal_handle().evicted_before() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let evicted = engine.journal_handle().evicted_before();
+    assert!(evicted >= 1, "the fixture must evict the Gap");
+
+    let mut socket = connect(&engine).await;
+    let welcome = handshake(&mut socket, vec![pb_events::Channel::Log]).await;
+    assert!(
+        !welcome.history_complete,
+        "history is not complete when the Gap that explains the hole was evicted"
+    );
+    assert_eq!(
+        welcome.first_available_sequence,
+        evicted + 1,
+        "the Welcome must anchor the client at the retained window"
+    );
+    // Dropping the socket is enough: G-05 is about what the Welcome admits,
+    // not about how a session that will never reach zero is later reclaimed.
+}
+
+/// G-06: a session that lags the fan-out ends; it must not invent a Gap.
+///
+/// The journal is written by the pump, not by readers. A slow session can only
+/// disconnect (SubscriberOverflow); recording its own Gap would misattribute a
+/// consumer backlog to a producer-side loss and corrupt the recovery contract.
+#[tokio::test]
+async fn g06_a_lagged_session_disconnects_without_writing_a_gap() {
+    let mut config =
+        Config::from_toml_str(include_str!("../../../config/test.toml")).expect("test config");
+    config.websocket.event_buffer = 1;
+    let engine = TestEngine::start_with(config).await;
+    let mut socket = connect(&engine).await;
+    handshake(&mut socket, vec![pb_events::Channel::Log]).await;
+
+    let before = engine.journal_handle().last_sequence();
+    let frames = engine.frames_handle();
+    // Publish straight to the fan-out: these frames are deliberately not
+    // journalled, so any journal growth would have to come from the session.
+    for index in 0..600_u64 {
+        let message = pb_events::ServerMessage {
+            sequence: before + 1 + index,
+            at: None,
+            request_id: String::new(),
+            body: Some(pb_events::server_message::Body::Log(pb_events::LogRecord {
+                level: "info".to_owned(),
+                target: "integration-test".to_owned(),
+                message: "x".repeat(32 * 1024),
+                ..Default::default()
+            })),
+        };
+        let _ = frames.publish(message);
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut away = None;
+    while std::time::Instant::now() < deadline {
+        match next_binary(&mut socket).await {
+            Some(message) => {
+                if let Some(pb_events::server_message::Body::GoingAway(reason)) = message.body {
+                    away = Some(reason);
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    let away = away.expect("a session that cannot keep up must be told why it is ending");
+    assert_eq!(
+        away.reason,
+        pb_events::CloseReason::SubscriberOverflow as i32,
+        "a consumer backlog is reported as SubscriberOverflow, not as a journal gap"
+    );
+    assert_eq!(
+        engine.journal_handle().last_sequence(),
+        before,
+        "the session must not journal any frame in response to its own lag"
+    );
+}
+
+/// K-02 / F-10: a client that never declared `gap-frames` cannot be shown a
+/// Gap it would ignore. The server ends the connection instead.
+#[tokio::test]
+async fn k02_an_old_client_is_disconnected_before_it_can_miss_a_gap() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    let welcome = handshake(&mut socket, vec![pb_events::Channel::Log]).await;
+    assert!(
+        welcome
+            .features
+            .as_ref()
+            .is_some_and(|features| features.supported.is_empty()),
+        "a client that declared nothing is not told it supports the Gap protocol"
+    );
+
+    let gap = engine.journal_handle().push_gap(None, 0, 1);
+    assert!(engine.frames_handle().publish(gap));
+
+    let message = next_after_recovery(&mut socket)
+        .await
+        .expect("the server must answer the unnegotiated Gap");
+    match message.body {
+        Some(pb_events::server_message::Body::GoingAway(reason)) => {
+            assert_eq!(
+                reason.reason,
+                pb_events::CloseReason::ProtocolError as i32,
+                "F-10 specifies PROTOCOL_ERROR for a missing Gap capability"
+            );
+            assert_eq!(
+                reason.retry_after_ms, 0,
+                "retrying cannot add a capability the client never declared"
+            );
+        }
+        Some(pb_events::server_message::Body::Gap(_)) => {
+            panic!("the Gap must not be delivered to a client that cannot handle it")
+        }
+        other => panic!("expected GoingAway, got {other:?}"),
+    }
+    assert!(
+        next_binary(&mut socket).await.is_none(),
+        "the connection must close after the protocol error"
+    );
+}
+
+/// B4-3: negotiation succeeds only when the client requires `gap-frames`.
+#[tokio::test]
+async fn capability_negotiation_announces_gap_frames() {
+    let engine = TestEngine::start().await;
+    let mut socket = connect(&engine).await;
+    let welcome = handshake_with_features(
+        &mut socket,
+        vec![pb_events::Channel::Log],
+        vec!["gap-frames"],
+    )
+    .await;
+    assert_eq!(
+        welcome
+            .features
+            .expect("the server must answer with its capabilities")
+            .supported,
+        vec!["gap-frames".to_owned()],
+        "the Welcome must advertise exactly what both sides support"
+    );
+}
+
+/// B4-3: a client that negotiates but lacks `gap-frames` is refused before any
+/// business frame is sent or journalled.
+#[tokio::test]
+async fn capability_negotiation_rejects_a_client_without_gap_frames() {
+    let engine = TestEngine::start().await;
+    let before = engine.journal_handle().last_sequence();
+    let mut socket = connect(&engine).await;
+    hello_declaring(&mut socket, vec!["some-other-feature"]).await;
+
+    let message = next_binary(&mut socket)
+        .await
+        .expect("the rejected handshake must be explained");
+    match message.body {
+        Some(pb_events::server_message::Body::GoingAway(reason)) => {
+            assert_eq!(reason.reason, pb_events::CloseReason::ProtocolError as i32);
+            assert_eq!(reason.retry_after_ms, 0);
+        }
+        Some(pb_events::server_message::Body::Welcome(_)) => {
+            panic!("a client missing a required capability must not receive a Welcome")
+        }
+        other => panic!("expected GoingAway, got {other:?}"),
+    }
+    assert!(next_binary(&mut socket).await.is_none());
+    assert_eq!(
+        engine.journal_handle().last_sequence(),
+        before,
+        "refusing a handshake must not consume a stream position"
     );
 }

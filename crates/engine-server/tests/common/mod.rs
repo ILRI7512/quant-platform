@@ -154,6 +154,15 @@ impl TestEngine {
     pub fn journal_handle(&self) -> quant_engine_server::ws::SharedJournal {
         self.push_state.journal().clone()
     }
+
+    /// Handle to the live frame fan-out.
+    ///
+    /// A test that publishes here reaches connected sessions without touching
+    /// the journal. That is the only way to make one session fall behind while
+    /// proving the session itself wrote no frame in response.
+    pub fn frames_handle(&self) -> std::sync::Arc<quant_engine_server::ws::FrameBus> {
+        self.push_state.frames()
+    }
 }
 
 impl Drop for TestEngine {

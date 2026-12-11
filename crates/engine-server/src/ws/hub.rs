@@ -246,6 +246,27 @@ impl EventJournal {
         message
     }
 
+    /// Records a `Gap` frame at the next sequence number.
+    ///
+    /// The gap goes through the same `push` as every other frame, so it gets
+    /// the only sequence number there is. It is not a second numbering entry
+    /// point: `after_sequence` is data carried by the frame, not its own
+    /// position in the ring.
+    pub fn push_gap(
+        &mut self,
+        at: Option<prost_types::Timestamp>,
+        after_sequence: u64,
+        lost_count: u64,
+    ) -> pb_events::ServerMessage {
+        self.push(
+            at,
+            pb_events::server_message::Body::Gap(pb_events::Gap {
+                after_sequence,
+                lost_count,
+            }),
+        )
+    }
+
     /// Highest sequence that has been evicted, 0 when nothing was lost.
     #[must_use]
     pub fn evicted_before(&self) -> u64 {
@@ -549,6 +570,20 @@ impl SharedJournal {
             Err(poisoned) => poisoned.into_inner(),
         };
         journal.push(at, body)
+    }
+
+    /// Records a `Gap` frame through the shared journal.
+    pub fn push_gap(
+        &self,
+        at: Option<prost_types::Timestamp>,
+        after_sequence: u64,
+        lost_count: u64,
+    ) -> pb_events::ServerMessage {
+        let mut journal = match self.inner.lock() {
+            Ok(journal) => journal,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        journal.push_gap(at, after_sequence, lost_count)
     }
 
     /// Highest sequence evicted from the ring.

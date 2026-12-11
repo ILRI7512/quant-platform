@@ -219,6 +219,9 @@ impl PushSubscriber {
                 subscribe: vec![pb_events::Channel::Log as i32],
                 resume_after: 0,
                 epoch: String::new(),
+                features: Some(pb_events::Features {
+                    supported: vec!["gap-frames".to_owned()],
+                }),
                 resume_scope: Vec::new(),
             })),
         };

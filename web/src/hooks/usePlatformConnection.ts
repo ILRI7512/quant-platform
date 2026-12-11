@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { CLIENT_ID, SystemApi, createTransport } from "../api/grpcWeb";
 import { PushChannel } from "../api/pushChannel";
-import type { ReplayCompleteInfo } from "../api/pushChannel";
+import type { GapObservation, ReplayCompleteInfo } from "../api/pushChannel";
 import { Channel } from "../gen/quant/v1/events_pb";
 import type {
   ComponentHealth,
@@ -508,6 +508,17 @@ export function usePlatformConnection(
 
   const channelRef = useRef<PushChannel | null>(null);
   const streamAbort = useRef<{ cancelled: boolean } | null>(null);
+  /**
+   * Gap frames seen while the recovery snapshot was not steady yet.
+   *
+   * A hole in the stream is a fact, not a business event: the transport reports
+   * it even when consumption is closed, so dropping it here would lose the one
+   * signal that says the stream is not continuous. The queue is tiny and bounded
+   * because a server emits one Gap per pump lag, not per lost event.
+   */
+  const pendingGaps = useRef<
+    { readonly streamGen: number; readonly gaps: readonly GapInterval[] }[]
+  >([]);
 
   // Build the push channel once; it supervises itself from then on.
   useEffect(() => {
@@ -559,6 +570,40 @@ export function usePlatformConnection(
           setFrames((current) => pushCapped(current, [{ sequence: event.sequence, status: event.health.status, components: [event.health] }], 50));
         }
         return true;
+      },
+      onGap: (gap: GapObservation, fence: TransactionFence) => {
+        // Gap.after_sequence is the last recorded anchor, not the first lost
+        // sequence, and lost_count is the number of events after it. The
+        // integrity record uses a half-open interval, so the missing business
+        // events are [anchor + 1, anchor + lost + 1).
+        if (gap.lostCount <= 0n) {
+          return;
+        }
+        const interval: GapInterval = {
+          fromSequence: gap.afterSequence + 1n,
+          toSequence: gap.afterSequence + gap.lostCount + 1n,
+        };
+        const state = recoveryRef.current;
+        if (state.phase !== "steady" || state.observedEpoch === null) {
+          if (pendingGaps.current.length >= 32) {
+            pendingGaps.current.shift();
+          }
+          pendingGaps.current.push({ streamGen: fence.streamGen, gaps: [interval] });
+          return;
+        }
+        const result = applyGapReport(state, {
+          epoch: state.observedEpoch,
+          gaps: [interval],
+          fence,
+        });
+        if (result.status === "applied") {
+          publishRecovery(result.state);
+        } else if (result.status !== "unchanged") {
+          if (pendingGaps.current.length >= 32) {
+            pendingGaps.current.shift();
+          }
+          pendingGaps.current.push({ streamGen: fence.streamGen, gaps: [interval] });
+        }
       },
       onWelcome: (welcome: WelcomeObservation, fence: TransactionFence) => {
         const result = applyWelcomeCallback(recoveryRef.current, welcome, fence);
@@ -700,6 +745,41 @@ export function usePlatformConnection(
       channel.resumeDrain();
     }
   }, [recovery, pushState]);
+
+  // B-4: a Gap that arrived before the snapshot became steady is recorded here.
+  // It belongs to the stream that produced it, so a queued hole from an older
+  // generation is discarded rather than attributed to the live one.
+  useEffect(() => {
+    if (recovery.phase !== "steady" || recovery.observedEpoch === null) {
+      return;
+    }
+    const queued = pendingGaps.current;
+    if (queued.length === 0) {
+      return;
+    }
+    pendingGaps.current = [];
+    let next = recovery;
+    for (const item of queued) {
+      if (item.streamGen !== recovery.streamGen) {
+        continue;
+      }
+      const result = applyGapReport(next, {
+        epoch: recovery.observedEpoch,
+        gaps: item.gaps,
+        fence: {
+          streamGen: recovery.streamGen,
+          batch: recovery.batch,
+          attempt: recovery.attempt,
+        },
+      });
+      if (result.status === "applied") {
+        next = result.state;
+      }
+    }
+    if (next !== recovery) {
+      publishRecovery(next);
+    }
+  }, [recovery, publishRecovery]);
 
   /** Runs the unary probe set: version, handshake, health. */
   const refresh = useCallback(() => {

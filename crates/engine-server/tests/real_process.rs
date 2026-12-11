@@ -357,6 +357,7 @@ async fn welcome(
                 subscribe: subscribe.iter().map(|channel| *channel as i32).collect(),
                 resume_after,
                 epoch: epoch.to_owned(),
+                features: None,
                 resume_scope: Vec::new(),
             })),
         },

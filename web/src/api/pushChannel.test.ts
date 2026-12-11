@@ -32,10 +32,13 @@ import {
   FakeSocket,
   SocketFactory,
   errorFrame,
+  gapFrame,
   goingAwayFrame,
   logFrame,
+  replayCompleteFrame,
   welcomeFrame,
 } from "./testing";
+import type { GapObservation } from "./pushChannel";
 import type {
   HistoryIncomplete,
   PushEvent,
@@ -75,6 +78,7 @@ function harness(
   const incomplete: HistoryIncomplete[] = [];
   const fatal: string[] = [];
   const epochs: string[] = [];
+  const gaps: GapObservation[] = [];
   const welcomes: { welcome: WelcomeObservation; fence: import("../models").TransactionFence }[] = [];
   const freshFailures: { reason: string; fence: import("../models").TransactionFence }[] = [];
   let recovery: RecoveryState | null =
@@ -118,6 +122,7 @@ function harness(
     onResync: (epoch) => epochs.push(epoch),
     onResynchronisationRequired: (request) => resyncRequests.push(request),
     onHistoryIncomplete: (info) => incomplete.push(info),
+    onGap: (gap) => gaps.push(gap),
     onFatal: (reason) => fatal.push(reason),
     onFreshFailure: (reason, fence) => freshFailures.push({ reason, fence }),
     onWelcome: (welcome, fence) => {
@@ -145,6 +150,7 @@ function harness(
     incomplete,
     fatal,
     epochs,
+    gaps,
     welcomes,
     freshFailures,
   };
@@ -228,6 +234,10 @@ function serveRejections(
     elapsed += retryAfterMs;
   }
   return factory.count;
+}
+
+function eventMessage(event: PushEvent | undefined): string | null {
+  return event?.kind === "log" ? event.entry.message : null;
 }
 
 /** Decodes every frame the socket received. */
@@ -1972,5 +1982,100 @@ describe("PushChannel D-30-A control frames", () => {
     third.deliver(goingAwayFrame(9, 0, CloseReason.SHUTDOWN));
     expect(away.channel.appliedSequence).toBe(0n);
     expect(away.channel.receivedSequence).toBe(0n);
+  });
+});
+
+describe("PushChannel B-4 Gap and capability negotiation", () => {
+  const quick = {
+    pingIntervalMs: 0,
+    backoff: { initialMs: 10, factor: 1, maxMs: 10, jitterMs: 0 },
+  } as const;
+
+  it("declares gap-frames in Hello", () => {
+    const { channel, factory } = harness(quick);
+    channel.connect();
+    factory.latest.open();
+    const [hello] = sentMessages(factory.latest);
+    if (hello?.body.case !== "hello") {
+      throw new Error("expected Hello");
+    }
+    expect(hello.body.value.features?.supported).toEqual(["gap-frames"]);
+  });
+
+  it("leaves the stream unverified when Welcome carries no features (K-01)", () => {
+    const { channel, factory } = harness(quick);
+    channel.connect();
+    factory.latest.open();
+    factory.latest.deliver(welcomeFrame());
+    expect(channel.currentStreamState).toBe("unverified");
+  });
+
+  it("marks a negotiated stream incomplete until ReplayComplete closes it", () => {
+    const { channel, factory } = harness(quick);
+    channel.connect();
+    factory.latest.open();
+    factory.latest.deliver(welcomeFrame({ features: ["gap-frames"] }));
+    expect(channel.currentStreamState).toBe("incomplete");
+    factory.latest.deliver(replayCompleteFrame(0, 0));
+    expect(channel.currentStreamState).toBe("complete");
+  });
+
+  it("consumes a Gap without applying it or moving either watermark", () => {
+    const { channel, factory, events, gaps } = harness(quick);
+    channel.connect();
+    factory.latest.open();
+    factory.latest.deliver(welcomeFrame({ features: ["gap-frames"] }));
+    factory.latest.deliver(logFrame(1, "before the hole"));
+    expect(channel.appliedSequence).toBe(1n);
+    expect(channel.receivedSequence).toBe(1n);
+
+    factory.latest.deliver(gapFrame({ sequence: 2, afterSequence: 1, lostCount: 2 }));
+
+    // The marker is a stream fact, never an applied event: it must not move
+    // the resume position, so a reconnect still asks for the last real event.
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0]?.sequence).toBe(2n);
+    expect(gaps[0]?.afterSequence).toBe(1n);
+    expect(gaps[0]?.lostCount).toBe(2n);
+    expect(channel.appliedSequence).toBe(1n);
+    expect(channel.receivedSequence).toBe(1n);
+    expect(channel.sequence).toBe(1n);
+    expect(channel.currentStreamState).toBe("incomplete");
+
+    // Consumption continues after the hole instead of stalling on it.
+    factory.latest.deliver(logFrame(3, "after the hole"));
+    expect(events).toHaveLength(2);
+    expect(events[1]?.kind).toBe("log");
+    expect(eventMessage(events[1])).toBe("quant_engine::test: after the hole");
+    expect(channel.appliedSequence).toBe(3n);
+    expect(channel.receivedSequence).toBe(3n);
+  });
+
+  it("delivers a Gap even when the business prefix has not caught up yet", () => {
+    const { channel, factory, events, gaps } = harness(quick);
+    channel.connect();
+    factory.latest.open();
+    factory.latest.deliver(welcomeFrame({ features: ["gap-frames"] }));
+    // A hole at 2 arrives before the event at 1 is applied: the report must
+    // still reach the application immediately, not wait behind the backlog.
+    factory.latest.deliver(gapFrame({ sequence: 2, afterSequence: 1, lostCount: 1 }));
+    expect(gaps).toHaveLength(1);
+    expect(channel.appliedSequence).toBe(0n);
+
+    factory.latest.deliver(logFrame(1, "delayed"));
+    factory.latest.deliver(logFrame(3, "later"));
+    expect(events).toHaveLength(2);
+    expect(channel.appliedSequence).toBe(3n);
+  });
+
+  it("reports a duplicate Gap once", () => {
+    const { channel, factory, gaps } = harness(quick);
+    channel.connect();
+    factory.latest.open();
+    factory.latest.deliver(welcomeFrame({ features: ["gap-frames"] }));
+    const gap = gapFrame({ sequence: 2, afterSequence: 1, lostCount: 1 });
+    factory.latest.deliver(gap);
+    factory.latest.deliver(gap);
+    expect(gaps).toHaveLength(1);
   });
 });

@@ -21,9 +21,13 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::conversion;
+use crate::protocol::{self, FrameKind};
 use crate::ws::channels;
 use crate::ws::codec::{self, CodecError};
 use crate::ws::hub::{FrameBus, ReplayOutcome, SharedJournal};
+
+/// Capability token a client declares when it can apply `Gap` semantics.
+pub const GAP_FRAMES_FEATURE: &str = "gap-frames";
 
 /// Connection-scoped outcome reported to the caller for logging and tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,8 +153,12 @@ pub async fn run(
     };
 
     let channels = handshake.granted;
+    let gap_frames = handshake.gap_frames;
+    // Gaps bypass the channel filter by construction: losing journal history is
+    // a fact about the stream, not about the channels this client selected.
     let keep = |message: &pb_events::ServerMessage| {
-        message_channel(message).is_some_and(|channel| channels.contains(&channel))
+        protocol::is_gap(message)
+            || message_channel(message).is_some_and(|channel| channels.contains(&channel))
     };
 
     // Subscribe only now, after the initial replay has been written: frames
@@ -176,12 +184,29 @@ pub async fn run(
         return SessionEnd::ProtocolViolation("bridge interval was evicted during recovery".into());
     }
 
+    // Fail closed before writing any part of the bridge: a client that cannot
+    // interpret a gap must not be handed a success-shaped recovery around one.
+    if !gap_frames && bridge.frames.iter().any(protocol::is_gap) {
+        let _ = send_going_away_with_retry(
+            &mut socket,
+            &app,
+            &connection_id,
+            pb_events::CloseReason::ProtocolError,
+            "gap-frames capability not declared",
+            0,
+        )
+        .await;
+        return SessionEnd::ProtocolViolation("gap-frames capability not declared".into());
+    }
+
     let through = bridge.through;
     let mut written = handshake.initial_written;
+    let mut contains_gap = handshake.contains_gap;
     for frame in &bridge.frames {
         if frame.sequence == super::hub::SEQUENCE_CONTROL {
             continue;
         }
+        contains_gap |= protocol::is_gap(frame);
         if send(&mut socket, frame, &config).await.is_err() {
             return SessionEnd::TransportError("failed to write bridged frame".into());
         }
@@ -230,7 +255,7 @@ pub async fn run(
             pb_events::ReplayComplete {
                 through,
                 replayed: written,
-                contains_gap: false,
+                contains_gap,
             },
         )),
     };
@@ -321,6 +346,38 @@ pub async fn run(
                         if message.sequence != super::hub::SEQUENCE_CONTROL
                             && message.sequence <= through
                         {
+                            continue;
+                        }
+                        // A gap is never filtered by subscription and never
+                        // queued behind business consumption. It is either
+                        // delivered to a capable client or it ends the session.
+                        if protocol::is_gap(&message) {
+                            if !gap_frames {
+                                warn!(
+                                    connection_id = %connection_id,
+                                    "connection cannot interpret gap frames; closing"
+                                );
+                                if send_going_away_with_retry(
+                                    &mut socket,
+                                    &app,
+                                    &connection_id,
+                                    pb_events::CloseReason::ProtocolError,
+                                    "gap-frames capability not declared",
+                                    0,
+                                ).await.is_err() {
+                                    return SessionEnd::TransportError(
+                                        "failed to write going-away".into(),
+                                    );
+                                }
+                                return SessionEnd::ProtocolViolation(
+                                    "gap-frames capability not declared".into(),
+                                );
+                            }
+                            if send(&mut socket, &message, &config).await.is_err() {
+                                return SessionEnd::TransportError(
+                                    "failed to write gap frame".into(),
+                                );
+                            }
                             continue;
                         }
                         if !message_in(&subscribed, &message) {
@@ -427,6 +484,11 @@ struct Handshake {
     through: u64,
     /// Journal frames written during the initial replay.
     initial_written: u64,
+    /// Whether this connection declared `gap-frames`. When false, the first
+    /// gap ends the connection instead of being delivered.
+    gap_frames: bool,
+    /// Whether the replayed range already contained a gap.
+    contains_gap: bool,
 }
 
 /// Two outcomes, because "the handshake was answered" is not the same as "the
@@ -551,6 +613,40 @@ async fn handshake(
     // 0`) is exempt: it has no prior state to be missing.
     let resync_required = unavailable || (hello.resume_after != 0 && !history_complete);
 
+    // Capability negotiation runs before any business frame is replayed or
+    // any subscription is taken. A client that participates in negotiation
+    // but does not support gap frames cannot safely consume this stream, so
+    // it is refused here rather than being handed a hole later. A client that
+    // sends no `features` at all predates negotiation; it is kept for
+    // compatibility and closed at the first gap instead (F-10 / K-02).
+    let negotiated = hello.features.is_some();
+    let gap_frames = hello.features.as_ref().is_some_and(|features| {
+        features
+            .supported
+            .iter()
+            .any(|name| name == GAP_FRAMES_FEATURE)
+    });
+    if negotiated && !gap_frames {
+        warn!(
+            connection_id = %connection_id,
+            "client negotiated features without gap-frames; refusing the connection"
+        );
+        return Err(reject_handshake(socket, config, "gap-frames capability not declared").await);
+    }
+    if !gap_frames && missed.iter().any(protocol::is_gap) {
+        warn!(
+            connection_id = %connection_id,
+            "legacy client would receive a gap during replay; refusing the connection"
+        );
+        return Err(reject_handshake(socket, config, "gap-frames capability not declared").await);
+    }
+    let contains_gap = missed.iter().any(protocol::is_gap);
+    let announced_features = if gap_frames {
+        vec![GAP_FRAMES_FEATURE.to_owned()]
+    } else {
+        Vec::new()
+    };
+
     let welcome = pb_events::Welcome {
         client: client.clone(),
         protocol: Some(conversion::protocol_to_proto(revision)),
@@ -561,6 +657,9 @@ async fn handshake(
         epoch,
         first_available_sequence: snapshot.evicted_before + 1,
         history_complete,
+        features: Some(pb_events::Features {
+            supported: announced_features,
+        }),
     };
 
     let message = pb_events::ServerMessage {
@@ -626,6 +725,8 @@ async fn handshake(
         granted,
         through: snapshot.through,
         initial_written: written,
+        gap_frames,
+        contains_gap,
     }))
 }
 
@@ -772,17 +873,23 @@ pub fn event_body(event: &EngineEvent) -> Option<pb_events::server_message::Body
 
 /// Channel of an already-encoded server message, used when replaying.
 fn message_channel(message: &pb_events::ServerMessage) -> Option<i32> {
-    match message.body.as_ref()? {
-        pb_events::server_message::Body::Log(_) => Some(pb_events::Channel::Log as i32),
-        pb_events::server_message::Body::Health(_) => Some(pb_events::Channel::Health as i32),
-        pb_events::server_message::Body::MarketTick(_) => Some(pb_events::Channel::Market as i32),
-        pb_events::server_message::Body::OrderStatus(_) => Some(pb_events::Channel::Orders as i32),
-        pb_events::server_message::Body::GoingAway(_)
-        | pb_events::server_message::Body::Welcome(_)
-        | pb_events::server_message::Body::Error(_)
-        | pb_events::server_message::Body::Pong(_)
-        | pb_events::server_message::Body::ReplayComplete(_)
-        | pb_events::server_message::Body::Ack(_) => Some(pb_events::Channel::System as i32),
+    let body = message.body.as_ref()?;
+    // Classification comes from the single shared predicate, never from a
+    // second match over the oneof. `Gap` maps to the system channel for
+    // bookkeeping, but delivery bypasses the filter entirely.
+    match protocol::classify_body(body) {
+        FrameKind::Control | FrameKind::Gap => Some(pb_events::Channel::System as i32),
+        FrameKind::Event => match body {
+            pb_events::server_message::Body::Log(_) => Some(pb_events::Channel::Log as i32),
+            pb_events::server_message::Body::Health(_) => Some(pb_events::Channel::Health as i32),
+            pb_events::server_message::Body::MarketTick(_) => {
+                Some(pb_events::Channel::Market as i32)
+            }
+            pb_events::server_message::Body::OrderStatus(_) => {
+                Some(pb_events::Channel::Orders as i32)
+            }
+            _ => None,
+        },
     }
 }
 
@@ -826,19 +933,23 @@ async fn send_going_away(
     reason: pb_events::CloseReason,
     detail: &str,
 ) -> Result<(), CodecError> {
+    send_going_away_with_retry(socket, app, connection_id, reason, detail, 1_000).await
+}
+
+/// Sends `GoingAway` with an explicit reconnect hint.
+///
+/// Capability refusals use zero: retrying cannot add a capability the client
+/// never declared, so a delay would only postpone a permanent outcome.
+async fn send_going_away_with_retry(
+    socket: &mut WebSocket,
+    app: &EngineApp,
+    connection_id: &str,
+    reason: pb_events::CloseReason,
+    detail: &str,
+    retry_after_ms: u32,
+) -> Result<(), CodecError> {
     let _ = (app, connection_id);
-    let message = pb_events::ServerMessage {
-        sequence: super::hub::SEQUENCE_CONTROL,
-        at: Some(conversion::now_timestamp()),
-        request_id: String::new(),
-        body: Some(pb_events::server_message::Body::GoingAway(
-            pb_events::GoingAway {
-                reason: reason as i32,
-                message: detail.to_owned(),
-                retry_after_ms: 1_000,
-            },
-        )),
-    };
+    let message = going_away_message(reason, detail, retry_after_ms);
     let bytes = codec::encode(&message, 1024 * 1024)?;
     let _ = socket
         .send(Message::Binary(axum::body::Bytes::from(bytes)))
@@ -847,6 +958,41 @@ async fn send_going_away(
     // in a half-open socket that the client would read as a network failure.
     let _ = socket.send(Message::Close(None)).await;
     Ok(())
+}
+
+/// Builds a `GoingAway` frame with an explicit reconnect hint.
+fn going_away_message(
+    reason: pb_events::CloseReason,
+    detail: &str,
+    retry_after_ms: u32,
+) -> pb_events::ServerMessage {
+    pb_events::ServerMessage {
+        sequence: super::hub::SEQUENCE_CONTROL,
+        at: Some(conversion::now_timestamp()),
+        request_id: String::new(),
+        body: Some(pb_events::server_message::Body::GoingAway(
+            pb_events::GoingAway {
+                reason: reason as i32,
+                message: detail.to_owned(),
+                retry_after_ms,
+            },
+        )),
+    }
+}
+
+/// Refuses a handshake whose capability negotiation cannot be honoured.
+///
+/// The close reason is `PROTOCOL_ERROR` and the retry hint is zero: the
+/// connection is not slow, it speaks a vocabulary this stream cannot use.
+async fn reject_handshake(
+    socket: &mut WebSocket,
+    config: &SessionConfig,
+    detail: &str,
+) -> SessionEnd {
+    let message = going_away_message(pb_events::CloseReason::ProtocolError, detail, 0);
+    let _ = send(socket, &message, config).await;
+    let _ = socket.send(Message::Close(None)).await;
+    SessionEnd::ProtocolViolation(detail.to_owned())
 }
 
 /// Reports a decode failure to the client, then ends the session.
@@ -925,6 +1071,8 @@ mod tests {
             pb_events::server_message::Body::Error(pb_common::ErrorDetail::default()),
             pb_events::server_message::Body::Pong(pb_events::Pong::default()),
             pb_events::server_message::Body::Ack(pb_common::Ack::default()),
+            pb_events::server_message::Body::Gap(pb_events::Gap::default()),
+            pb_events::server_message::Body::ReplayComplete(pb_events::ReplayComplete::default()),
         ];
         for body in bodies {
             let message = pb_events::ServerMessage {
@@ -937,6 +1085,12 @@ mod tests {
                 message_channel(&message).is_some(),
                 "every body must map to a channel"
             );
+            if matches!(message.body, Some(pb_events::server_message::Body::Gap(_))) {
+                assert_eq!(
+                    message_channel(&message),
+                    Some(pb_events::Channel::System as i32)
+                );
+            }
         }
     }
 

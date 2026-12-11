@@ -150,7 +150,7 @@ Gap 的频道归属：SYSTEM（仅供日志与诊断分类使用，不用于过�
 
 | Message | 新字段 | 编号 | 备注 |
 | --- | --- | --- | --- |
-| `Hello` | `repeated string features` | 6 | 既有 1–5 |
+| `Hello` | `repeated string features` | 7 | `resume_scope` 已占用 6 |
 | `Welcome` | `repeated string features` | 8 | 既有 1–7 |
 | `Welcome` | `uint64 first_available_sequence` | 10 | 9 保留不用（避免与已撤回的 `replayed_through` 混淆） |
 | `Welcome` | `bool history_complete` | 11 | |
@@ -687,7 +687,7 @@ EventBus → pump 检测 Lagged        [既有]
 
 ```proto
 message Hello {
-  repeated string features = 6;   // 客户端声明，例如 "gap-frames"
+  repeated string features = 7;   // 客户端声明，例如 "gap-frames"
 }
 message Welcome {
   repeated string features = 8;   // 服务端回显双方共有的能力
@@ -700,10 +700,12 @@ message Welcome {
 - **缺席即不支持**，不依赖默认值、不依赖 minor。
 - 客户端把 `Welcome.features` 缺少 `"gap-frames"` 解释为"服务端不会发 Gap" → `StreamState.unverified`。
 - 服务端把 `Hello.features` 缺少 `"gap-frames"` 解释为"不得向该连接发送 Gap"。
+- 客户端**声明了**能力清单但其中不含 `"gap-frames"`：握手阶段即拒绝（见 §9.7.3），不进入业务流。
+- 客户端**完全没有** `features` 字段（旧客户端）：保留连接，但按 §9.8 fail-closed——首个 Gap 到来时断开。
 
 ### 9.3 旧客户端的安全策略
 
-**新服务端 + 旧客户端**：在第一次需要写 Gap 时，若该连接未声明能力，服务端发送 `GoingAway(CLOSE_REASON_PROTOCOL_ERROR)` 并终止连接。
+**新服务端 + 旧客户端**：在第一次需要写 Gap 时，若该连接未声明能力，服务端发送 `GoingAway(CLOSE_REASON_PROTOCOL_ERROR, retry_after_ms=0)` 并终止连接。**新客户端**若声明了能力清单但缺少 `gap-frames`，服务端在握手阶段直接拒绝（§9.7.3）。
 
 理由：旧客户端一定会把 Gap 丢进 `ignore`（L-oneof），然后继续推进位置并应用不完整的增量。继续服务等于放任静默漏数据。终止连接至少让客户端看到一次普通断线，而普通断线它会处理。
 
@@ -776,12 +778,12 @@ message Welcome {
 
 | 项 | 规范 |
 | --- | --- |
-| 声明位置 | `Hello.features = 6`（`repeated string`） |
+| 声明位置 | `Hello.features = 7`（`repeated string`） |
 | 能力串 | `"gap-frames"`（新客户端） |
 | 服务端回显 | `Welcome.features = 8` 回显**双方交集** |
-| 服务端判定点 | **第一次需要写 Gap 时**，检查该连接 `Hello.features` 是否含 `gap-frames` |
-| 未声明时 | 发 `GoingAway(PROTOCOL_ERROR)` 并终止，**不写该 Gap、不写 ReplayComplete** |
-| 为什么要到"第一次"才判定 | 声明了能力的连接永不触发；未声明但从不出现 Gap 的连接也不该被踢 |
+| 服务端判定点 | ①握手阶段：`Hello.features` **存在**但缺少 `gap-frames` → 立即拒绝；②写 Gap 前：`Hello.features` **完全缺席**（旧客户端）→ 首次需要写 Gap 时拒绝 |
+| 未声明时 | 发 `GoingAway(PROTOCOL_ERROR, retry_after_ms=0)` 并终止，**不写该 Gap、不写 ReplayComplete** |
+| 为什么保留"第一次"判定 | 旧客户端没有 `features` 字段，无法在握手时表达"我支持"；对它只能在首次真实出现 Gap 时 fail-closed。已参与协商的新客户端缺失必需能力则没有继续服务的理由 |
 
 #### 9.7.4 为什么能力不进 `minor`
 
@@ -819,10 +821,10 @@ J-4 裁决：**Fail Closed**。细则分两端。
 因此：
 
 - **服务端无法强制一个不合作的对端停止重连。** 它只能拒绝以不完整的方式服务该对端。
-- 对于**我们的客户端**，这个状态在 M3.4 之后不会出现——它会声明能力。
+- 当前 Web 客户端收到 `PROTOCOL_ERROR` 时走 `enterFatal`（终态），不会自动重连；B-4 的集成测试也从服务端侧断言了这一点。
 - 对于**旧构建/第三方**，行为是"以指数退避重连"，即**频率有界、次数无界**，不是紧凑循环。
 
-这是一个已知限制，登记为 **D-31**（见 `TECHNICAL_DEBT.md`），处置建议：在 D-30 的客户端里把 `PROTOCOL_ERROR` 定为终态（9.8.2 第 4 条）；若将来需要服务端强制终止重连，则需要一个"不要重连"的显式字段——那是 Proto 变更，不在本阶段。
+D-31 仅剩"第三方客户端不合作"这一外部限制；本项目客户端已按 9.8.2 第 4 条把 `PROTOCOL_ERROR` 定为终态。若将来需要服务端强制终止第三方重连，则需要一个"不要重连"的显式字段——那是 Proto 变更，不在本阶段。
 
 ### 9.5 AUD-15 重审
 
