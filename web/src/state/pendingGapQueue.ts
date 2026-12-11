@@ -33,6 +33,22 @@ export interface PendingGapUpdate {
  * generation is replaced rather than merged: a hole from a superseded stream
  * says nothing about the live one.
  */
+/**
+ * D-34: the evidence that still forbids consumption for this stream, if any.
+ * A batch from a superseded generation is not evidence about the live one, so
+ * it resolves to null and the caller may proceed. Read-only; clearing stays at
+ * the single settlement point.
+ */
+export function resolvePendingGaps(
+  queued: PendingGapBatch | null,
+  streamGen: number,
+): PendingGapBatch | null {
+  if (queued === null || queued.gaps.length === 0 || queued.streamGen !== streamGen) {
+    return null;
+  }
+  return queued;
+}
+
 export function enqueuePendingGaps(
   current: PendingGapBatch | null,
   streamGen: number,

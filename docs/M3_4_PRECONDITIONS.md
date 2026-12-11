@@ -97,7 +97,7 @@
 | --- | --- |
 | 内容 | `Stream` / `Application` / `Transport` 三维状态；`mustResync` 统一契约；`Gap`、`ReplayComplete`、`resync_required` 三条路径同一恢复契约 |
 | 验收 | C-02…C-04、F-07…F-10 全绿；`resync_required` 与 `Gap` 不得出现两套语义 |
-| 状态 | ✅ **已实现**（2026-12-11，B-6）。新增 `web/src/state/recoveryDimensions.ts`（Stream/Application/Transport 三维投影）与 `pendingGapQueue.ts`（Gap 证据区间合并、超限折叠为保守 hull）；`recoveryController.ts` 新增唯一 `requestResync` 入口，`Gap`、`ReplayComplete.contains_gap`/不完整窗口、`Welcome.resync_required`/`GoingAway` 全部经同一事务（不自动确认、不推业务水位）；D-34/D-35/D-37 关闭。Web 250 passed + 28 skipped（`pushChannel` 87、`recoveryController` 104、`pendingGapQueue`/`recoveryDimensions` 新增）；Rust `push_channel` 含真实 socket 回放 Gap 用例；CI Run `48725078727` 四 Job 全绿。B-3 的 G-07/RB-08 仍待做；M3.4 仍不可开工。 |
+| 状态 | ✅ **已实现**（2026-12-11，B-6）。新增 `web/src/state/recoveryDimensions.ts`（Stream/Application/Transport 三维投影）与 `pendingGapQueue.ts`（Gap 证据区间合并、超限折叠为保守 hull）；`recoveryController.ts` 新增唯一 `requestResync` 入口，`Gap`、`ReplayComplete.contains_gap`/不完整窗口、`Welcome.resync_required`/`GoingAway` 全部经同一事务（不自动确认、不推业务水位）；D-34/D-35/D-37 关闭。Web 250 passed + 28 skipped（`pushChannel` 87、`recoveryController` 104、`pendingGapQueue`/`recoveryDimensions` 新增）；Rust `push_channel` 含真实 socket 回放 Gap 用例；CI Run `48725078727` 四 Job 全绿。验收前补修 pending Gap 与 `resumeDrain` 的时序竞态（`settleRecoveryConsumption` + `onEvent` 消费闸门，T1–T5 回归；Web 256 passed + 28 skipped）。B-3 的 G-07/RB-08 仍待做；M3.4 仍不可开工。 |
 
 ### B-10 · D-30-D / D-32：Web 客户端重同步闭环（本轮新增 BLOCKER）
 

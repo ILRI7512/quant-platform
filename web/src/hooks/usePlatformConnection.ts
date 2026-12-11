@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { CLIENT_ID, SystemApi, createTransport } from "../api/grpcWeb";
 import { PushChannel } from "../api/pushChannel";
-import type { GapObservation, ReplayCompleteInfo } from "../api/pushChannel";
+import type { GapObservation, PushChannelOptions, ReplayCompleteInfo } from "../api/pushChannel";
 import { Channel } from "../gen/quant/v1/events_pb";
 import type {
   ComponentHealth,
@@ -53,7 +53,11 @@ import {
   retryRecovery,
   stopRecovery,
 } from "../state/recoveryController";
-import { enqueuePendingGaps, type PendingGapBatch } from "../state/pendingGapQueue";
+import {
+  enqueuePendingGaps,
+  type PendingGapBatch,
+  resolvePendingGaps,
+} from "../state/pendingGapQueue";
 import { projectDimensions, type ConnectionDimensions } from "../state/recoveryDimensions";
 
 /** Everything the dashboard renders. */
@@ -101,6 +105,11 @@ export const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
 
 export interface PlatformConnectionOptions {
   readonly probeTimeoutMs?: number;
+  /**
+   * Test seam: constructs the push channel instead of opening a real socket.
+   * Production never sets this, so the hook still owns exactly one transport.
+   */
+  readonly channelFactory?: (options: PushChannelOptions) => PushChannel;
 }
 
 /**
@@ -358,6 +367,72 @@ export function applyWelcomeCallback(
 }
 
 /** Wires the two transports into one view. */
+/** The outcome of the one ordered consumption settlement. */
+export type ConsumptionAction = "gap_resync" | "gap_blocked" | "drained" | "idle";
+
+export interface ConsumptionSettlement {
+  readonly recovery: RecoveryState;
+  /** Only the two members settlement uses; tests can pass a spy. */
+  readonly channel: Pick<PushChannel, "currentStreamGen" | "resumeDrain">;
+  readonly pendingGap: PendingGapBatch | null;
+  readonly publishRecovery: (next: RecoveryState) => void;
+  readonly requestProbe: () => void;
+  readonly warn: (message: string) => void;
+}
+
+/**
+ * B-6 / D-34: settle consumption in exactly one order.
+ *
+ * Reaching `steady` proves the *recovery* state, not the *stream*. A Gap that
+ * was observed while the snapshot was rebuilding is still an unresolved hole.
+ * The queued evidence must therefore force the unified resync before any
+ * pending business frame is retried: `resumeDrain` skips a hole's position but
+ * then applies the next business event, which would let `applied` cross a gap
+ * we never resolved.
+ *
+ * Gap evidence from a superseded stream generation says nothing about the live
+ * stream, so it is discarded and the normal gate applies.
+ */
+export function settleRecoveryConsumption(ctx: ConsumptionSettlement): ConsumptionAction {
+  const queued = resolvePendingGaps(ctx.pendingGap, ctx.recovery.streamGen);
+  if (queued !== null && ctx.recovery.phase === "steady" && ctx.recovery.observedEpoch !== null) {
+    const fence: TransactionFence = {
+      streamGen: ctx.recovery.streamGen,
+      batch: ctx.recovery.batch,
+      attempt: ctx.recovery.attempt,
+    };
+    const result = applyGapReport(ctx.recovery, {
+      epoch: ctx.recovery.observedEpoch,
+      gaps: queued.gaps,
+      fence,
+    });
+    const recorded = result.status === "applied" ? result.state : ctx.recovery;
+    if (result.status === "applied") {
+      ctx.publishRecovery(recorded);
+    }
+    const next = requestResync(recorded, fence, "queued_gap");
+    if (next !== recorded) {
+      ctx.publishRecovery(next);
+      ctx.warn("a previously observed stream gap still requires a resync");
+      ctx.requestProbe();
+      return "gap_resync";
+    }
+    // A steady snapshot with a current fence always leaves through the line
+    // above. Blocking here rather than draining keeps the gate closed if that
+    // invariant is ever broken; it never invents a business event.
+    ctx.warn("a queued stream gap could not start a resync; consumption stays closed");
+    return "gap_blocked";
+  }
+  if (ctx.recovery.phase !== "steady") {
+    return "idle";
+  }
+  if (canConsume(guardIntegrityBinding(ctx.recovery), { streamGen: ctx.channel.currentStreamGen })) {
+    ctx.channel.resumeDrain();
+    return "drained";
+  }
+  return "idle";
+}
+
 export function usePlatformConnection(
   baseUrl = "",
   options: PlatformConnectionOptions = {},
@@ -366,6 +441,7 @@ export function usePlatformConnection(
   actions: ConnectionActions;
 } {
   const probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const channelFactory = options.channelFactory;
   const [server, setServer] = useState<ServerInfo | null>(null);
   const [handshake, setHandshake] = useState<Handshake | null>(null);
   const [health, setHealth] = useState<HealthReport | null>(null);
@@ -525,7 +601,7 @@ export function usePlatformConnection(
 
   // Build the push channel once; it supervises itself from then on.
   useEffect(() => {
-    const channel = new PushChannel({
+    const channelOptions: PushChannelOptions = {
       clientId: CLIENT_ID,
       channels: [Channel.HEALTH, Channel.LOG, Channel.SYSTEM],
       onLog: appendLog,
@@ -563,6 +639,13 @@ export function usePlatformConnection(
         const guarded = guardIntegrityBinding(recoveryRef.current);
         if (guarded !== recoveryRef.current) {
           publishRecovery(guarded);
+        }
+        // D-34: an unresolved hole in this generation forbids consumption even
+        // if a recovery snapshot just became steady. The transport may call
+        // this synchronously from a frame that beats the settlement effect, so
+        // the check must live here rather than only in the effect order.
+        if (resolvePendingGaps(pendingGaps.current, fence.streamGen) !== null) {
+          return false;
         }
         // D-04: an event from a superseded stream is not allowed to advance
         // the sequence or the business view. canConsume is the only gate.
@@ -760,70 +843,43 @@ export function usePlatformConnection(
         publishRecovery(next);
         setError(detail);
       },
-    });
+    };
+    const channel = channelFactory === undefined ? new PushChannel(channelOptions) : channelFactory(channelOptions);
     channelRef.current = channel;
     channel.connect();
     return () => {
       channel.close();
       channelRef.current = null;
     };
-  }, [appendLog, probeGate, publishRecovery, requestProbe]);
+  }, [appendLog, channelFactory, probeGate, publishRecovery, requestProbe]);
 
-  // D-30-A: a frame the business gate refused stays pending in the channel.
-  // When the recovery snapshot becomes consumable again, retry it even if the
-  // server sends nothing new. This is deliberately an effect rather than a
-  // timer: it runs exactly on the state change that makes consumption legal.
+  // B-6 / D-34: one settlement orders queued Gap evidence before the drain.
+  // Two independent effects lost this race: while they were declared in this
+  // order, reaching steady retried pending business frames before the queued
+  // hole started its resync. Both decisions now happen in one function.
   useEffect(() => {
     const channel = channelRef.current;
     if (channel === null) {
       return;
     }
-    if (canConsume(guardIntegrityBinding(recovery), { streamGen: channel.currentStreamGen })) {
-      channel.resumeDrain();
-    }
-  }, [recovery, pushState]);
-
-  // B-4: a Gap that arrived before the snapshot became steady is recorded here.
-  // It belongs to the stream that produced it, so a queued hole from an older
-  // generation is discarded rather than attributed to the live one.
-  useEffect(() => {
     if (recovery.phase !== "steady" || recovery.observedEpoch === null) {
       return;
     }
+    // The queue is cleared only at the settlement point, and only when the
+    // snapshot is steady: a non-steady render must not forget the evidence.
     const queued = pendingGaps.current;
-    if (queued === null || queued.gaps.length === 0) {
-      return;
-    }
     pendingGaps.current = null;
-    if (queued.streamGen !== recovery.streamGen) {
-      return;
-    }
-    const fence: TransactionFence = {
-      streamGen: recovery.streamGen,
-      batch: recovery.batch,
-      attempt: recovery.attempt,
-    };
-    const result = applyGapReport(recovery, {
-      epoch: recovery.observedEpoch,
-      gaps: queued.gaps,
-      fence,
+    settleRecoveryConsumption({
+      recovery,
+      channel,
+      pendingGap: queued,
+      publishRecovery,
+      requestProbe,
+      warn: (message) => {
+        appendLog({ at: new Date(), level: "warn", source: "websocket", message });
+      },
     });
-    const recorded = result.status === "applied" ? result.state : recovery;
-    // A queued hole is still a hole: reaching steady does not make it safe to
-    // consume across it. D-35 keeps the evidence, and this entry makes the
-    // same mustResync decision an in-band Gap would have made.
-    const next = requestResync(recorded, fence, "queued_gap");
-    if (next !== recovery) {
-      publishRecovery(next);
-      appendLog({
-        at: new Date(),
-        level: "warn",
-        source: "websocket",
-        message: "a previously observed stream gap still requires a resync",
-      });
-      requestProbe();
-    }
-  }, [recovery, publishRecovery, requestProbe, appendLog]);
+  }, [recovery, pushState, publishRecovery, requestProbe, appendLog]);
 
   /** Runs the unary probe set: version, handshake, health. */
   const refresh = useCallback(() => {
