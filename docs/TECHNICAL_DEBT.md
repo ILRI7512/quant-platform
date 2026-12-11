@@ -289,3 +289,14 @@ D-13-B（`65bfe63`）让服务端学会拒绝"不可证明的恢复"，但 Web �
 
 D-33 内部债务号一律写成 `D-33/D-xx`，避免与本文件的 `D-xx` 冲突。
 
+## 8. B-4 实施轮新增（2026-12-11）
+
+B-4（D-13-C/D/E）关闭后登记的非阻断项。三项均**不阻断 B-4**，也不改变 G-01…G-06、
+K-01…K-02 的结论。
+
+| ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| D-34 | Web 的 `applied` 可跨越 Gap：Gap 本身不推进水位，但其后业务帧应用成功时 `applied` 会推进到该帧（Gap@2 后 event3 → `applied=3`）。因此 `applied` 是"连续已处理业务前缀"，不是"无洞前缀" | S2 | P1 | open | B-6（D-30-B/C） | B-6 在收到 Gap 时执行应用状态重建/mustResync，并补"跨 Gap 恢复"测试；或在 B-6 中拆成"已处理前缀"与"已应用前缀"两个游标 |
+| D-35 | `usePlatformConnection` 的 `pendingGaps` 上限 32，溢出时 `shift()` 静默丢弃最旧 Gap 报告（恢复尚未到 steady 时） | S3 | P2 | open | B-6 | 改为按连续区间合并，或溢出时触发 resync/告警；补多 Gap 排队测试 |
+| D-36 | `session::message_channel` 对 `FrameKind::Event` 的嵌套映射仍有 `_ => None`；未来新增业务 `ServerMessage` 变体时编译器不会强制补频道映射，可能静默不投递 | S4 | P3 | open | 下一次协议扩展 | 将 Event 分类与频道映射合并为单一穷尽 match，或在 `protocol.rs` 的变体清单旁加编译期/测试守卫 |
+
