@@ -130,8 +130,18 @@ export interface PushChannelOptions {
    * upper layer can apply the D33-A predicates before mutating anything.
    */
   readonly readRecoveryState?: () => RecoveryState;
-  /** Called for each decoded event, with the stream generation that produced it. */
-  readonly onEvent?: (event: PushEvent, fence: StreamFence) => void;
+  /**
+   * Called for each decoded event, with the stream generation that produced it.
+   *
+   * The result decides whether the event counts as applied:
+   * - `true` or `void`: accepted; the continuous prefix advances;
+   * - `false`: not accepted yet; the frame stays pending and the drain stops;
+   * - a rejected promise or a thrown error: fatal; the prefix does not advance.
+   */
+  readonly onEvent?: (
+    event: PushEvent,
+    fence: StreamFence,
+  ) => boolean | void | Promise<boolean | void>;
   /** Called for connection diagnostics. */
   readonly onLog?: (entry: TransportLogEntry) => void;
   /** Called when the state changes. */
@@ -190,6 +200,15 @@ export interface PushChannelOptions {
    * would otherwise be an unbounded rebuild loop driven from above.
    */
   readonly maxResyncAttempts?: number;
+  /**
+   * Maximum number of decoded events waiting for application.
+   *
+   * Browsers cannot pause a WebSocket, so a full queue is treated as a lost
+   * connection: the socket is dropped and the server is asked to replay from
+   * the last applied position. The bound keeps a slow consumer from growing
+   * memory without limit. Defaults to 1024.
+   */
+  readonly maxBufferedEvents?: number;
   /** Randomness for jitter, for tests. */
   readonly random?: () => number;
 }
@@ -269,9 +288,29 @@ export class PushChannel {
   private state: PushState = "idle";
   /** Incremented exactly once for every socket this channel creates. */
   private streamGen = 0;
-  private lastSequence = 0n;
+  /** Highest event sequence parsed on the current stream. */
+  private received = 0n;
+  /** Highest sequence whose event the application accepted as applied. */
+  private applied = 0n;
   /**
-   * Epoch of the process {@link lastSequence} belongs to.
+   * History older than this was evicted before the client could receive it.
+   *
+   * It is a *floor*, not an application watermark: a Fresh connection whose
+   * Welcome says history is incomplete may resume after it because the gap
+   * is known to be unrecoverable, but it is never reported as applied.
+   */
+  private retentionFloor = 0n;
+  /** Events received but not yet accepted, keyed by sequence. Bounded. */
+  private readonly pending = new Map<
+    bigint,
+    { readonly event: PushEvent; readonly fence: StreamFence }
+  >();
+  /** True while one drain loop is awaiting the application. */
+  private draining = false;
+  /** Invalidates every older drain when the stream or queue is reset. */
+  private drainToken = 0;
+  /**
+   * Epoch of the process {@link applied} belongs to.
    *
    * A restarted server reuses sequence numbers from 1, so a position is only
    * meaningful together with the process that issued it. Empty means "no
@@ -302,6 +341,7 @@ export class PushChannel {
    */
   private freshTicket: RecoveryTicket | null = null;
   private readonly maxResyncAttempts: number;
+  private readonly maxBufferedEvents: number;
 
   public constructor(private readonly options: PushChannelOptions = {}) {
     this.url = resolveUrl(options.url ?? DEFAULT_URL);
@@ -313,6 +353,7 @@ export class PushChannel {
     this.pingIntervalMs = options.pingIntervalMs ?? 20_000;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 5_000;
     this.maxResyncAttempts = options.maxResyncAttempts ?? 5;
+    this.maxBufferedEvents = Math.max(1, Math.floor(options.maxBufferedEvents ?? 1024));
     this.random = options.random ?? Math.random;
   }
 
@@ -321,9 +362,24 @@ export class PushChannel {
     return this.state;
   }
 
-  /** Highest server sequence processed, for diagnostics and assertions. */
+  /** Position the next connection asks the server to resume after. */
   public get sequence(): bigint {
-    return this.lastSequence;
+    return this.resumeAfter();
+  }
+
+  /** Highest event sequence parsed on the current stream, for diagnostics. */
+  public get receivedSequence(): bigint {
+    return this.received;
+  }
+
+  /** Highest continuously applied event sequence, for diagnostics. */
+  public get appliedSequence(): bigint {
+    return this.applied;
+  }
+
+  /** Eviction floor from the latest Fresh Welcome, if any. */
+  public get retentionFloorSequence(): bigint {
+    return this.retentionFloor;
   }
 
   /** Channels currently subscribed. */
@@ -413,6 +469,7 @@ export class PushChannel {
     this.stopped = true;
     this.freshTicket = null;
     this.resyncNotified = false;
+    this.resetDrain();
     this.clearTimers();
     this.setState("closed");
     const socket = this.socket;
@@ -469,7 +526,7 @@ export class PushChannel {
       return;
     }
     this.discardSocket();
-    this.lastSequence = 0n;
+    this.resetStreamState();
     this.grantedChannels = [];
     this.resyncNotified = false;
     this.attempt = 0;
@@ -511,10 +568,13 @@ export class PushChannel {
 
   /** Opens one connection attempt. */
   private openOnce(initialState?: PushState): void {
+    // A new socket is a new stream: frames still waiting from the old one can
+    // never be applied to it, and an in-flight drain must lose its authority.
+    this.resetDrain();
     this.setState(
       initialState ??
         (this.attempt === 0
-          ? this.lastSequence > 0n
+          ? this.resumeAfter() > 0n
             ? "recovering"
             : "connecting"
           : "reconnecting"),
@@ -536,7 +596,7 @@ export class PushChannel {
         encodeHello({
           client: this.clientId,
           channels: this.channelSet,
-          resumeAfter: this.lastSequence,
+          resumeAfter: this.resumeAfter(),
           epoch: this.epoch,
           requestId: nextRequestId("hello"),
           resumeScope: this.grantedChannels,
@@ -569,6 +629,9 @@ export class PushChannel {
         return;
       }
       this.socket = null;
+      // The socket that carried any queued frames is gone. They are replayed
+      // from the applied prefix on the next connection, never applied here.
+      this.resetDrain();
       this.clearTimers();
       if (this.stopped) {
         this.setState("closed");
@@ -622,7 +685,7 @@ export class PushChannel {
 
     switch (decoded.kind) {
       case "welcome": {
-        const requested = this.lastSequence;
+        const requested = this.resumeAfter();
         // A position is only comparable within the process that issued it. If
         // the server's epoch changed, everything cached is stale: the number
         // must be dropped before it can be compared with the new stream, and
@@ -630,6 +693,9 @@ export class PushChannel {
         // here: the application must classify the Welcome before the transport
         // commits any of these consequences.
         const restarted = this.epoch !== "" && decoded.epoch !== this.epoch;
+        // Position this Welcome may recover from. An epoch change invalidates
+        // every cached sequence, so it is always zero for the new process.
+        const startPosition = restarted ? 0n : requested;
 
         // Caption the Welcome with the recovery transaction in force when it
         // arrived. The upper layer decides whether that generation is current;
@@ -637,7 +703,7 @@ export class PushChannel {
         const welcome: WelcomeObservation = {
           streamGen: frameFence.streamGen,
           epoch: decoded.epoch,
-          resumeAfter: restarted ? 0n : requested,
+          resumeAfter: startPosition,
           resyncRequired: decoded.resyncRequired,
           channels: decoded.grantedChannels.map(channelName),
           historyComplete: decoded.historyComplete,
@@ -674,7 +740,7 @@ export class PushChannel {
         // legacy void return). Only now may the transport act on it.
         this.clearHandshakeTimer();
         if (restarted) {
-          this.lastSequence = 0n;
+          this.resetStreamState();
           this.grantedChannels = [];
           this.log(
             "warn",
@@ -692,7 +758,7 @@ export class PushChannel {
             source: "welcome",
             cause: "unknown",
             detail: "server refused to recover the requested position",
-            resumeAfter: restarted ? 0n : requested,
+            resumeAfter: startPosition,
             firstAvailableSequence: decoded.firstAvailableSequence,
             retryAfterMs: null,
           });
@@ -703,7 +769,17 @@ export class PushChannel {
         this.resyncNotified = false;
         this.resyncAttempts = 0;
         this.grantedChannels = decoded.grantedChannels;
-        this.advanceTo(decoded.sequence);
+        // A Fresh connection starts at zero. If the server says the history
+        // before N is gone, the floor is N-1: resuming after it is honest
+        // (the gap is known and unrecoverable), while the floor itself is
+        // never reported as an applied event. A complete Fresh stays at 0.
+        if (startPosition === 0n) {
+          if (!decoded.historyComplete && decoded.firstAvailableSequence > 1n) {
+            this.retentionFloor = decoded.firstAvailableSequence - 1n;
+          } else if (decoded.historyComplete) {
+            this.retentionFloor = 0n;
+          }
+        }
         this.setState("open");
         // A replay that was honoured over a window with a hole in front of it is
         // usable but not complete. Reporting it separately keeps the upper layer
@@ -711,7 +787,7 @@ export class PushChannel {
         // the connection stays open.
         if (!decoded.historyComplete) {
           this.options.onHistoryIncomplete?.({
-            resumeAfter: restarted ? 0n : requested,
+            resumeAfter: startPosition,
             firstAvailableSequence: decoded.firstAvailableSequence,
             historyComplete: false,
           }, frameFence);
@@ -730,13 +806,11 @@ export class PushChannel {
         return;
       }
       case "error": {
-        this.advanceTo(decoded.sequence);
         this.log("error", `[${decoded.code}] ${decoded.message}`);
         this.failCurrent("server error frame");
         return;
       }
       case "goingAway": {
-        this.advanceTo(decoded.sequence);
         this.log("warn", `server going away: ${decoded.message}`);
         // The reason enum is the only machine-readable signal; the message text
         // is for humans and is never parsed for a cause.
@@ -745,7 +819,7 @@ export class PushChannel {
             source: "going-away",
             cause: "unknown",
             detail: decoded.message,
-            resumeAfter: this.lastSequence,
+            resumeAfter: this.resumeAfter(),
             firstAvailableSequence: null,
             retryAfterMs: decoded.retryAfterMs > 0 ? decoded.retryAfterMs : null,
           });
@@ -797,17 +871,42 @@ export class PushChannel {
         // channel is refusing or rebuilding must not reach the application,
         // whose state is by definition not consistent with it.
         if (this.state !== "open") {
-          this.log(
-            "warn",
-            `dropped a frame received while ${this.state}`,
+          this.log("warn", `dropped a frame received while ${this.state}`);
+          return;
+        }
+        const sequence = BigInt(decoded.sequence);
+        if (sequence <= 0n) {
+          this.enterFatal(
+            `event frame carried invalid sequence ${decoded.sequence}`,
+            frameFence,
           );
           return;
         }
-        // Advancing on every frame — not just health — is what makes
-        // resumption correct: the client must resume after the last frame it
-        // actually consumed, whatever its type.
-        this.advanceTo(decoded.sequence);
-        this.options.onEvent?.(decoded.event, frameFence);
+        // Already part of the applied prefix, or already waiting: a duplicate
+        // must not run the business callback twice.
+        if (sequence <= this.resumeAfter() || this.pending.has(sequence)) {
+          this.log("info", `ignored duplicate event sequence ${sequence.toString()}`);
+          return;
+        }
+        // Browsers cannot pause the TCP stream, so the honest degradation is
+        // to drop this socket and replay from the last applied position once
+        // the consumer catches up. The queue itself is never unbounded.
+        if (this.pending.size >= this.maxBufferedEvents) {
+          this.log(
+            "error",
+            `application backlog reached ${this.maxBufferedEvents} event(s); dropping the socket to replay from ${this.resumeAfter().toString()}`,
+          );
+          this.failCurrent("application backlog exceeded");
+          return;
+        }
+        if (sequence > this.received) {
+          this.received = sequence;
+        }
+        this.pending.set(sequence, { event: decoded.event, fence: frameFence });
+        // The drain is single-flight, but this call is deliberately not
+        // awaited: a synchronous callback must apply before this frame returns,
+        // and an asynchronous one is sequenced by the loop itself.
+        void this.drain();
         return;
       }
       case "ignore":
@@ -815,14 +914,114 @@ export class PushChannel {
     }
   }
 
-  /** Records a processed sequence number, never moving backwards. */
-  private advanceTo(sequence: number): void {
-    if (sequence <= 0) {
+  /** Position a resume request may honestly ask for. */
+  private resumeAfter(): bigint {
+    return this.applied > this.retentionFloor ? this.applied : this.retentionFloor;
+  }
+
+  /** Clears watermarks that belong to one epoch/stream. */
+  private resetPositions(): void {
+    this.received = 0n;
+    this.applied = 0n;
+    this.retentionFloor = 0n;
+  }
+
+  /**
+   * Drops queued frames and invalidates every drain that may still be running.
+   *
+   * The token check is what prevents an old asynchronous callback or its
+   * `finally` from touching a newer stream.
+   */
+  private resetDrain(): void {
+    this.pending.clear();
+    this.drainToken += 1;
+    this.draining = false;
+    this.received = this.applied;
+  }
+
+  /** Clears both the queued events and every position for a new stream. */
+  private resetStreamState(): void {
+    this.resetPositions();
+    this.resetDrain();
+  }
+
+  /**
+   * Lets the upper layer retry a pending event without waiting for a new frame.
+   *
+   * This is the recovery edge for `canConsume` turning true: the callback
+   * returned `false` earlier, so the frame is still in the bounded queue.
+   */
+  public resumeDrain(): void {
+    if (this.draining || this.pending.size === 0) {
       return;
     }
-    const next = BigInt(sequence);
-    if (next > this.lastSequence) {
-      this.lastSequence = next;
+    void this.drain();
+  }
+
+  /**
+   * Applies the continuous prefix, one event at a time.
+   *
+   * Only the sequence directly after `resumeAfter()` may run. A hole stops the
+   * loop; a callback returning `false` leaves its frame pending; a throw is
+   * fatal and never advances the prefix.
+   */
+  private async drain(): Promise<void> {
+    if (this.draining) {
+      return;
+    }
+    this.draining = true;
+    const token = this.drainToken;
+    try {
+      for (;;) {
+        if (token !== this.drainToken) {
+          return;
+        }
+        const next = this.resumeAfter() + 1n;
+        const entry = this.pending.get(next);
+        if (entry === undefined) {
+          return;
+        }
+        let outcome: boolean | void;
+        try {
+          const result = this.options.onEvent?.(entry.event, entry.fence);
+          if (typeof result === "object" && result !== null) {
+            outcome = await result;
+          } else {
+            outcome = result;
+          }
+        } catch (error) {
+          if (token !== this.drainToken) {
+            return;
+          }
+          this.log(
+            "error",
+            `application rejected event ${next.toString()}: ${String(error)}`,
+          );
+          this.enterFatal(
+            `event application failed at sequence ${next.toString()}`,
+            entry.fence,
+          );
+          return;
+        }
+        if (token !== this.drainToken) {
+          return;
+        }
+        if (outcome === false) {
+          // Not accepted yet. The frame stays pending and the next resumeDrain
+          // (or a later frame) retries from the same sequence.
+          return;
+        }
+        this.pending.delete(next);
+        if (next > this.applied) {
+          this.applied = next;
+        }
+      }
+    } finally {
+      // A stale drain must not clear the flag for the generation that
+      // replaced it; resetDrain already cleared it for that generation.
+      if (token === this.drainToken) {
+        this.draining = false;
+      }
     }
   }
 
@@ -856,6 +1055,9 @@ export class PushChannel {
 
   /** Drops the current socket without deciding what happens next. */
   private discardSocket(reason = "leaving session"): void {
+    // Even if the socket was already cleared, queued frames and an in-flight
+    // drain belong to the stream that is ending.
+    this.resetDrain();
     const socket = this.socket;
     this.socket = null;
     if (socket === null) {
@@ -895,6 +1097,9 @@ export class PushChannel {
       return;
     }
     this.discardSocket();
+    // The refusal invalidates the position it mentions. The request was built
+    // before this point and is what the upper layer receives.
+    this.resetPositions();
     this.clearTimers();
     this.setState("resync_required");
     this.log(

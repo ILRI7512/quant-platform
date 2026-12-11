@@ -164,7 +164,9 @@ export function welcomeFrame(options: {
   readonly historyComplete?: boolean;
 } = {}): ServerMessage {
   return create(ServerMessageSchema, {
-    sequence: BigInt(options.sequence ?? 1),
+    // Welcome is a control frame: its sequence never advances business
+    // watermarks, so the default mirror is zero rather than the first event.
+    sequence: BigInt(options.sequence ?? 0),
     requestId: "",
     body: {
       case: "welcome",

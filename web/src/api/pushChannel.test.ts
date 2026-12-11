@@ -39,6 +39,7 @@ import {
 import type {
   HistoryIncomplete,
   PushEvent,
+  StreamFence,
   PushState,
   ResyncRequest,
   TransportLogEntry,
@@ -55,6 +56,14 @@ function harness(
     readonly freshTicket?: RecoveryTicket;
     /** Per-Welcome application verdicts; omitted entries accept by returning void. */
     readonly welcomeDecisions?: (boolean | void)[];
+    /** Optional application verdict per event; omitted entries accept. */
+    readonly eventDecisions?: (boolean | void | Promise<boolean | void>)[];
+    /** Overrides the event callback entirely, for races and throws. */
+    readonly onEvent?: (
+      event: PushEvent,
+      fence: StreamFence,
+    ) => boolean | void | Promise<boolean | void>;
+    readonly maxBufferedEvents?: number;
   } = {},
 ) {
   const clock = new FakeClock();
@@ -91,10 +100,19 @@ function harness(
     ...(options.maxResyncAttempts === undefined
       ? {}
       : { maxResyncAttempts: options.maxResyncAttempts }),
+    ...(options.maxBufferedEvents === undefined
+      ? {}
+      : { maxBufferedEvents: options.maxBufferedEvents }),
     socketFactory: factory.factory,
     scheduler: clock,
     random: () => 0,
-    onEvent: (event) => events.push(event),
+    onEvent: (event, fence) => {
+      events.push(event);
+      if (options.onEvent !== undefined) {
+        return options.onEvent(event, fence);
+      }
+      return options.eventDecisions?.shift();
+    },
     onLog: (entry) => log.push(entry),
     onStateChange: (state) => states.push(state),
     onResync: (epoch) => epochs.push(epoch),
@@ -370,9 +388,12 @@ describe("PushChannel reconnect", () => {
     });
     channel.connect();
     factory.latest.open();
-    factory.latest.deliver(welcomeFrame({ sequence: 1 }));
-    factory.latest.deliver(logFrame(2, "first"));
-    factory.latest.deliver(logFrame(3, "second"));
+    // Welcome is a control frame and carries no business position. The
+    // applied prefix is built only by events 1, 2 and 3.
+    factory.latest.deliver(welcomeFrame());
+    factory.latest.deliver(logFrame(1, "first"));
+    factory.latest.deliver(logFrame(2, "second"));
+    factory.latest.deliver(logFrame(3, "third"));
 
     factory.latest.drop();
     clock.advance(50);
@@ -394,14 +415,16 @@ describe("PushChannel reconnect", () => {
     });
     channel.connect();
     factory.latest.open();
-    factory.latest.deliver(welcomeFrame({ sequence: 5 }));
-    factory.latest.deliver(logFrame(9, "ahead"));
+    factory.latest.deliver(welcomeFrame());
+    for (let sequence = 1; sequence <= 9; sequence += 1) {
+      factory.latest.deliver(logFrame(sequence, `frame ${sequence}`));
+    }
 
     factory.latest.drop();
     clock.advance(10);
     // A fresh connection replays from an older point; the client must keep 9.
     factory.latest.open();
-    factory.latest.deliver(welcomeFrame({ sequence: 1 }));
+    factory.latest.deliver(welcomeFrame());
     factory.latest.deliver(logFrame(3, "stale"));
 
     expect(channel.sequence).toBe(9n);
@@ -499,8 +522,8 @@ describe("PushChannel events", () => {
     const { channel, factory, events } = harness();
     channel.connect();
     factory.latest.open();
-    factory.latest.deliver(welcomeFrame({ sequence: 1 }));
-    factory.latest.deliver(logFrame(2, "engine ready"));
+    factory.latest.deliver(welcomeFrame());
+    factory.latest.deliver(logFrame(1, "engine ready"));
 
     expect(events).toHaveLength(1);
     const [event] = events;
@@ -741,7 +764,10 @@ describe("PushChannel recovery rejection", () => {
     channel.connect();
     const first = factory.latest;
     first.open();
-    first.deliver(welcomeFrame({ sequence: 5, epoch: "epoch-a" }));
+    first.deliver(welcomeFrame({ epoch: "epoch-a" }));
+    for (let sequence = 1; sequence <= 5; sequence += 1) {
+      first.deliver(logFrame(sequence, `refused frame ${sequence}`));
+    }
     expect(channel.sequence).toBe(5n);
 
     first.deliver(welcomeFrame({ sequence: 0, epoch: "epoch-a", resyncRequired: true }));
@@ -826,7 +852,10 @@ describe("PushChannel recovery rejection", () => {
     expect(channel.currentStreamGen).toBe(1);
     const first = factory.created[0]!;
     first.open();
-    first.deliver(welcomeFrame({ sequence: 5, epoch: "epoch-a" }));
+    first.deliver(welcomeFrame({ epoch: "epoch-a" }));
+    for (let sequence = 1; sequence <= 5; sequence += 1) {
+      first.deliver(logFrame(sequence, `generation frame ${sequence}`));
+    }
     expect(channel.sequence).toBe(5n);
     expect(welcomes).toEqual([1]);
 
@@ -1101,12 +1130,12 @@ describe("PushChannel recovery rejection", () => {
     channel.resumeConsumption();
     const fresh = factory.latest;
     fresh.open();
-    fresh.deliver(welcomeFrame({ sequence: 1 }));
+    fresh.deliver(welcomeFrame());
     expect(channel.currentState).toBe("open");
 
-    fresh.deliver(logFrame(2, "after the rebuild"));
+    fresh.deliver(logFrame(1, "after the rebuild"));
     expect(events).toHaveLength(1);
-    expect(channel.sequence).toBe(2n);
+    expect(channel.sequence).toBe(1n);
   });
 
   it("C-21 keeps the epoch-change path distinct from a refusal", () => {
@@ -1266,7 +1295,9 @@ describe("PushChannel recovery rejection", () => {
       url: "/ws",
       pingIntervalMs: 0,
       socketFactory: factory.factory,
-      onEvent: (event) => events.push(event),
+      onEvent: (event) => {
+        events.push(event);
+      },
       readRecoveryState: () => recovery,
       onStreamOpen: (fence) => {
         recovery = { ...recovery, streamGen: fence.streamGen };
@@ -1282,14 +1313,14 @@ describe("PushChannel recovery rejection", () => {
     channel.resumeConsumption();
     const socket = factory.latest;
     socket.open();
-    socket.deliver(welcomeFrame({ sequence: 1, epoch: "test-epoch", channels: 5 }));
+    socket.deliver(welcomeFrame({ epoch: "test-epoch", channels: 5 }));
     // Delivered in the same synchronous batch as the commit, with no yield.
-    socket.deliver(logFrame(2, "first frame after the rebuild"));
+    socket.deliver(logFrame(1, "first frame after the rebuild"));
 
     expect(fences[0]).toEqual({ streamGen: 1, batch: 1, attempt: 1 });
     expect(channel.currentState).toBe("open");
     expect(events).toHaveLength(1);
-    expect(channel.sequence).toBe(2n);
+    expect(channel.sequence).toBe(1n);
     expect(canConsume(recovery, { streamGen: 1 })).toBe(true);
 
     const [hello] = sentMessages(socket);
@@ -1328,7 +1359,9 @@ describe("PushChannel recovery rejection", () => {
       url: "/ws",
       pingIntervalMs: 0,
       socketFactory: factory.factory,
-      onEvent: (event) => events.push(event),
+      onEvent: (event) => {
+        events.push(event);
+      },
       readRecoveryState: () => recovery,
       onStreamOpen: (fence) => {
         recovery = { ...recovery, streamGen: fence.streamGen };
@@ -1436,7 +1469,8 @@ describe("Welcome ordering", () => {
     });
     const view = h.channel as unknown as {
       epoch: string;
-      lastSequence: bigint;
+      applied: bigint;
+      received: bigint;
       grantedChannels: readonly Channel[];
     };
     // Authorise a ticket-bound Fresh connection, then give the transport a
@@ -1444,7 +1478,8 @@ describe("Welcome ordering", () => {
     h.channel.resumeConsumption();
     const socket = h.factory.latest;
     view.epoch = "epoch-a";
-    view.lastSequence = 7n;
+    view.applied = 7n;
+    view.received = 7n;
     view.grantedChannels = [Channel.HEALTH, Channel.LOG];
     socket.open();
     return { ...h, view, socket };
@@ -1486,31 +1521,456 @@ describe("Welcome ordering", () => {
     channel.resumeConsumption();
     const socket = factory.latest;
     socket.open();
-    socket.deliver(welcomeFrame({ sequence: 1, epoch: "test-epoch", channels: 5 }));
-    socket.deliver(logFrame(2, "first frame after the rebuild"));
+    socket.deliver(welcomeFrame({ epoch: "test-epoch", channels: 5 }));
+    socket.deliver(logFrame(1, "first frame after the rebuild"));
 
     expect(channel.currentState).toBe("open");
     expect(events).toHaveLength(1);
-    expect(channel.sequence).toBe(2n);
+    expect(channel.sequence).toBe(1n);
   });
 
   it("an accepted epoch change still drops the cached position and notifies once", () => {
     const { channel, epochs, factory } = harness({ pingIntervalMs: 0 });
     const view = channel as unknown as {
       epoch: string;
-      lastSequence: bigint;
+      applied: bigint;
+      received: bigint;
+      retentionFloor: bigint;
     };
     view.epoch = "epoch-a";
-    view.lastSequence = 7n;
+    view.applied = 7n;
+    view.received = 7n;
 
     channel.connect();
     const socket = factory.latest;
     socket.open();
-    socket.deliver(welcomeFrame({ sequence: 9, epoch: "epoch-b", channels: 5 }));
+    socket.deliver(welcomeFrame({ epoch: "epoch-b", channels: 5 }));
 
     expect(epochs).toEqual(["epoch-b"]);
     expect(view.epoch).toBe("epoch-b");
-    expect(channel.sequence).toBe(9n);
+    // A Welcome is a control frame: it cannot carry the new epoch position.
+    // The old 7 belonged to the previous process and must be gone.
+    expect(channel.sequence).toBe(0n);
     expect(channel.currentState).toBe("open");
+  });
+});
+
+describe("PushChannel D-30-A continuous application", () => {
+  const quick = {
+    pingIntervalMs: 0,
+    backoff: { initialMs: 10, factor: 1, maxMs: 10, jitterMs: 0 },
+  } as const;
+
+  function openWith(
+    h: { readonly channel: PushChannel; readonly factory: SocketFactory },
+    welcome = welcomeFrame(),
+  ): FakeSocket {
+    h.channel.connect();
+    const socket = h.factory.latest;
+    socket.open();
+    socket.deliver(welcome);
+    return socket;
+  }
+
+  async function flush(): Promise<void> {
+    for (let index = 0; index < 8; index += 1) {
+      await Promise.resolve();
+    }
+  }
+
+  it("advances applied only after the callback accepts the event", () => {
+    const { channel, factory, events } = harness(quick);
+    const socket = openWith({ channel, factory });
+    socket.deliver(logFrame(1, "first"));
+    expect(events).toHaveLength(1);
+    expect(channel.appliedSequence).toBe(1n);
+    expect(channel.receivedSequence).toBe(1n);
+    expect(channel.sequence).toBe(1n);
+  });
+
+  it("stops at a hole and applies 2 then 3 when 2 arrives", () => {
+    const { channel, factory } = harness(quick);
+    const socket = openWith({ channel, factory });
+    socket.deliver(logFrame(1, "one"));
+    socket.deliver(logFrame(3, "three"));
+    expect(channel.appliedSequence).toBe(1n);
+    expect(channel.receivedSequence).toBe(3n);
+    expect(channel.sequence).toBe(1n);
+
+    socket.deliver(logFrame(2, "two"));
+    expect(channel.appliedSequence).toBe(3n);
+    expect(channel.receivedSequence).toBe(3n);
+  });
+
+  it("does not apply the same sequence twice", () => {
+    let calls = 0;
+    const { channel, factory } = harness({
+      ...quick,
+      onEvent: () => {
+        calls += 1;
+        return true;
+      },
+    });
+    const socket = openWith({ channel, factory });
+    socket.deliver(logFrame(1, "once"));
+    socket.deliver(logFrame(1, "duplicate"));
+    expect(calls).toBe(1);
+    expect(channel.appliedSequence).toBe(1n);
+  });
+
+  it("does not advance applied when the callback throws", () => {
+    let calls = 0;
+    const { channel, factory, fatal } = harness({
+      ...quick,
+      onEvent: () => {
+        calls += 1;
+        if (calls === 2) {
+          throw new Error("consumer failed");
+        }
+        return true;
+      },
+    });
+    const socket = openWith({ channel, factory });
+    socket.deliver(logFrame(1, "accepted"));
+    socket.deliver(logFrame(2, "rejected"));
+    expect(channel.appliedSequence).toBe(1n);
+    expect(channel.currentState).toBe("failed");
+    expect(fatal).toHaveLength(1);
+  });
+
+  it("does not advance applied while an asynchronous callback is unresolved", async () => {
+    let resolve: ((value: boolean | void) => void) | null = null;
+    const { channel, factory } = harness({
+      ...quick,
+      onEvent: () =>
+        new Promise<boolean | void>((done) => {
+          resolve = done;
+        }),
+    });
+    const socket = openWith({ channel, factory });
+    socket.deliver(logFrame(1, "pending"));
+    expect(channel.appliedSequence).toBe(0n);
+    expect(channel.receivedSequence).toBe(1n);
+
+    (resolve as ((value: boolean | void) => void) | null)?.(true);
+    await flush();
+    expect(channel.appliedSequence).toBe(1n);
+  });
+});
+
+describe("PushChannel D-30-A resume position", () => {
+  const quick = {
+    pingIntervalMs: 0,
+    backoff: { initialMs: 10, factor: 1, maxMs: 10, jitterMs: 0 },
+  } as const;
+
+  function openWith(
+    h: { readonly channel: PushChannel; readonly factory: SocketFactory },
+    welcome = welcomeFrame(),
+  ): FakeSocket {
+    h.channel.connect();
+    const socket = h.factory.latest;
+    socket.open();
+    socket.deliver(welcome);
+    return socket;
+  }
+
+  it("asks Hello to resume after applied, not after received", () => {
+    let calls = 0;
+    const { channel, clock, factory } = harness({
+      ...quick,
+      onEvent: () => {
+        calls += 1;
+        return calls <= 2;
+      },
+    });
+    const socket = openWith({ channel, factory });
+    socket.deliver(logFrame(1, "one"));
+    socket.deliver(logFrame(2, "two"));
+    socket.deliver(logFrame(3, "three"));
+    socket.deliver(logFrame(4, "four"));
+    expect(channel.appliedSequence).toBe(2n);
+    expect(channel.receivedSequence).toBe(4n);
+    expect(channel.sequence).toBe(2n);
+
+    socket.drop();
+    clock.advance(10);
+    const second = factory.latest;
+    second.open();
+    const [hello] = sentMessages(second);
+    if (hello?.body.case !== "hello") {
+      throw new Error("expected Hello");
+    }
+    expect(hello.body.value.resumeAfter).toBe(2n);
+  });
+
+  it("uses applied for a Welcome refusal and a RESYNC_REQUIRED request", () => {
+    const refused = harness({ ...quick, eventDecisions: [true, true] });
+    const first = openWith(refused);
+    first.deliver(logFrame(1, "one"));
+    first.deliver(logFrame(2, "two"));
+    first.deliver(welcomeFrame({ sequence: 0, resyncRequired: true }));
+    expect(refused.resyncRequests.at(-1)?.resumeAfter).toBe(2n);
+
+    const away = harness({ ...quick, eventDecisions: [true, true] });
+    const second = openWith(away);
+    second.deliver(logFrame(1, "one"));
+    second.deliver(logFrame(2, "two"));
+    second.deliver(goingAwayFrame(0, 100, CloseReason.RESYNC_REQUIRED));
+    expect(away.resyncRequests.at(-1)?.resumeAfter).toBe(2n);
+  });
+
+  it("sets a Fresh retention floor and continues from the first available event", () => {
+    const { channel, factory } = harness({
+      ...quick,
+      freshTicket: { batch: 1, attempt: 1, epoch: "test-epoch" },
+    });
+    channel.resumeConsumption();
+    const socket = factory.latest;
+    socket.open();
+    socket.deliver(
+      welcomeFrame({
+        sequence: 0,
+        firstAvailableSequence: 42,
+        historyComplete: false,
+      }),
+    );
+    expect(channel.retentionFloorSequence).toBe(41n);
+    expect(channel.appliedSequence).toBe(0n);
+    expect(channel.sequence).toBe(41n);
+
+    socket.deliver(logFrame(42, "first available"));
+    expect(channel.appliedSequence).toBe(42n);
+    expect(channel.sequence).toBe(42n);
+  });
+
+  it("does not set a retention floor for a complete Fresh history", () => {
+    const { channel, factory } = harness({
+      ...quick,
+      freshTicket: { batch: 1, attempt: 1, epoch: "test-epoch" },
+    });
+    channel.resumeConsumption();
+    const socket = factory.latest;
+    socket.open();
+    socket.deliver(welcomeFrame({ sequence: 0, historyComplete: true }));
+    expect(channel.retentionFloorSequence).toBe(0n);
+    expect(channel.sequence).toBe(0n);
+    socket.deliver(logFrame(1, "first"));
+    expect(channel.appliedSequence).toBe(1n);
+  });
+});
+
+describe("PushChannel D-30-A consumption and backlog", () => {
+  const quick = {
+    pingIntervalMs: 0,
+    backoff: { initialMs: 10, factor: 1, maxMs: 10, jitterMs: 0 },
+  } as const;
+
+  function openWith(h: { readonly channel: PushChannel; readonly factory: SocketFactory }): FakeSocket {
+    h.channel.connect();
+    const socket = h.factory.latest;
+    socket.open();
+    socket.deliver(welcomeFrame());
+    return socket;
+  }
+
+  it("keeps a refused event pending and retries it without a new frame", () => {
+    const { channel, factory, fatal } = harness({
+      ...quick,
+      eventDecisions: [false, true],
+    });
+    const socket = openWith({ channel, factory });
+    socket.deliver(logFrame(1, "held"));
+    expect(channel.appliedSequence).toBe(0n);
+    expect(channel.currentState).toBe("open");
+    expect(fatal).toHaveLength(0);
+
+    channel.resumeDrain();
+    expect(channel.appliedSequence).toBe(1n);
+  });
+
+  it("drops the socket instead of silently discarding a full backlog", () => {
+    const { channel, clock, factory, log } = harness({
+      ...quick,
+      maxBufferedEvents: 2,
+      eventDecisions: [true],
+    });
+    const socket = openWith({ channel, factory });
+    socket.deliver(logFrame(1, "applied"));
+    socket.deliver(logFrame(3, "hole"));
+    socket.deliver(logFrame(4, "hole"));
+    socket.deliver(logFrame(5, "overflow"));
+
+    expect(channel.appliedSequence).toBe(1n);
+    expect(channel.currentState).toBe("reconnecting");
+    expect(socket.closed).toBe(true);
+    expect(log.some((entry) => entry.message.includes("application backlog"))).toBe(true);
+
+    clock.advance(10);
+    const second = factory.latest;
+    second.open();
+    const [hello] = sentMessages(second);
+    if (hello?.body.case !== "hello") {
+      throw new Error("expected Hello");
+    }
+    expect(hello.body.value.resumeAfter).toBe(1n);
+  });
+});
+
+describe("PushChannel D-30-A asynchronous generation isolation", () => {
+  const quick = {
+    pingIntervalMs: 0,
+    backoff: { initialMs: 10, factor: 1, maxMs: 10, jitterMs: 0 },
+  } as const;
+
+  async function flush(): Promise<void> {
+    for (let index = 0; index < 8; index += 1) {
+      await Promise.resolve();
+    }
+  }
+
+  it("drops an old drain and lets a new generation apply independently", async () => {
+    const resolutions: ((value: boolean | void) => void)[] = [];
+    const { channel, clock, factory } = harness({
+      ...quick,
+      onEvent: () =>
+        new Promise<boolean | void>((resolve) => {
+          resolutions.push(resolve);
+        }),
+    });
+    channel.connect();
+    const first = factory.latest;
+    first.open();
+    first.deliver(welcomeFrame());
+    first.deliver(logFrame(1, "old one"));
+    first.deliver(logFrame(2, "old two"));
+    expect(resolutions).toHaveLength(1);
+
+    first.drop();
+    clock.advance(10);
+    const second = factory.latest;
+    second.open();
+    second.deliver(welcomeFrame());
+    second.deliver(logFrame(1, "new one"));
+    expect(resolutions).toHaveLength(2);
+
+    resolutions[0]?.(true);
+    await flush();
+    expect(channel.appliedSequence).toBe(0n);
+
+    // Delivering while the new generation is still draining must not start a
+    // second concurrent drain from the old generation's finally block.
+    second.deliver(logFrame(2, "new two"));
+    expect(resolutions).toHaveLength(2);
+
+    resolutions[1]?.(true);
+    await flush();
+    expect(channel.appliedSequence).toBe(1n);
+    expect(resolutions).toHaveLength(3);
+
+    resolutions[2]?.(true);
+    await flush();
+    expect(channel.appliedSequence).toBe(2n);
+  });
+
+  it("clears an old stream's pending queue before the next stream applies", () => {
+    const { channel, clock, factory } = harness({
+      ...quick,
+      eventDecisions: [false, true, true],
+    });
+    channel.connect();
+    const first = factory.latest;
+    first.open();
+    first.deliver(welcomeFrame());
+    first.deliver(logFrame(1, "held"));
+    first.deliver(logFrame(2, "also held"));
+
+    first.drop();
+    clock.advance(10);
+    const second = factory.latest;
+    second.open();
+    second.deliver(welcomeFrame());
+    second.deliver(logFrame(1, "new one"));
+    second.deliver(logFrame(2, "new two"));
+    expect(channel.appliedSequence).toBe(2n);
+  });
+
+  it("clears the old pending queue when a Fresh rebuild starts", () => {
+    const { channel, factory } = harness({
+      ...quick,
+      eventDecisions: [false, true, true],
+    });
+    channel.connect();
+    const first = factory.latest;
+    first.open();
+    first.deliver(welcomeFrame());
+    first.deliver(logFrame(1, "held"));
+    first.deliver(logFrame(2, "also held"));
+
+    channel.reset();
+    const second = factory.latest;
+    second.open();
+    second.deliver(welcomeFrame());
+    second.deliver(logFrame(1, "fresh one"));
+    second.deliver(logFrame(2, "fresh two"));
+    expect(channel.appliedSequence).toBe(2n);
+  });
+
+  it("does not let an old asynchronous result write after close", async () => {
+    let resolve: ((value: boolean | void) => void) | null = null;
+    const { channel, factory } = harness({
+      ...quick,
+      onEvent: () =>
+        new Promise<boolean | void>((done) => {
+          resolve = done;
+        }),
+    });
+    channel.connect();
+    const socket = factory.latest;
+    socket.open();
+    socket.deliver(welcomeFrame());
+    socket.deliver(logFrame(1, "inflight"));
+    expect(channel.appliedSequence).toBe(0n);
+
+    channel.close();
+    (resolve as ((value: boolean | void) => void) | null)?.(true);
+    await flush();
+    expect(channel.appliedSequence).toBe(0n);
+    expect(channel.currentState).toBe("closed");
+  });
+});
+
+describe("PushChannel D-30-A control frames", () => {
+  const quick = {
+    pingIntervalMs: 0,
+    backoff: { initialMs: 10, factor: 1, maxMs: 10, jitterMs: 0 },
+  } as const;
+
+  it("never advances business watermarks from Welcome, Error or GoingAway", () => {
+    const welcome = harness(quick);
+    welcome.channel.connect();
+    const first = welcome.factory.latest;
+    first.open();
+    first.deliver(welcomeFrame({ sequence: 9 }));
+    expect(welcome.channel.appliedSequence).toBe(0n);
+    expect(welcome.channel.receivedSequence).toBe(0n);
+
+    const failure = harness(quick);
+    failure.channel.connect();
+    const second = failure.factory.latest;
+    second.open();
+    second.deliver(welcomeFrame({ sequence: 9 }));
+    second.deliver(errorFrame(9, 1, "server error"));
+    expect(failure.channel.appliedSequence).toBe(0n);
+    expect(failure.channel.receivedSequence).toBe(0n);
+
+    const away = harness(quick);
+    away.channel.connect();
+    const third = away.factory.latest;
+    third.open();
+    third.deliver(welcomeFrame({ sequence: 9 }));
+    third.deliver(goingAwayFrame(9, 0, CloseReason.SHUTDOWN));
+    expect(away.channel.appliedSequence).toBe(0n);
+    expect(away.channel.receivedSequence).toBe(0n);
   });
 });

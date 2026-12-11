@@ -549,12 +549,16 @@ export function usePlatformConnection(
         // D-04: an event from a superseded stream is not allowed to advance
         // the sequence or the business view. canConsume is the only gate.
         if (!canConsume(guarded, fence)) {
-          return;
+          // D-30-A: the transport keeps this frame pending. Returning false is
+          // not a failure: the consumption gate opens later and resumeDrain
+          // retries this exact sequence without needing a new server frame.
+          return false;
         }
         setPushEvents((current) => pushCapped(current, [event], 50));
         if (event.kind === "health") {
           setFrames((current) => pushCapped(current, [{ sequence: event.sequence, status: event.health.status, components: [event.health] }], 50));
         }
+        return true;
       },
       onWelcome: (welcome: WelcomeObservation, fence: TransactionFence) => {
         const result = applyWelcomeCallback(recoveryRef.current, welcome, fence);
@@ -682,6 +686,20 @@ export function usePlatformConnection(
       channelRef.current = null;
     };
   }, [appendLog, probeGate, publishRecovery, requestProbe]);
+
+  // D-30-A: a frame the business gate refused stays pending in the channel.
+  // When the recovery snapshot becomes consumable again, retry it even if the
+  // server sends nothing new. This is deliberately an effect rather than a
+  // timer: it runs exactly on the state change that makes consumption legal.
+  useEffect(() => {
+    const channel = channelRef.current;
+    if (channel === null) {
+      return;
+    }
+    if (canConsume(guardIntegrityBinding(recovery), { streamGen: channel.currentStreamGen })) {
+      channel.resumeDrain();
+    }
+  }, [recovery, pushState]);
 
   /** Runs the unary probe set: version, handshake, health. */
   const refresh = useCallback(() => {
