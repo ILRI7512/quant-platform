@@ -329,3 +329,16 @@ B-3（D-13-B）的剩余两项验收已关闭。本节只记录证据与由此�
 | D-38 | `RecoveryGate` 与 `SessionConfig.recovery_gate` 是 `pub` 的测试注入面（`#[doc(hidden)]`、无配置/环境入口）。外部嵌入方若直接构造 `SessionConfig`，可让会话停在恢复阶段；生产二进制与 TOML 均无法触达 | S4 | P3 | open | 下一次测试设施调整 | 用 Cargo feature 或独立 test-support crate 承载该注入面，或改为仅在测试构建中存在的接口；在此之前保持 `doc(hidden)` 与默认 `None` |
 | D-39 | M3.4 前置测试矩阵仍有未执行项（40 项历史矩阵中的余项；关键路径已有 S-01…S-05、B-3 子集、G-01…G-06、K-01…K-02、C-01…C-28 等证据） | S3 | P2 | open | M3.4 实施/收尾 | 在 M3.4 中逐项执行，或按 `PUBLIC_MIGRATION_CLOSEOUT.md` §8 书面降级；不得把未执行项宣称为通过 |
 
+## 10. M3.4-B 实施轮新增（2026-12-12）
+
+M3.4-B 让单个真实 Worker 具备 hello 之后的 heartbeat、Stale、自然退出、
+graceful stop、强制终止和 wait/reap 生命周期。以下两项是实施中确认的
+**非阻断**限制：不改变 B-01…B-14 的结论，也不把 M3.4-C/D 的工作提前完成。
+
+| ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| D-40 | `WorkerHandle` 的取消安全边界是"Tokio runtime 仍存活"：`shutdown()` 的观察者可以取消而协调器继续停止/回收；`Drop` 只做有界 best-effort drain，不能 await。若调用方在 drop 之后立即销毁 runtime，协调器任务随 runtime 一起消失，子进程不再被本进程 wait/reap。另一个限制是不提供自动重启，退出后只报告 `Exited` | S3 | P2 | open | M3.4-D / engine-server 接线 | 生产接线必须 await `shutdown()` 或以进程级 supervisor 持有 runtime；自动重启由后续重启预算阶段实现 |
+| D-41 | B-13 无法在当前操作系统上稳定制造真实的 kill/wait 失败，因此"回收失败"路径用 `StopFailure` + `WorkerState::StopFailed` 的类型化投影与 200 字节截断单测守住，真实失败注入未覆盖 | S4 | P3 | open | M3.4-D 平台矩阵或独立 test-support 注入面 | 提供不进入生产产物的故障注入（如 test-only trait/fd），或由平台矩阵证明错误路径；在此之前不得宣称 B-13 是真实 OS 失败注入 |
+
+B 阶段另外确认：stderr 在生命周期内保持打开但不读取，完整的 stderr 排空和
+日志策略仍属于 M3.4-C，不在本阶段登记为新的 B 债。

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use quant_engine::health::{ComponentReport, Health};
 
-use crate::error::FailureReason;
+use crate::error::{FailureReason, StopFailure};
 
 /// Upper bound on `ComponentReport.detail`, in bytes.
 ///
@@ -122,6 +122,16 @@ pub enum WorkerState {
 
     /// The child exited after a clean shutdown, or the supervisor gave up on it.
     Stopped,
+
+    /// The supervisor could not prove that the child exited and was reaped.
+    ///
+    /// This is deliberately distinct from Stopped: claiming a clean stop while
+    /// the OS still owns a live or unreaped process would hide the exact defect
+    /// this state exists to report.
+    StopFailed {
+        /// The bounded stop-path diagnostic.
+        failure: StopFailure,
+    },
 }
 
 impl WorkerState {
@@ -192,6 +202,8 @@ impl WorkerState {
             Self::Stopping { .. } | Self::Stopped => {
                 (Health::Down, "stopped by operator".to_owned())
             }
+
+            Self::StopFailed { failure } => (Health::Down, format!("stop failed: {failure}")),
         };
 
         Some(ComponentReport {
@@ -420,6 +432,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_failure_is_down_and_names_the_reason() {
+        let state = WorkerState::StopFailed {
+            failure: StopFailure::new(
+                crate::error::StopFailureReason::WaitTimedOut,
+                "child did not exit",
+            ),
+        };
+        let report = state
+            .report("python-runtime", Instant::now())
+            .expect("must report");
+
+        assert_eq!(report.health, Health::Down);
+        assert!(
+            report
+                .detail
+                .starts_with("stop failed: child did not exit in time")
+        );
+    }
+
+    #[test]
     fn a_stopped_worker_is_down() {
         let report = WorkerState::Stopped
             .report("python-runtime", Instant::now())
@@ -461,6 +493,9 @@ mod tests {
             },
             WorkerState::Stopping { pid: 1 },
             WorkerState::Stopped,
+            WorkerState::StopFailed {
+                failure: StopFailure::new(crate::error::StopFailureReason::WaitTimedOut, "x"),
+            },
         ];
 
         let recorded: Vec<String> = states
