@@ -4,9 +4,11 @@
 - 定点修复：M4-A1-FIX，代码提交 47cbbe46058c5154081c37d61a09429878bf546d（父提交 072b3348836b61b837478055651ce769a9e91496）
 - 定点修复：M4-A1-FIX-02，代码提交 62a656fd5ea28d80959f127c5c37fb239456666b（父提交 4fa76539e4f2cdb518bb69a40727ab25b41f7420）
 - 仓库：ILRI7512/quant-platform（public）
-- 任务书：m14573，含周末开发模式补充指令
+- 任务书：m14573（M4-A1）与 m15499（M4-A1-FIX-02）
 - 分支：m4-a1-xauusdm-readonly
-- 代码提交：bf944c1610d991695f1b8aedb0361eed3787f0f9
+- A1 初始代码提交：bf944c1610d991695f1b8aedb0361eed3787f0f9
+- FIX-02 代码提交：62a656fd5ea28d80959f127c5c37fb239456666b
+- FIX-02 报告 HEAD：74f9fe266df4fb4f876bbe20446b140789aaa305（随后仅修正本页表头，最终 HEAD 见交付答复）
 - PR：https://github.com/ILRI7512/quant-platform/pull/13（open，未合并）
 - 最终结论：M4-A1-FIX-02 **READY WITH TECHNICAL DEBT**；PR #13 保持 open，等待最终人工审查。P0=0，P1=1（A1-D08），P2=5。
 - 券商来源：`BROKER_PROVENANCE=UNVERIFIED`，`MT5_TERMINAL_SMOKE=PARTIAL`。本机终端可读 XAUUSDm，但 FIX-02 后真实 `ranges` 在越界位置得到 `None` 并以 `API_RETURNED_NONE` 失败（A1-D08）；`company=MetaQuotes Ltd.` 是终端厂商，不是 Exness 身份验证。
