@@ -141,38 +141,58 @@ fn free_port() -> u16 {
 }
 
 fn engine_toml(workers: &[WorkerSpec], scratch: &Scratch) -> String {
+    engine_toml_with_websocket(workers, scratch, false, "127.0.0.1")
+}
+
+fn engine_toml_with_websocket(
+    workers: &[WorkerSpec],
+    scratch: &Scratch,
+    websocket_enabled: bool,
+    websocket_host: &str,
+) -> String {
     let grpc_port = free_port();
     let mut ws_port = free_port();
     while ws_port == grpc_port {
         ws_port = free_port();
     }
     let mut text = format!(
-        "mode = \"core\"\n\n\
-         [server]\n\
-         host = \"127.0.0.1\"\n\
-         port = {grpc_port}\n\
-         allowed_origins = []\n\
-         max_message_bytes = 4194304\n\n\
-         [websocket]\n\
-         enabled = false\n\
-         host = \"127.0.0.1\"\n\
-         port = {ws_port}\n\
-         path = \"/ws\"\n\
-         allowed_origins = []\n\
-         max_frame_bytes = 4194304\n\
-         event_buffer = 64\n\
-         journal_capacity = 64\n\
-         heartbeat_ms = 5000\n\n\
-         [logging]\n\
-         level = \"warn\"\n\
-         json = false\n\n\
-         [safety]\n\
-         live_trading_enabled = false\n\
-         read_only_account = true\n\n\
-         [tls]\n\
-         enabled = false\n\
-         cert_path = \"\"\n\
-         key_path = \"\"\n\n"
+        r#"mode = "core"
+
+[server]
+host = "127.0.0.1"
+port = {grpc_port}
+allowed_origins = []
+max_message_bytes = 4194304
+
+[websocket]
+enabled = {websocket_enabled}
+host = {websocket_host}
+port = {ws_port}
+path = "/ws"
+allowed_origins = []
+max_frame_bytes = 4194304
+event_buffer = 64
+journal_capacity = 64
+heartbeat_ms = 5000
+
+[logging]
+level = "warn"
+json = false
+
+[safety]
+live_trading_enabled = false
+read_only_account = true
+
+[tls]
+enabled = false
+cert_path = ""
+key_path = ""
+
+"#,
+        websocket_enabled = websocket_enabled,
+        websocket_host = literal(websocket_host),
+        ws_port = ws_port,
+        grpc_port = grpc_port,
     );
     for worker in workers {
         text.push_str(&worker.toml(scratch));
@@ -181,24 +201,31 @@ fn engine_toml(workers: &[WorkerSpec], scratch: &Scratch) -> String {
     text
 }
 
-async fn start_engine(workers: &[WorkerSpec], scratch: &Scratch) -> RunningEngine {
-    let raw = engine_toml(workers, scratch);
-    let config = Config::from_toml_str(&raw)
-        .unwrap_or_else(|error| panic!("generated configuration must validate: {error}\n{raw}"));
+async fn start_engine_from_raw(raw: &str) -> RunningEngine {
+    let config = Config::from_toml_str(raw).unwrap_or_else(|error| {
+        panic!("generated configuration must validate: {error}; raw={raw}")
+    });
     timeout(START_TIMEOUT, RunningEngine::start(&config))
         .await
         .expect("engine startup is bounded")
         .expect("engine startup must succeed")
 }
 
-async fn start_error(workers: &[WorkerSpec], scratch: &Scratch) -> String {
-    let raw = engine_toml(workers, scratch);
-    let config = Config::from_toml_str(&raw).expect("generated configuration must validate");
+async fn start_engine(workers: &[WorkerSpec], scratch: &Scratch) -> RunningEngine {
+    start_engine_from_raw(&engine_toml(workers, scratch)).await
+}
+
+async fn start_error_from_raw(raw: &str) -> String {
+    let config = Config::from_toml_str(raw).expect("generated configuration must validate");
     match timeout(START_TIMEOUT, RunningEngine::start(&config)).await {
         Ok(Err(error)) => format!("{error:#}"),
         Ok(Ok(_engine)) => panic!("engine startup must fail"),
         Err(_) => panic!("engine startup is bounded"),
     }
+}
+
+async fn start_error(workers: &[WorkerSpec], scratch: &Scratch) -> String {
+    start_error_from_raw(&engine_toml(workers, scratch)).await
 }
 
 #[cfg(windows)]
@@ -562,5 +589,58 @@ async fn e14_expired_deadline_reports_timeout_not_stopped() {
     );
 
     drop(engine);
+    assert_process_gone(pid).await;
+}
+
+#[tokio::test]
+async fn e17_invalid_websocket_address_is_rejected_before_any_worker_spawns() {
+    let scratch = Scratch::new("e17");
+    let worker = WorkerSpec::simple("python-runtime", "heartbeat");
+    // localhost:port is a valid loopback host for configuration validation but
+    // is not a SocketAddr. Startup must reject it before spawning a child.
+    let raw = engine_toml_with_websocket(&[worker], &scratch, true, "localhost");
+    let error = start_error_from_raw(&raw).await;
+
+    assert!(
+        error.contains("invalid websocket bind address"),
+        "unexpected startup error: {error}"
+    );
+    assert!(
+        error.contains("localhost"),
+        "error must name the address: {error}"
+    );
+    assert!(
+        !scratch.pid_file("python-runtime").exists(),
+        "no worker may have been spawned for an invalid WebSocket address"
+    );
+    sleep(Duration::from_millis(200)).await;
+    assert!(
+        !scratch.pid_file("python-runtime").exists(),
+        "a rejected startup must not spawn a worker later"
+    );
+}
+
+#[tokio::test]
+async fn e18_websocket_and_worker_start_and_stop_together() {
+    let scratch = Scratch::new("e18");
+    let worker = WorkerSpec::simple("python-runtime", "heartbeat");
+    let raw = engine_toml_with_websocket(&[worker], &scratch, true, "127.0.0.1");
+    let mut engine = start_engine_from_raw(&raw).await;
+
+    let push_addr = engine.push_addr().expect("WebSocket listener is bound");
+    let pid = engine.worker_pids()[0];
+    assert_eq!(engine.worker_count(), 1);
+    timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(push_addr),
+    )
+    .await
+    .expect("WebSocket listener accepts")
+    .expect("connect to the WebSocket listener");
+
+    let report = engine.shutdown().await;
+    assert!(report.push_stopped, "report: {report:?}");
+    assert!(report.workers.all_stopped(), "report: {:?}", report.workers);
+    assert!(report.clean(), "report: {report:?}");
     assert_process_gone(pid).await;
 }
