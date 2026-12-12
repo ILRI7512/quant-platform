@@ -8,6 +8,7 @@ any mode that can hang so the test can prove the child was reaped.
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -342,6 +343,23 @@ def main() -> None:
         hello()
         print("{not json", flush=True)
         time.sleep(60)
+        return
+
+    if mode == "orphan-pipes":
+        # D-43 real-pipe injection: start a grandchild that inherits both
+        # pipes, report its pid, then exit. The pipes stay open after this
+        # process is reaped, so both readers outlive the READER_SETTLE_GRACE
+        # and take the abort path for real. The grandchild exits on its own,
+        # and the test kills it as soon as it has observed the abort.
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.DEVNULL,
+            stdout=sys.stdout,
+            stderr=sys.stderr,
+        )
+        with open(output, "w", encoding="utf-8") as handle:
+            handle.write(str(holder.pid))
+        hello()
         return
 
     print("unknown fixture mode: " + mode, file=sys.stderr)

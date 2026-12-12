@@ -12,14 +12,22 @@
 //! channels, not a second supervisor. Keeping the child in one task is what
 //! makes duplicate wait/reap and duplicate kill impossible by construction.
 //!
+//! # Runtime independence
+//!
+//! The coordinator does not run on the caller's Tokio runtime. M3.4-D moved it
+//! onto one dedicated current-thread runtime owned by a named OS thread, so
+//! destroying the runtime that called WorkerHandle::start cannot cancel the
+//! task that owns the Child. That thread is the only owner of the child: it
+//! alone kills and waits, and its runtime lives until the stop/reap sequence
+//! has returned.
+//!
 //! # Cancellation
 //!
-//! The lifecycle task is deliberately not exposed as an abortable handle. If a
-//! caller cancels the future returned by WorkerHandle::shutdown, only the
-//! observer is cancelled; the lifecycle task still performs the bounded stop and
-//! reap. Dropping a WorkerHandle requests the same stop and detaches a bounded
-//! drain task. A caller that needs to know the outcome must call
-//! WorkerHandle::shutdown and await it.
+//! If a caller cancels the future returned by WorkerHandle::shutdown, only the
+//! observer is cancelled; the supervisor thread still performs the bounded stop
+//! and reap. Dropping a WorkerHandle sends the same stop request and detaches
+//! the thread, which finishes on its own. A caller that needs to know the
+//! outcome must call WorkerHandle::shutdown and await it.
 //!
 //! # Scope
 //!
@@ -37,7 +45,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use quant_engine::config::workers::WorkerConfig;
@@ -84,9 +91,6 @@ const EOF_EXIT_GRACE: Duration = Duration::from_millis(100);
 /// absurd duration must not become an instant-arithmetic panic. One day is far
 /// beyond any real shutdown.
 const MAX_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
-
-/// The fixed, non-configurable grace after dropping a handle.
-const DROP_REAP_GRACE: Duration = Duration::from_secs(1);
 
 /// How the lifecycle task observed the end of the process.
 enum EndReason {
@@ -171,14 +175,14 @@ pub struct WorkerHandle {
     pid: u32,
     /// Latest state, published by the lifecycle task.
     state: watch::Receiver<WorkerState>,
-    /// Commands to the single lifecycle coordinator.
+    /// Commands to the supervisor thread.
     commands: mpsc::Sender<LifecycleCommand>,
-    /// Join handle for the coordinator, taken by shutdown.
-    lifecycle: Option<JoinHandle<LifecycleOutcome>>,
+    /// Terminal outcome published by the supervisor thread, or None while it
+    /// is still stopping. A watch, not a oneshot, so a cancelled shutdown
+    /// observer can still observe the same outcome later.
+    outcome: watch::Receiver<Option<StopReport>>,
     /// Cached terminal outcome, making repeated shutdown idempotent.
     report: Option<StopReport>,
-    /// Upper bound for the drop-time drain task.
-    cleanup_budget: Duration,
     /// Bounded log queue. Taken at most once by the caller; if it is never
     /// taken, the queue fills and later events are counted as dropped.
     logs: Option<mpsc::Receiver<LogEvent>>,
@@ -220,44 +224,61 @@ impl WorkerHandle {
     /// SpawnError and leaves no child behind. On success the lifecycle starts in
     /// WorkerState::Ready, with the hello arrival as the initial heartbeat
     /// timestamp.
+    ///
+    /// The handshake and the supervision both run on a dedicated OS thread with
+    /// its own current-thread Tokio runtime. The caller's runtime is therefore
+    /// not part of the child's ownership chain.
     pub async fn start(worker: &WorkerConfig) -> Result<Self, SpawnError> {
         let spec = SpawnSpec::from_config(worker)?;
         let options = LifecycleOptions::from_config(worker);
-        let started = spawn(&spec).await?;
-        Ok(Self::from_started(started, options))
-    }
-
-    /// Builds the handle around a child that has already completed hello.
-    fn from_started(started: StartedWorker, options: LifecycleOptions) -> Self {
-        let pid = started.pid();
-        let now = Instant::now();
-        let initial = WorkerState::Ready {
-            pid,
-            last_beat: now,
-            beats: 0,
-        };
-        let (state_tx, state_rx) = watch::channel(initial);
+        let component = options.component.clone();
+        let (state_tx, state_rx) = watch::channel(WorkerState::Starting {
+            attempt: 1,
+            since: Instant::now(),
+        });
         let (commands_tx, commands_rx) = mpsc::channel(4);
         let (log_sink, log_rx, log_status) = LogSink::new();
-        let component = options.component.clone();
-        let cleanup_budget = options
-            .grace_shutdown
-            .saturating_add(options.grace_terminate)
-            .saturating_add(READER_SETTLE_GRACE)
-            .saturating_add(DROP_REAP_GRACE);
-        let lifecycle = tokio::spawn(supervise(started, options, state_tx, commands_rx, log_sink));
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        let (outcome_tx, outcome_rx) = watch::channel(None);
 
-        Self {
+        let thread_name = format!("worker-{}", component);
+        let program = spec.program.clone();
+        std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                run_supervisor_thread(
+                    spec,
+                    options,
+                    state_tx,
+                    commands_rx,
+                    log_sink,
+                    start_tx,
+                    outcome_tx,
+                );
+            })
+            .map_err(|source| SpawnError::SpawnFailed { program, source })?;
+
+        let pid = match start_rx.await {
+            Ok(Ok(pid)) => pid,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(SpawnError::Io {
+                    context: "wait for the supervisor thread to report its start",
+                    source: io::Error::other("the supervisor thread ended without reporting"),
+                });
+            }
+        };
+
+        Ok(Self {
             component,
             pid,
             state: state_rx,
             commands: commands_tx,
-            lifecycle: Some(lifecycle),
+            outcome: outcome_rx,
             report: None,
-            cleanup_budget,
             logs: Some(log_rx),
             log_status,
-        }
+        })
     }
 
     /// Operating-system process id of the supervised child.
@@ -327,55 +348,33 @@ impl WorkerHandle {
         }
 
         self.request_stop();
-        // Await through the stored handle rather than taking it first. If this
-        // observer future is cancelled, the coordinator stays joinable and a
-        // later shutdown still reports the real stop outcome instead of
-        // claiming the supervisor vanished.
-        let joined = match self.lifecycle.as_mut() {
-            Some(lifecycle) => lifecycle.await,
-            None => return self.finish_without_task(),
-        };
-        self.lifecycle.take();
-
-        match joined {
-            Ok(outcome) => {
-                let report = outcome.report();
+        // Observe a watch rather than consuming a JoinHandle. If this future is
+        // cancelled, the supervisor thread keeps running and publishes the same
+        // outcome, so a later shutdown still learns the real result.
+        let mut outcome = self.outcome.clone();
+        loop {
+            if let Some(report) = outcome.borrow().clone() {
                 self.report = Some(report.clone());
-                report
+                return report;
             }
-            Err(_) => {
-                let failure = StopFailure::new(
-                    StopFailureReason::SupervisorGone,
-                    "the lifecycle task ended before reporting",
-                );
-                let report = StopReport {
-                    state: WorkerState::StopFailed {
-                        failure: failure.clone(),
-                    },
-                    forced: false,
-                    failure: Some(failure),
-                };
-                self.report = Some(report.clone());
-                report
+            if outcome.changed().await.is_err() {
+                return self.supervisor_gone("the supervisor thread ended before reporting");
             }
         }
     }
 
-    /// Sends the stop command without awaiting the coordinator.
+    /// Sends the stop command without awaiting the supervisor.
     fn request_stop(&self) {
         // The channel has capacity four. A full channel already contains a stop
         // request: dropping the duplicate here is exactly the idempotence the
-        // public API promises. A closed channel means the coordinator has
+        // public API promises. A closed channel means the supervisor thread has
         // already finished.
         let _ = self.commands.try_send(LifecycleCommand::Stop);
     }
 
-    /// Builds a typed report when the lifecycle task is unexpectedly absent.
-    fn finish_without_task(&mut self) -> StopReport {
-        let failure = StopFailure::new(
-            StopFailureReason::SupervisorGone,
-            "the lifecycle task was already taken",
-        );
+    /// Builds a typed report when the supervisor cannot report its outcome.
+    fn supervisor_gone(&mut self, detail: &'static str) -> StopReport {
+        let failure = StopFailure::new(StopFailureReason::SupervisorGone, detail);
         let report = StopReport {
             state: WorkerState::StopFailed {
                 failure: failure.clone(),
@@ -389,28 +388,19 @@ impl WorkerHandle {
 }
 
 impl Drop for WorkerHandle {
-    /// Requests a stop and detaches a bounded drain task.
+    /// Requests a stop and detaches the supervisor thread.
     ///
-    /// Drop cannot await. It does not abort the lifecycle task: aborting would
-    /// be the one way to leave a child unmanaged. The drain task is bounded by
-    /// the configured stop windows plus DROP_REAP_GRACE. If the runtime is
-    /// already gone, no new task can be scheduled; that is the only case this
-    /// emergency path cannot cover, and it is documented rather than claimed
-    /// impossible.
+    /// Drop cannot await. The thread is not aborted: it owns its own runtime
+    /// and Child, so it still completes the bounded stop and reap even if the
+    /// caller's runtime is destroyed immediately afterwards. The only boundaries
+    /// are OS-level thread death (process exit, kernel kill) and a supervisor
+    /// panic before it can stop the child; the latter is covered by
+    /// kill_on_drop on the child as a last-resort kill, not by a reap claim.
     fn drop(&mut self) {
         if self.report.is_some() {
             return;
         }
         self.request_stop();
-        let Some(lifecycle) = self.lifecycle.take() else {
-            return;
-        };
-        let budget = self.cleanup_budget;
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = timeout(budget, lifecycle).await;
-            });
-        }
     }
 }
 
@@ -436,6 +426,57 @@ impl LifecycleOptions {
 /// Converts a configured millisecond window to a non-zero duration.
 fn window(milliseconds: u64) -> Duration {
     Duration::from_millis(milliseconds.clamp(1, MAX_WINDOW_MS))
+}
+
+/// Runs the handshake and the authoritative supervisor on its own runtime.
+///
+/// This function is the top of the dedicated OS thread. The runtime is created
+/// and destroyed here, so nothing the caller's runtime does can cancel the task
+/// that owns the Child. If the caller disappears while the handshake is still
+/// running, the command channel closes and the normal stop path reaps the child
+/// before this runtime is dropped.
+fn run_supervisor_thread(
+    spec: SpawnSpec,
+    options: LifecycleOptions,
+    state: watch::Sender<WorkerState>,
+    commands: mpsc::Receiver<LifecycleCommand>,
+    logs: LogSink,
+    start: tokio::sync::oneshot::Sender<Result<u32, SpawnError>>,
+    outcome: watch::Sender<Option<StopReport>>,
+) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(source) => {
+            let _ = start.send(Err(SpawnError::Io {
+                context: "build the worker supervisor runtime",
+                source,
+            }));
+            return;
+        }
+    };
+
+    runtime.block_on(async move {
+        let started = match spawn(&spec).await {
+            Ok(started) => started,
+            Err(error) => {
+                let _ = start.send(Err(error));
+                return;
+            }
+        };
+        let pid = started.pid();
+        state.send_replace(WorkerState::Ready {
+            pid,
+            last_beat: Instant::now(),
+            beats: 0,
+        });
+        let _ = start.send(Ok(pid));
+
+        let result = supervise(started, options, state, commands, logs).await;
+        outcome.send_replace(Some(result.report()));
+    });
 }
 
 /// The single authoritative lifecycle task.
@@ -572,11 +613,35 @@ async fn supervise(
         }
     };
 
-    // Let both readers observe the closed pipes on their own first. If a reader
-    // is still alive after the bounded settle grace (for example because the
-    // child could not be reaped and its pipe never closed), close the control
-    // channel to unblock it, then abort it and report that distinct outcome.
-    let deadline = Instant::now() + READER_SETTLE_GRACE;
+    settle_readers(
+        stdout_reader,
+        stderr_reader,
+        events,
+        &logs,
+        READER_SETTLE_GRACE,
+    )
+    .await;
+
+    state.send_replace(outcome.state.clone());
+    outcome
+}
+
+/// Settles both pipe readers after the child has gone.
+///
+/// A reader that completed on its own already published its own status (EOF,
+/// stopped, or failed), and that status is left untouched. A reader that is
+/// still alive after the grace is aborted and reported as Cancelled. Closing
+/// the lifecycle event channel first is what unblocks a reader that is waiting
+/// to enqueue its final event; the deadline is the backstop for one that is
+/// blocked on the operating-system pipe itself.
+async fn settle_readers(
+    stdout_reader: tokio::task::JoinHandle<()>,
+    stderr_reader: tokio::task::JoinHandle<()>,
+    events: mpsc::Receiver<LifecycleEvent>,
+    logs: &LogSink,
+    grace: Duration,
+) {
+    let deadline = Instant::now() + grace;
     while Instant::now() < deadline && !(stdout_reader.is_finished() && stderr_reader.is_finished())
     {
         sleep(Duration::from_millis(5)).await;
@@ -585,6 +650,9 @@ async fn supervise(
     let stdout_finished = stdout_reader.is_finished();
     let stderr_finished = stderr_reader.is_finished();
     if !stdout_finished || !stderr_finished {
+        // Closing the receiver makes a reader that is waiting to enqueue its
+        // final event observe a closed channel. The abort below is the backstop
+        // for a reader blocked on the operating-system pipe instead.
         drop(events);
     }
     if !stdout_finished {
@@ -593,9 +661,6 @@ async fn supervise(
     if !stderr_finished {
         stderr_reader.abort();
     }
-    // A reader that completed on its own has already published its own status
-    // (EOF, stopped, or failed). Only an actually cancelled task is reported as
-    // cancelled; a panic is reported as a task failure.
     match stdout_reader.await {
         Ok(()) => {}
         Err(error) if error.is_cancelled() => logs.reader_cancelled(LogStream::Stdout),
@@ -612,9 +677,6 @@ async fn supervise(
             &format!("stderr reader task failed: {error}"),
         ),
     }
-
-    state.send_replace(outcome.state.clone());
-    outcome
 }
 
 /// Resolves the EOF-to-exit race without reaping the child twice.
@@ -1035,5 +1097,43 @@ mod tests {
         let event = logs.try_recv().expect("a diagnostic log event");
         assert_eq!(event.stream, LogStream::Stderr);
         assert_eq!(event.kind, LogKind::ReaderError);
+    }
+}
+#[cfg(test)]
+mod reader_settlement_tests {
+    use super::*;
+    use crate::logging::ReaderStatus;
+
+    #[tokio::test]
+    async fn d43_a_still_running_reader_is_aborted_and_attributed() {
+        let (sink, _logs, status) = LogSink::new();
+        let stdout = tokio::spawn(std::future::pending::<()>());
+        let stderr = tokio::spawn(std::future::pending::<()>());
+        let (_events_tx, events_rx) = mpsc::channel(1);
+
+        let started = Instant::now();
+        settle_readers(stdout, stderr, events_rx, &sink, Duration::from_millis(40)).await;
+
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        let snapshot = status.snapshot();
+        assert_eq!(snapshot.stdout_reader, ReaderStatus::Cancelled);
+        assert_eq!(snapshot.stderr_reader, ReaderStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn d43_a_finished_reader_keeps_its_own_status() {
+        let (sink, _logs, status) = LogSink::new();
+        let stdout_sink = sink.clone();
+        let stdout = tokio::spawn(async move {
+            stdout_sink.reader_eof(LogStream::Stdout);
+        });
+        let stderr = tokio::spawn(std::future::pending::<()>());
+        let (_events_tx, events_rx) = mpsc::channel(1);
+
+        settle_readers(stdout, stderr, events_rx, &sink, Duration::from_millis(40)).await;
+
+        let snapshot = status.snapshot();
+        assert_eq!(snapshot.stdout_reader, ReaderStatus::Eof);
+        assert_eq!(snapshot.stderr_reader, ReaderStatus::Cancelled);
     }
 }

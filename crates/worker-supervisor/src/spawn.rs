@@ -298,7 +298,12 @@ pub async fn spawn(spec: &SpawnSpec) -> Result<StartedWorker, SpawnError> {
         .envs(&spec.environment)
         .stdin(pipe(spec.pipes.stdin))
         .stdout(pipe(spec.pipes.stdout))
-        .stderr(pipe(spec.pipes.stderr));
+        .stderr(pipe(spec.pipes.stderr))
+        // Last-resort defence for a supervisor panic: dropping the Child must
+        // never leave a live worker behind. The normal stop path still owns
+        // kill+wait; kill_on_drop only covers the unwinding case, where no
+        // async wait is possible.
+        .kill_on_drop(true);
 
     let mut child = command
         .spawn()
