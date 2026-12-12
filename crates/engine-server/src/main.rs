@@ -9,11 +9,8 @@
 
 use anyhow::Context;
 use quant_engine::config::Config;
-use quant_engine_api::EngineApp;
-use quant_engine_server::server::{
-    Serving, bind, bind_address, push_bind_address, serve_on_until, serve_push_on,
-};
-use tracing::info;
+use quant_engine_server::runtime::RunningEngine;
+use tracing::{info, warn};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -28,65 +25,66 @@ async fn main() -> anyhow::Result<()> {
         mode = ?config.mode,
         bind = %config.bind_address(),
         websocket_enabled = config.websocket.enabled,
+        workers = config.workers.iter().filter(|worker| worker.enabled).count(),
         live_trading = config.safety.live_trading_enabled,
         "starting quant engine control plane"
     );
 
-    let app = EngineApp::new(quant_engine::error::BuildInfo::current());
+    // One shared implementation with the integration tests: bind, start the
+    // workers, announce readiness, serve.
+    let mut engine = RunningEngine::start(&config).await?;
+    let events = engine.events().clone();
 
-    // Announce the start on the lifecycle channel. A subscriber that connects
-    // later still learns the state from `Welcome`/health, but anything already
-    // attached to the push channel sees the transition as it happens.
-    app.events()
-        .lifecycle("starting", "control plane is binding its listeners");
-
-    // Loading TLS material happens before any port is bound: a broken
-    // certificate must fail startup, never produce a listener that quietly
-    // serves plaintext.
-    let serving = Serving::from_config(&config, app).context("invalid TLS configuration")?;
-    let events = serving.app.events().clone();
-
-    let addr = bind_address(&config).map_err(anyhow::Error::msg)?;
-    let listener = bind(addr)
-        .await
-        .with_context(|| format!("failed to bind {addr}"))?;
-
-    // The push channel is optional: a headless deployment leaves it off and
-    // still gets the full gRPC surface.
-    let push = if config.websocket.enabled {
-        let push_addr = push_bind_address(&config).map_err(anyhow::Error::msg)?;
-        let push_listener = bind(push_addr)
-            .await
-            .with_context(|| format!("failed to bind websocket channel on {push_addr}"))?;
-        let handle = serve_push_on(push_listener, serving.clone())
-            .await
-            .context("failed to start websocket push channel")?;
-        Some(handle)
-    } else {
-        None
-    };
-
-    info!(%addr, "control plane listening (gRPC + gRPC-Web)");
-    events.lifecycle("running", "control plane is accepting requests");
+    // `RunningEngine::start` already announced `starting` before binding and
+    // `running` once both listeners and workers were ready.
+    info!(
+        addr = %engine.addr(),
+        push = ?engine.push_addr(),
+        workers = engine.worker_count(),
+        "control plane listening (gRPC + gRPC-Web)"
+    );
 
     // Stop on Ctrl+C (and SIGTERM on Unix) so a restart does not require a
     // kill. Without this every shutdown is a crash, which makes the difference
     // between a graceful restart and a hard kill impossible to test.
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     spawn_signal_watcher(stop_tx);
-
-    serve_on_until(listener, serving, async move {
-        let _ = stop_rx.await;
-    })
-    .await
-    .context("server terminated")?;
+    // The accept loop normally ends only because the stop signal fired. If it
+    // dies first, shut the rest of the process down the same way and exit
+    // non-zero instead of lingering with workers and no listener.
+    let grpc_failure = engine.take_grpc_failure();
+    let grpc_failure = tokio::select! {
+        _ = stop_rx => None,
+        message = async {
+            match grpc_failure {
+                Some(receiver) => receiver.await.ok(),
+                None => None,
+            }
+        } => message,
+    };
 
     events.lifecycle("stopping", "control plane is shutting down");
-    if let Some(handle) = push {
-        handle.shutdown();
-        handle.join().await;
+    let report = engine.shutdown().await;
+    if !report.workers.any_failed() {
+        info!(
+            workers = report.workers.entries.len(),
+            elapsed = ?report.elapsed,
+            "all supervised workers stopped"
+        );
+    } else {
+        warn!(
+            workers = ?report.workers.entries,
+            elapsed = ?report.elapsed,
+            "shutdown completed without confirming every worker stopped"
+        );
+    }
+    if let Some(error) = &report.grpc_error {
+        warn!(%error, "gRPC accept loop did not stop cleanly");
     }
     events.lifecycle("stopped", "control plane has stopped");
+    if let Some(error) = grpc_failure {
+        return Err(anyhow::anyhow!("gRPC accept loop terminated: {error}"));
+    }
     Ok(())
 }
 
