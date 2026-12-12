@@ -6,7 +6,7 @@
     "os_version": "Windows 11 (26100)",
     "cpus": 18,
     "memory_bytes": 33786552320,
-    "binary": "\\\\?\\D:\\A-lianghua\\quant-platform\\target\\release\\quant-engine.exe",
+    "binary": "<repo>\\target\\release\\quant-engine.exe",
     "binary_bytes": 6432256,
     "label": "M2 baseline, idle desktop"
   },

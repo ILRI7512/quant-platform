@@ -11,7 +11,7 @@
 | Architecture | `x86_64` |
 | Logical CPUs | 18 |
 | Memory | 31.5 GiB |
-| Engine binary | `\\?\D:\A-lianghua\quant-platform\target\release\quant-engine.exe` |
+| Engine binary | `<repo>\target\release\quant-engine.exe` |
 | Binary size | 6.1 MiB |
 | Label | `M2 final acceptance recheck (release), idle desktop` |
 

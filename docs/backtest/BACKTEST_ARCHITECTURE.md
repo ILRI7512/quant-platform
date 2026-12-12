@@ -2,7 +2,7 @@
 
 - Status: **planning draft, not yet implemented**
 - Date: 2026-12-08
-- Baseline: `D:\A-lianghua\quant-platform` @ `edbbd63`
+- Baseline: local repository worktree @ `edbbd63`
 - Milestones: M3 (data + domain), M4 (engines), M5 (stress/tail risk/validation)
 
 > Every capability described here is planned, not built. The repository

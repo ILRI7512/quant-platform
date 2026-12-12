@@ -261,7 +261,7 @@ epoch 的概率极低，但**不是数学意义上的绝对唯一**：
 
 **状态：Closed（2026-12-10）**
 
-取证环境：用户当前 Windows 主机，仓库 `D:\A-lianghua\quant-platform`，
+取证环境：用户当前 Windows 主机，仓库 `<repo>`，
 二进制 `target/debug/quant-engine.exe`，配置 `config/dev.toml`。
 
 执行的命令（PowerShell）：
@@ -284,20 +284,20 @@ Get-NetTCPConnection -OwningProcess <PID> |
 ```text
    Id ProcessName  StartTime
    -- -----------  ---------
-19264 quant-engine 2026/12/10 14:30:11
+<pid> quant-engine 2026/12/10 14:30:11
 
 LocalAddress LocalPort OwningProcess  State
 ------------ --------- -------------  -----
-127.0.0.1        50051         19264 Listen
-127.0.0.1        50052         19264 Listen
+127.0.0.1        50051         <pid> Listen
+127.0.0.1        50052         <pid> Listen
 ```
 
 同一 PID 的进程信息：
 
 ```text
-ProcessId      : 19264
-ExecutablePath : D:\A-lianghua\quant-platform\.\target\debug\quant-engine.exe
-CommandLine    : "D:\A-lianghua\quant-platform\.\target\debug\quant-engine.exe" --config config/dev.toml
+ProcessId      : <pid>
+ExecutablePath : <repo>\.\target\debug\quant-engine.exe
+CommandLine    : "<repo>\.\target\debug\quant-engine.exe" --config config/dev.toml
 ```
 
 该 PID 的全部 TCP 端点：
@@ -311,7 +311,7 @@ LocalAddress LocalPort RemoteAddress RemotePort  State
 
 结论：
 
-- 取证时只有一个 `quant-engine` 进程（PID 19264）；
+- 取证时只有一个 `quant-engine` 进程（PID <pid>）；
 - gRPC `50051` 与 WebSocket `50052` 都由该 PID 持有；
 - 两个监听地址都是 `127.0.0.1`；
 - 该进程没有其它监听端口，也没有远端连接；
