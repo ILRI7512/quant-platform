@@ -358,5 +358,18 @@ D-41/D-42 保留。新增一条平台能力边界债：
 
 | ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
 | --- | --- | --- | --- | --- | --- | --- |
-| D-44 | supervisor 的独立 OS 线程消除了调用方 Tokio runtime 销毁导致的 stop/reap 丢失，但仍有两个不可覆盖窗口：supervisor 线程自身 panic 时只能依赖 `Command::kill_on_drop(true)` 终止子进程，无法 wait/reap；整个宿主进程退出（含被 OS 杀死）时没有进程级 supervisor 代为回收。两者都不是当前代码可修复的正确性缺陷，而是进程内监督的能力边界。 | S4 | P3 | open | engine-server 接线 / 独立进程级 supervisor 阶段 | 生产接线需明确接受"宿主进程存活期间保证 stop/reap"；跨宿主进程退出由操作系统或外部 supervisor 负责，不得宣称进程内可保证 |
+| D-44 | supervisor 的独立 OS 线程消除了调用方 Tokio runtime 销毁导致的 stop/reap 丢失，但仍有两个不可覆盖窗口：supervisor 线程自身 panic 时只能依赖 `Command::kill_on_drop(true)` 终止子进程，无法 wait/reap；整个宿主进程退出（含被 OS 杀死）时没有进程级 supervisor 代为回收。两者都不是当前代码可修复的正确性缺陷，而是进程内监督的能力边界。 | S4 | P3 | open（**2026-12-12 M3.4-E 接线验证**：worker 状态通道关闭时健康探针映射 `StopFailed{SupervisorGone}` → `Down`，`shutdown` 返回真实 `StopFailed`；正常关闭由 `StopReport` 证明。宿主退出窗口仍无进程内答案） | engine-server 接线 / 独立进程级 supervisor 阶段 | 生产接线需明确接受"宿主进程存活期间保证 stop/reap"；跨宿主进程退出由操作系统或外部 supervisor 负责，不得宣称进程内可保证 |
+
+## 13. M3.4-E 实施轮（2026-12-12）
+
+M3.4-E 把已经验收的 Worker Supervisor 接入 engine-server。本轮未发现新的
+P0 级代码债；D-41（真实回收失败注入）与 D-42（共享有界日志队列）按原状态保留，
+D-44 增加接线后的可观测性证据但仍保持 open。
+
+| ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| D-44 | 同上：正常关闭可证明 reap；supervisor 线程 panic 可通过关闭的状态通道观测为 `StopFailed{SupervisorGone}`；宿主进程被强制终止时没有进程内回收保证 | S4 | P3 | open | engine-server 接线 / 独立进程级 supervisor 阶段 | 同原解除条件；M3.4-E 只接线与观测，不引入独立守护进程，也不声称宿主强杀后仍能 reap |
+
+M3.4-E 的日志消费者只持续排空既有 256 槽有界队列并丢弃 payload，未增加日志平台或
+每流公平性；D-42 的“best-effort、按流容量不保证”结论不变。
 

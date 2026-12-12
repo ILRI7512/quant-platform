@@ -1159,6 +1159,7 @@ dependencies = [
  "quant-engine",
  "quant-engine-api",
  "quant-proto",
+ "quant-worker-supervisor",
  "rcgen",
  "rustls",
  "rustls-pemfile",
