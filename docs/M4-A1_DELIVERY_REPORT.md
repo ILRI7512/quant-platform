@@ -1,12 +1,14 @@
 # M4-A1 交付报告：XAUUSDm 只读行情适配器与 NDJSON staging
 
-- 日期：2026-12-12（Asia/Shanghai）
+- 日期：2026-12-13（Asia/Shanghai）
+- 定点修复：M4-A1-FIX，代码提交 47cbbe46058c5154081c37d61a09429878bf546d（父提交 072b3348836b61b837478055651ce769a9e91496）
 - 仓库：ILRI7512/quant-platform（public）
 - 任务书：m14573，含周末开发模式补充指令
 - 分支：m4-a1-xauusdm-readonly
 - 代码提交：bf944c1610d991695f1b8aedb0361eed3787f0f9
 - PR：https://github.com/ILRI7512/quant-platform/pull/13（open，未合并）
-- 最终结论：M4-A1 CODE ACCEPTANCE PASSED WITH TECHNICAL DEBT；PR 保持 open，等待人工审查。P0=0，P1=0。
+- 最终结论：M4-A1-FIX **READY WITH TECHNICAL DEBT**；PR #13 保持 open，等待最终人工审查。P0=0，P1=0。
+- 券商来源：`BROKER_PROVENANCE=UNVERIFIED`，`MT5_TERMINAL_SMOKE=PASS`。本机终端只证明本地 MT5 API 可读取 XAUUSDm；`company=MetaQuotes Ltd.` 是终端厂商，不是 Exness 身份验证。
 
 > 本报告只陈述已执行、可复核的证据。fixture 结果与真实终端结果分开记录；真实终端只完成只读 smoke，不宣称完成 Exness 交易时段、夏令时或一周真实数据验收。
 
@@ -33,7 +35,8 @@ PR 的 base.sha 由 GitHub API 返回 fab952aec702c9a2dc24937634019de4bd83274b�
 | 代码提交作者/提交者 | ILRI <241310704+ILRI7512@users.noreply.github.com> |
 | PR | #13，id 5793720873 |
 | PR 状态 | open，merged=false，mergeable_state=clean |
-| 变更规模 | 22 files，+3770，-0 |
+| 变更规模 | A1 基线 22 files，+3770，-0；FIX 增量 9 files，+558，-46 |
+| FIX 代码提交 | 47cbbe46058c5154081c37d61a09429878bf546d（父 072b3348836b61b837478055651ce769a9e91496） |
 | 合并 | 未执行，未修改 main |
 
 PR 标题：M4-A1: read-only XAUUSDm market-data adapter and NDJSON staging。
@@ -269,9 +272,20 @@ Web 与集成测试 stderr 中既有 ECONNREFUSED 3000 为预期日志，不是�
 
 文档提交会触发同等工作流重跑；最终 PR 状态在交付答复中记录。本报告不声称文档提交的 CI 已提前完成。
 
-## 15. 真实 Exness 只读 smoke
+## 15. 真实 MT5 只读 smoke 与来源边界
 
-状态：REAL_MT5_HISTORY_SMOKE=PASS（本地只读 smoke，不等同 A3 真实数据验收）。
+状态：`MT5_TERMINAL_SMOKE=PASS`，`REAL_MT5_HISTORY_SMOKE=PASS`（本地只读 smoke，不等同 A3 真实数据验收）。
+
+来源状态：`BROKER_PROVENANCE=UNVERIFIED`。
+
+| 能证明的事项 | 证据 | 不能证明的事项 |
+| --- | --- | --- |
+| 本机安装的 MT5 终端可 initialize | doctor 退出 0，connected=true | 终端登录的是 Exness 服务器 |
+| XAUUSDm 对当前终端可见 | symbol_info visible=true，digits=3，point=0.001 | 账户身份、余额、净值、杠杆或持仓 |
+| 本机终端可读 XAUUSDm 历史与当前 Bar | ranges/backfill/update 返回真实 Bar | 数据由 Exness 官方提供或经 Exness 独立签名 |
+| 只读调用边界 | 运行期 allowlist，无订单/持仓/历史账户调用 | 券商交易时段、点差来源、服务器时区 |
+
+`company=MetaQuotes Ltd.` 与 `name=MetaTrader 5` 是终端厂商/产品信息，不是券商身份。`source=exness-mt5` 是既有数据契约中的数据集标签，不构成独立来源验证。如果操作者确认当前终端连接 Exness，只能记录 `BROKER_PROVENANCE=OPERATOR_ASSERTED`，不能写成系统独立验证。
 
 环境：
 
@@ -365,9 +379,9 @@ D33 兼容性：
 
 | # | 门禁 | 结果 | 证据 |
 | ---: | --- | --- | --- |
-| 1 | Bar 契约测试 | PASS | 40 个 contract 测试 |
+| 1 | Bar 契约测试 | PASS | 41 个 contract 测试 |
 | 2 | 五周期时间转换 | PASS | 五个对齐/close_time/真实 ranges |
-| 3 | MT5 fixture 测试 | PASS | 27 个 adapter 测试 |
+| 3 | MT5 fixture 测试 | PASS | 32 个 adapter 测试 |
 | 4 | 分页测试 | PASS | 12 个 pagination 测试 |
 | 5 | 去重与幂等 | PASS | merge/reingest/staging 重复测试 |
 | 6 | 逻辑哈希 | PASS | ingest_time 无关、内容变化敏感、分页顺序无关 |
@@ -376,14 +390,90 @@ D33 兼容性：
 | 9 | staging 测试 | PASS | 完整/空/不完整/重复/Git 安全 |
 | 10 | 安全 allowlist | PASS | 运行期调用日志与凭据拒绝 |
 | 11 | 未安装 MetaTrader5 时测试 | PASS | CI Python Job 未装 extra |
-| 12 | 原有 Python 测试 | PASS | 239 passed / 10 skipped |
+| 12 | 原有 Python 测试 | PASS | 252 passed / 10 skipped；A1 data 合计 137 passed |
 | 13 | Rust/Web/集成无回归 | PASS | 452 Rust、256 Web、集成退出 0 |
-| 14 | CI 必需检查 | PASS | run 48993172428 五个 Job success |
-| 15 | 无越权修改 | PASS | 22 文件均在允许路径 |
+| 14 | CI 必需检查 | PASS | A1 基线 run 48993172428；FIX 代码提交 run 49001916998，五个 Job success |
+| 15 | 无越权修改 | PASS | 22 文件均在允许路径；FIX 9 文件均在 python/quant_runtime |
+| 16 | FIX 跨次 revision | PASS | fixture 覆盖 0/1 revision、字段、旧/新哈希、ingest_time 排除 |
+| 17 | FIX staging selection | PASS | mtime 冲突、损坏、空、隔离、确定性 tie |
+| 18 | FIX 来源证据 | PASS | BROKER_PROVENANCE=UNVERIFIED，不把厂商当券商 |
 
 ## 21. 停止状态
 
-- 本轮完成 M4-A1 代码、fixture、真实只读 smoke、PR 和 CI 核验。
-- PR #13 保持 open，未合并；main 未改动。
+- 本轮完成 M4-A1-FIX 的 FIX-01/FIX-02/FIX-03/FIX-04、对应测试、真实只读 smoke 复核和报告证据修正。
+- PR #13 保持 open，未合并；main 未改动；修复提交 47cbbe4 已推送到 PR 分支，等待 CI 与最终人工审查。
 - 不启动 M4-A2、M4-A3、M4-B、预测、回测、策略或真实交易。
 - 等待人工审查。
+
+
+## 22. M4-A1-FIX 定点修复
+
+日期：2026-12-13。修复前 HEAD：`072b3348836b61b837478055651ce769a9e91496`；修复后代码 HEAD：`47cbbe46058c5154081c37d61a09429878bf546d`（父提交 `072b3348836b61b837478055651ce769a9e91496`）。分支 `m4-a1-xauusdm-readonly`，PR #13 保持 open，不合并。代码提交 9 files，+558/-46，新增 `python/quant_runtime/tests/test_data_staging_selection.py`。
+
+### 22.1 FIX-01 历史起点查询
+
+- 移除 `ranges` 中对 `copy_rates_from(..., 1970-01-01, ...)` 的依赖。官方 API 语义是返回开盘时间小于等于给定日期的 Bar，因此 1970 年查询不是“最早历史”的可靠契约；本机终端即使把 1970 截断到 2014，也不能把该行为当成 API 保证。
+- 改为有界位置探测：`copy_rates_from_pos(symbol, timeframe, position, 1)`，指数步进找不可用位置，再二分最高可用位置，最多 64 次探测，位置上限 100,000,000。找不到边界或结果不稳定时返回 `oldest_status=unknown`，不猜日期；`latest` 为空时返回 `no_history`；`None` 与异常仍按 API 错误分类，不解释成“历史已结束”。
+- 输出新增 `oldest_status` 与 `oldest_method=copy_rates_from_pos_bounded_search`。真实 `ranges` 仍返回五周期非空、`oldest=2014-01-14`、`oldest_status=known`，耗时仍为秒级。
+- fixture 的 `copy_rates_from` 现在按文档过滤 `time <= date_from`，1970 返回空列表，不再靠写死返回最早 Bar。
+- 测试：`TestRanges::test_ranges_returns_latest_and_oldest_per_timeframe`、`test_ranges_never_queries_a_pre_history_date`、`test_empty_history_is_not_silently_an_oldest_bar`、`test_an_empty_latest_list_is_no_history`、`test_an_unbracketable_search_is_unknown_not_a_guessed_date`、`test_from_pos_none_is_not_silently_empty`、`test_fake_copy_rates_from_uses_documented_open_time_filter`。
+
+### 22.2 FIX-02 跨次回填 revision
+
+- `update` 现在先用 `read_staging`/`inspect_staging` 验证旧 staging 的 header、rows、footer、bar 数与逻辑内容哈希，再取重叠区间，用 `merge_bars` 按唯一键 `source+symbol+timeframe+timestamp` 比较。
+- 键相同且逻辑内容一致：`unchanged`，保留旧 `ingest_time`；键相同但内容不同：`revision`，不静默覆盖；新键：`inserted`。
+- `Revision` 携带旧/新 Bar、旧/新内容哈希、变化字段与旧/新 `ingest_time`；`revision_to_dict` 把这些写进 CLI 的 `revision_details`。`ingest_time` 不参与行情内容比较，单独变化不算 revision。
+- `update` 输出 `bars/fetched_bars/pages/empty_pages/inserted/unchanged/revisions/fetch_revisions/revision_details/staging/staging_selection`，并写回合并后的完整 staging，不建立永久 revision 数据库。
+- 测试：`test_second_update_with_identical_overlap_reports_no_revision`、`test_cross_run_close_change_is_an_observable_revision`、`TestMerge::test_changed_row_is_a_revision_not_a_silent_overwrite`、`test_identical_reingest_is_idempotent_and_keeps_ingest_time`、`test_ingest_time_alone_is_not_a_revision`。
+- 真实 smoke：历史已结算 Bar 的重复读取为 `fetched_bars=2`、`unchanged=2`、`revisions=0`；真实未结算 Bar 的 revision 留给 A3，fixture 已覆盖字段与哈希。不把 fixture revision 写成真实行情 revision。
+
+### 22.3 FIX-03 update 的 staging 选择
+
+- 不再按 mtime 选择。`select_latest_staging` 按 `source/symbol/timeframe` 目录隔离候选，对每个文件执行完整性与逻辑哈希校验，只保留完整且非空的 staging，最后 Bar 的行情时间最大者优先；时间相同再按 `requested_to`、再按文件名确定性选择。
+- 选择依据和全部候选（完整/不完整、bar 数、last timestamp、requested_to、原因）写入 `staging_selection`；没有有效候选时明确报错，不从错误时间静默开始。
+- 测试：`test_mtime_does_not_beat_a_newer_market_timestamp`、`test_incomplete_newer_file_is_skipped`、`test_ties_use_requested_to_deterministically`、`test_complete_but_empty_file_is_not_a_baseline`、`test_timeframe_symbol_and_source_are_isolated`。
+- 真实 smoke：先生成 H1 2026-12-01T00Z–12-02T00Z（24 Bar），再生成 12-01T00Z–12-05T00Z（91 Bar），随后重写较早范围使它的 mtime 最新；`update --to 2026-12-05T00Z` 仍选择 last timestamp=2026-12-04T21Z 的 91 Bar 文件，输出 `basis=latest last-bar timestamp; then latest requested_to; then filename ascending`。
+
+### 22.4 FIX-04 来源证据
+
+- 本机 MT5 终端只读 smoke 状态为 `MT5_TERMINAL_SMOKE=PASS`；`ranges/backfill/update` 读取到真实 Bar。
+- 终端 `company=MetaQuotes Ltd.`、`name=MetaTrader 5` 是终端厂商/产品，不是券商身份；未调用账户、余额、持仓、交易历史或需要凭据的接口。
+- 无法独立验证当前服务器是 Exness，因此明确记录 `BROKER_PROVENANCE=UNVERIFIED`。`source=exness-mt5` 只是既有数据契约的数据集标签，不是来源证明；`contract.py` 已加同样说明。操作者若自行确认，只能记为 `BROKER_PROVENANCE=OPERATOR_ASSERTED`，不能写成系统验证。
+- §15 已把“MT5 API 连通性 / symbol 可见性 / 历史行情读取 / 券商来源独立验证”分开陈述。
+
+### 22.5 回归与 CI
+
+| 项目 | 结果 |
+| --- | --- |
+| A1 data 测试 | 137 passed |
+| 全量 Python | 252 passed / 10 skipped |
+| Rust workspace | 452 passed / 0 failed / 0 ignored |
+| Web | 256 passed / 28 skipped |
+| 集成脚本 | `scripts/integration.ps1` 退出 0，All integration stages passed |
+| 真实 ranges | 退出 0，五周期非空，oldest_status=known |
+| 真实 update selection | 退出 0，选择行情时间最新文件，不受 mtime 干扰 |
+
+代码提交 `47cbbe4` 的 PR run `49001916998`：conclusion=success，2026-12-12T17:09:01Z 至 17:16:09Z。五个 Job 均 success：
+
+| Job | id | 结果 | 时间（UTC） |
+| --- | ---: | --- | --- |
+| Linux Rust | 150720438029 | success | 17:09:04-17:09:54 |
+| Rust | 150720438210 | success | 17:09:04-17:11:24 |
+| Python | 150720438309 | success | 17:09:04-17:12:38 |
+| Web | 150720438360 | success | 17:09:05-17:10:19 |
+| End-to-end (real processes) | 150721638574 | success | 17:12:40-17:16:08 |
+
+同一提交的 push run `49001913310` 也 success（17:08:59Z 至 17:15:08Z）。报告文档提交会触发同等工作流重跑，本报告不提前声称该次结果；最终 PR 状态在交付答复中记录。
+
+### 22.6 新增技术债
+
+| id | 级别 | 内容 | 影响 |
+| --- | --- | --- | --- |
+| A1-D06 | P2 | `copy_rates_from_pos` 对“位置越界”和“瞬时调用失败”都返回 None；FIX-01 把 None 当作上界，若真实边界探测遇到瞬时失败，`oldest` 可能晚于真实最早 Bar | 只影响最早时间元数据，不伪造 Bar、不改变行情内容；需要下一次探测或终端健康检查才能完全区分 |
+| A1-D07 | P3 | 真实已结算区间没有观察到跨次 revision | fixture 已覆盖字段/哈希；未结算 Bar 的真实 revision 由 A3 验证 |
+
+### 22.7 越权核对
+
+- 未合并 PR、未修改 main、未改 Ruleset、未 force push、未重写历史。
+- 未进入 A2/A3/M4-B；未修改 Rust、proto、engine-server、Web、CI；未新增 SQLite/DuckDB/消息队列/框架。
+- 未删除测试、未降低断言、未把 fixture 当真实行情、未把来源写成已验证。
