@@ -340,5 +340,12 @@ graceful stop、强制终止和 wait/reap 生命周期。以下两项是实施�
 | D-40 | `WorkerHandle` 的取消安全边界是"Tokio runtime 仍存活"：`shutdown()` 的观察者可以取消而协调器继续停止/回收；`Drop` 只做有界 best-effort drain，不能 await。若调用方在 drop 之后立即销毁 runtime，协调器任务随 runtime 一起消失，子进程不再被本进程 wait/reap。另一个限制是不提供自动重启，退出后只报告 `Exited` | S3 | P2 | open | M3.4-D / engine-server 接线 | 生产接线必须 await `shutdown()` 或以进程级 supervisor 持有 runtime；自动重启由后续重启预算阶段实现 |
 | D-41 | B-13 无法在当前操作系统上稳定制造真实的 kill/wait 失败，因此"回收失败"路径用 `StopFailure` + `WorkerState::StopFailed` 的类型化投影与 200 字节截断单测守住，真实失败注入未覆盖 | S4 | P3 | open | M3.4-D 平台矩阵或独立 test-support 注入面 | 提供不进入生产产物的故障注入（如 test-only trait/fd），或由平台矩阵证明错误路径；在此之前不得宣称 B-13 是真实 OS 失败注入 |
 
+## 11. M3.4-C 实施轮新增（2026-12-12）
+
+| ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| D-42 | stdout 与 stderr 共用一个容量 256 的有界日志队列（全局上界，不是每流上界）。一条持续刷屏的 stderr 可以占满全部槽位，使 stdout 普通日志在队列满期间被丢弃；EOF/ReaderError 事件也走同一队列，因此**可能**被丢弃。ReaderStatus 与 dropped 计数不依赖队列，仍可观测，生命周期控制事件走独立通道不受影响。若消费者按"每条 stdout 日志都必须看到"设计，会观察到有损。 | S3 | P2 | open | M3.4-D / engine-server 接线（出现真实日志消费者时） | 出现需要按流公平性或可靠日志投递的消费者时，改为每流独立有界队列，或把 ReaderStatus 作为唯一权威并把日志队列明确标注为 best-effort；在此之前不得宣称日志队列提供每流容量保证 |
+| D-43 | reader 在 `READER_SETTLE_GRACE`（2 s）后仍存活时的 `abort` 路径与 `Cancelled` 归因没有真实子进程覆盖：真实 Python 子进程退出后两条管道都及时关闭，C-15 只能证明正常 EOF 下两个 reader 退出、C-14 证明 flood 期间 shutdown 不阻塞。现有覆盖是 `lifecycle.rs` 中清理归因代码 + 类型化 `ReaderStatus::Cancelled`，不是 OS 级挂起注入。 | S4 | P3 | open | M3.4-D 平台矩阵或独立 test-support 注入面 | 提供一个不进入生产产物的"管道不关闭"故障注入，或由平台矩阵证明挂起路径；在此之前不得宣称 C 阶段已对 abort 路径做真实进程验证 |
+
 B 阶段另外确认：stderr 在生命周期内保持打开但不读取，完整的 stderr 排空和
 日志策略仍属于 M3.4-C，不在本阶段登记为新的 B 债。
