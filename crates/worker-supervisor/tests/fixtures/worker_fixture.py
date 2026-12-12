@@ -88,6 +88,137 @@ def heartbeat_loop(pause_after: int, pause_ms: int) -> None:
         time.sleep(0.05)
     emit({"type": "bye", "reason": "stop requested"})
 
+def write_json(payload: dict, lock=None) -> None:
+    data = json.dumps(payload)
+    try:
+        if lock is None:
+            print(data, flush=True)
+        else:
+            with lock:
+                print(data, flush=True)
+    except (BrokenPipeError, OSError):
+        raise SystemExit(0)
+
+
+def write_stderr_line(text: str) -> None:
+    try:
+        sys.stderr.write(text + "\n")
+        sys.stderr.flush()
+    except (BrokenPipeError, OSError):
+        raise SystemExit(0)
+
+
+def log_stream(stream: str, total_bytes: int, line_bytes: int, beat: bool) -> None:
+    hello()
+    stopped = threading.Event()
+    lock = threading.Lock()
+
+    if beat:
+        def beats() -> None:
+            seq = 0
+            while not stopped.is_set():
+                write_json(
+                    {
+                        "type": "heartbeat",
+                        "seq": seq,
+                        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "status": "ok",
+                        "detail": "fixture",
+                    },
+                    lock,
+                )
+                seq += 1
+                time.sleep(0.05)
+
+        threading.Thread(target=beats, daemon=True).start()
+
+    message = "x" * max(1, line_bytes)
+    payload = {"type": "log", "level": "info", "message": message}
+    stdout_line = len(json.dumps(payload)) + 1
+    stdout_count = max(1, (total_bytes + stdout_line - 1) // stdout_line)
+    stderr_chunk = "x" * max(1, line_bytes - 1)
+    stderr_line_bytes = len(stderr_chunk) + 1
+    stderr_count = max(1, (total_bytes + stderr_line_bytes - 1) // stderr_line_bytes)
+
+    def stdout_writer() -> None:
+        for _ in range(stdout_count):
+            if stopped.is_set():
+                break
+            write_json(payload, lock)
+
+    def stderr_writer() -> None:
+        for _ in range(stderr_count):
+            if stopped.is_set():
+                break
+            write_stderr_line(stderr_chunk)
+
+    if stream == "stdout":
+        stdout_writer()
+    elif stream == "stderr":
+        stderr_writer()
+    else:
+        first = threading.Thread(target=stdout_writer)
+        second = threading.Thread(target=stderr_writer)
+        first.start()
+        second.start()
+        first.join()
+        second.join()
+
+    time.sleep(0.3)
+    stopped.set()
+    write_json({"type": "bye", "reason": "fixture complete"}, lock)
+
+
+def log_flood(stream: str, line_bytes: int, beat: bool) -> None:
+    hello()
+    stopped = watch_stop()
+    lock = threading.Lock()
+
+    if beat:
+        def beats() -> None:
+            seq = 0
+            while not stopped.is_set():
+                write_json(
+                    {
+                        "type": "heartbeat",
+                        "seq": seq,
+                        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "status": "ok",
+                        "detail": "fixture",
+                    },
+                    lock,
+                )
+                seq += 1
+                time.sleep(0.02)
+
+        threading.Thread(target=beats, daemon=True).start()
+
+    message = "x" * max(1, line_bytes)
+    payload = {"type": "log", "level": "info", "message": message}
+    stderr_chunk = "x" * max(1, line_bytes - 1)
+    while not stopped.is_set():
+        if stream in ("stdout", "both"):
+            write_json(payload, lock)
+        if stream in ("stderr", "both"):
+            write_stderr_line(stderr_chunk)
+    write_json({"type": "bye", "reason": "stop requested"}, lock)
+
+
+def log_long_line(stream: str, line_bytes: int) -> None:
+    hello()
+    payload = "x" * max(1, line_bytes)
+    if stream == "stdout":
+        try:
+            sys.stdout.write(payload + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError):
+            return
+    else:
+        write_stderr_line(payload)
+    time.sleep(0.1)
+    heartbeat_loop(0, 0)
+
+
 def main() -> None:
     mode = sys.argv[1]
     output = sys.argv[2] if len(sys.argv) > 2 else None
@@ -126,6 +257,27 @@ def main() -> None:
         time.sleep(0.2)
         return
 
+
+    if mode == "log-stream":
+        stream = sys.argv[3]
+        total_bytes = int(sys.argv[4])
+        line_bytes = int(sys.argv[5])
+        beat = len(sys.argv) > 6 and sys.argv[6] == "beat"
+        log_stream(stream, total_bytes, line_bytes, beat)
+        return
+
+    if mode == "log-flood":
+        stream = sys.argv[3]
+        line_bytes = int(sys.argv[4])
+        beat = len(sys.argv) > 5 and sys.argv[5] == "beat"
+        log_flood(stream, line_bytes, beat)
+        return
+
+    if mode == "log-long-line":
+        stream = sys.argv[3]
+        line_bytes = int(sys.argv[4])
+        log_long_line(stream, line_bytes)
+        return
 
     if mode == "heartbeat":
         write_pid(output)

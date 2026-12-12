@@ -24,14 +24,18 @@
 //! # Scope
 //!
 //! This is still one worker. Restart budgets, crash loops, multi-worker
-//! scheduling, full stderr draining and engine-server wiring are later M3 steps.
+//! scheduling and engine-server wiring are later M3 steps. M3.4-C adds the
+//! bounded stdout/stderr draining layer: lifecycle control messages stay on
+//! their own bounded channel, ordinary logs go to a separate bounded queue, and
+//! both pipe readers are owned and settled by this coordinator.
 
 use std::io;
 use std::process::ExitStatus;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -41,15 +45,22 @@ use quant_engine::health::ComponentReport;
 
 use crate::error::SpawnError;
 use crate::error::{FailureReason, StopFailure, StopFailureReason};
+use crate::logging::{LogEvent, LogSink, LogStatus, LogStream, WorkerLogStats, bounded_line_text};
 use crate::spawn::{SpawnSpec, StartedWorker, spawn};
 use crate::state::WorkerState;
 
-/// Maximum bytes accepted for one heartbeat/log line.
+/// Maximum bytes accepted for one protocol or stderr line.
 ///
-/// This mirrors ADR-0015 section 4. A line over the bound is discarded up to its
-/// newline and counted; it is never buffered without bound. Full stdout/stderr
-/// draining remains M3.4-C.
+/// This mirrors ADR-0015 section 4. A line over the bound is drained up to its
+/// newline and reported as truncated; it is never buffered without bound.
 pub const MAX_LINE_BYTES: usize = 8 * 1024;
+
+/// How long the coordinator waits for both pipe readers to reach their own end.
+///
+/// After the child has exited, both pipes should close promptly. A reader that
+/// is still running after this grace is aborted and marked Cancelled rather than
+/// being allowed to keep the supervisor alive forever.
+const READER_SETTLE_GRACE: Duration = Duration::from_secs(2);
 
 /// How often the lifecycle task checks for a natural child exit.
 ///
@@ -107,14 +118,23 @@ enum LifecycleEvent {
     ReadFailed(io::Error),
 }
 
-/// Bounded line shape from ChildStdout.
+/// Bounded line shape from a child pipe.
 enum ReadLine {
     /// One complete line, newline excluded.
     Line(Vec<u8>),
-    /// A line over the bound; it was drained to its newline.
-    Oversize,
+    /// A line over the bound; it was drained to its newline. The byte count
+    /// includes everything consumed for the line.
+    Oversize { bytes: u64 },
     /// The stream ended.
     Eof,
+}
+
+/// One parsed stdout line.
+enum ParsedLine {
+    /// A lifecycle control message for the coordinator.
+    Control(LifecycleEvent),
+    /// A protocol log line, already reduced to bounded text.
+    Log(String),
 }
 
 /// The observable result of a stop, including a failure to reap.
@@ -159,6 +179,11 @@ pub struct WorkerHandle {
     report: Option<StopReport>,
     /// Upper bound for the drop-time drain task.
     cleanup_budget: Duration,
+    /// Bounded log queue. Taken at most once by the caller; if it is never
+    /// taken, the queue fills and later events are counted as dropped.
+    logs: Option<mpsc::Receiver<LogEvent>>,
+    /// Shared counters and reader states, readable after logs are taken.
+    log_status: Arc<LogStatus>,
 }
 
 /// The only command a handle can send to its coordinator.
@@ -213,12 +238,14 @@ impl WorkerHandle {
         };
         let (state_tx, state_rx) = watch::channel(initial);
         let (commands_tx, commands_rx) = mpsc::channel(4);
+        let (log_sink, log_rx, log_status) = LogSink::new();
         let component = options.component.clone();
         let cleanup_budget = options
             .grace_shutdown
             .saturating_add(options.grace_terminate)
+            .saturating_add(READER_SETTLE_GRACE)
             .saturating_add(DROP_REAP_GRACE);
-        let lifecycle = tokio::spawn(supervise(started, options, state_tx, commands_rx));
+        let lifecycle = tokio::spawn(supervise(started, options, state_tx, commands_rx, log_sink));
 
         Self {
             component,
@@ -228,6 +255,8 @@ impl WorkerHandle {
             lifecycle: Some(lifecycle),
             report: None,
             cleanup_budget,
+            logs: Some(log_rx),
+            log_status,
         }
     }
 
@@ -265,6 +294,25 @@ impl WorkerHandle {
     #[must_use]
     pub fn report(&self, now: Instant) -> Option<ComponentReport> {
         self.current_state().report(&self.component, now)
+    }
+
+    /// Takes the bounded log queue, or None when it was already taken.
+    ///
+    /// The receiver is backed by LOG_QUEUE_CAPACITY events and never blocks a
+    /// pipe reader. After both readers end the receiver yields the queued
+    /// events and then None. Dropping it is supported: readers keep draining
+    /// the pipes and count each undeliverable event as dropped_closed.
+    pub fn take_logs(&mut self) -> Option<mpsc::Receiver<LogEvent>> {
+        self.logs.take()
+    }
+
+    /// A snapshot of line counts, dropped counters and reader states.
+    ///
+    /// Reader failure and EOF are observable here even when the log queue was
+    /// full and the corresponding LogEvent could not be queued.
+    #[must_use]
+    pub fn log_stats(&self) -> WorkerLogStats {
+        self.log_status.snapshot()
     }
 
     /// Requests a bounded graceful stop and waits for the child to be reaped.
@@ -396,10 +444,12 @@ async fn supervise(
     options: LifecycleOptions,
     state: watch::Sender<WorkerState>,
     mut commands: mpsc::Receiver<LifecycleCommand>,
+    logs: LogSink,
 ) -> LifecycleOutcome {
-    let (pid, mut child, mut stdin, stdout, _stderr) = started.into_parts();
+    let (pid, mut child, mut stdin, stdout, stderr) = started.into_parts();
     let (events_tx, mut events) = mpsc::channel(64);
-    let reader = tokio::spawn(read_events(stdout, events_tx));
+    let stdout_reader = tokio::spawn(read_stdout(stdout, events_tx, logs.clone()));
+    let stderr_reader = tokio::spawn(read_stderr(BufReader::new(stderr), logs.clone()));
     let mut events_open = true;
 
     let mut last_beat = Instant::now();
@@ -522,9 +572,48 @@ async fn supervise(
         }
     };
 
+    // Let both readers observe the closed pipes on their own first. If a reader
+    // is still alive after the bounded settle grace (for example because the
+    // child could not be reaped and its pipe never closed), close the control
+    // channel to unblock it, then abort it and report that distinct outcome.
+    let deadline = Instant::now() + READER_SETTLE_GRACE;
+    while Instant::now() < deadline && !(stdout_reader.is_finished() && stderr_reader.is_finished())
+    {
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    let stdout_finished = stdout_reader.is_finished();
+    let stderr_finished = stderr_reader.is_finished();
+    if !stdout_finished || !stderr_finished {
+        drop(events);
+    }
+    if !stdout_finished {
+        stdout_reader.abort();
+    }
+    if !stderr_finished {
+        stderr_reader.abort();
+    }
+    // A reader that completed on its own has already published its own status
+    // (EOF, stopped, or failed). Only an actually cancelled task is reported as
+    // cancelled; a panic is reported as a task failure.
+    match stdout_reader.await {
+        Ok(()) => {}
+        Err(error) if error.is_cancelled() => logs.reader_cancelled(LogStream::Stdout),
+        Err(error) => logs.reader_failed(
+            LogStream::Stdout,
+            &format!("stdout reader task failed: {error}"),
+        ),
+    }
+    match stderr_reader.await {
+        Ok(()) => {}
+        Err(error) if error.is_cancelled() => logs.reader_cancelled(LogStream::Stderr),
+        Err(error) => logs.reader_failed(
+            LogStream::Stderr,
+            &format!("stderr reader task failed: {error}"),
+        ),
+    }
+
     state.send_replace(outcome.state.clone());
-    reader.abort();
-    let _ = reader.await;
     outcome
 }
 
@@ -703,32 +792,49 @@ fn outcome_from_stop(attempt: StopAttempt, failure_reason: Option<String>) -> Li
     }
 }
 
-/// Bounded stdout reader. It owns stdout and only sends typed events.
-async fn read_events(mut stdout: BufReader<ChildStdout>, events: mpsc::Sender<LifecycleEvent>) {
+/// Bounded stdout reader. It owns stdout, parses protocol messages and emits
+/// ordinary log lines to the bounded log queue. It never touches WorkerState or
+/// the Child.
+async fn read_stdout<R>(mut stdout: R, events: mpsc::Sender<LifecycleEvent>, logs: LogSink)
+where
+    R: AsyncBufRead + Unpin,
+{
     loop {
         match read_line(&mut stdout).await {
-            Ok(ReadLine::Line(line)) => match parse_line(&line) {
-                Ok(Some(event)) => {
-                    if events.send(event).await.is_err() {
+            Ok(ReadLine::Line(line)) => {
+                let bytes = line.len() as u64 + 1;
+                match parse_line(&line) {
+                    Ok(Some(ParsedLine::Control(event))) => {
+                        if events.send(event).await.is_err() {
+                            logs.reader_stopped(LogStream::Stdout);
+                            return;
+                        }
+                    }
+                    Ok(Some(ParsedLine::Log(message))) => {
+                        logs.stdout_line(bytes, &message);
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        logs.reader_failed(LogStream::Stdout, &reason);
+                        let _ = events.send(LifecycleEvent::Protocol(reason)).await;
                         return;
                     }
                 }
-                Ok(None) => {}
-                Err(reason) => {
-                    let _ = events.send(LifecycleEvent::Protocol(reason)).await;
-                    return;
-                }
-            },
-            Ok(ReadLine::Oversize) => {
+            }
+            Ok(ReadLine::Oversize { bytes }) => {
+                logs.stdout_truncated(bytes);
                 if events.send(LifecycleEvent::Oversize).await.is_err() {
+                    logs.reader_stopped(LogStream::Stdout);
                     return;
                 }
             }
             Ok(ReadLine::Eof) => {
+                logs.reader_eof(LogStream::Stdout);
                 let _ = events.send(LifecycleEvent::Eof).await;
                 return;
             }
             Err(source) => {
+                logs.reader_failed(LogStream::Stdout, &format!("read stdout: {source}"));
                 let _ = events.send(LifecycleEvent::ReadFailed(source)).await;
                 return;
             }
@@ -736,51 +842,86 @@ async fn read_events(mut stdout: BufReader<ChildStdout>, events: mpsc::Sender<Li
     }
 }
 
-/// Reads one newline-terminated line without unbounded growth.
-async fn read_line(reader: &mut BufReader<ChildStdout>) -> io::Result<ReadLine> {
-    let mut line = Vec::new();
+/// Bounded stderr reader. stderr is never treated as protocol input.
+async fn read_stderr<R>(mut stderr: R, logs: LogSink)
+where
+    R: AsyncBufRead + Unpin,
+{
     loop {
-        let byte = match reader.read_u8().await {
-            Ok(0) => {
-                if line.is_empty() {
-                    return Ok(ReadLine::Eof);
-                }
-                return Ok(ReadLine::Line(line));
+        match read_line(&mut stderr).await {
+            Ok(ReadLine::Line(line)) => {
+                let bytes = line.len() as u64 + 1;
+                let (text, truncated) = bounded_line_text(&line);
+                logs.stderr_line(bytes, &text, truncated);
             }
-            Ok(byte) => byte,
-            Err(source) if source.kind() == io::ErrorKind::Interrupted => continue,
-            // A closed pipe is EOF on every platform, but the OS may surface
-            // it as a failed read rather than a zero-byte success.
-            Err(source) if source.kind() == io::ErrorKind::UnexpectedEof => {
-                return if line.is_empty() {
-                    Ok(ReadLine::Eof)
-                } else {
-                    Ok(ReadLine::Line(line))
-                };
+            Ok(ReadLine::Oversize { bytes }) => {
+                logs.stderr_truncated(bytes);
             }
-            Err(source) => return Err(source),
-        };
+            Ok(ReadLine::Eof) => {
+                logs.reader_eof(LogStream::Stderr);
+                return;
+            }
+            Err(source) => {
+                logs.reader_failed(LogStream::Stderr, &format!("read stderr: {source}"));
+                return;
+            }
+        }
+    }
+}
 
-        if byte == b'\n' {
-            return Ok(ReadLine::Line(line));
+/// Reads one newline-terminated line without unbounded growth.
+///
+/// fill_buf() gives a bounded BufReader chunk, so this never asks the kernel for
+/// one byte at a time and never accumulates more than MAX_LINE_BYTES plus one
+/// chunk. An overlong line is counted and drained to its newline without keeping
+/// its contents.
+async fn read_line<R>(reader: &mut R) -> io::Result<ReadLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut line = Vec::new();
+    let mut bytes = 0_u64;
+    let mut oversized = false;
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return if oversized {
+                Ok(ReadLine::Oversize { bytes })
+            } else if line.is_empty() {
+                Ok(ReadLine::Eof)
+            } else {
+                Ok(ReadLine::Line(line))
+            };
         }
-        if line.len() >= MAX_LINE_BYTES {
-            // The current byte belongs to a line already over the bound. Drain
-            // to its newline so the next read starts at a valid boundary.
-            loop {
-                match reader.read_u8().await {
-                    Ok(0) | Err(_) => return Ok(ReadLine::Oversize),
-                    Ok(b'\n') => return Ok(ReadLine::Oversize),
-                    Ok(_) => {}
-                }
+
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consumed = newline.map_or(available.len(), |position| position + 1);
+        bytes = bytes.saturating_add(consumed as u64);
+
+        if !oversized {
+            let content = newline.map_or(available.len(), |position| position);
+            if line.len().saturating_add(content) > MAX_LINE_BYTES {
+                oversized = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&available[..content]);
             }
         }
-        line.push(byte);
+        reader.consume(consumed);
+
+        if newline.is_some() {
+            return if oversized {
+                Ok(ReadLine::Oversize { bytes })
+            } else {
+                Ok(ReadLine::Line(line))
+            };
+        }
     }
 }
 
 /// Parses one protocol line. Unknown types are deliberately ignored.
-fn parse_line(line: &[u8]) -> Result<Option<LifecycleEvent>, String> {
+fn parse_line(line: &[u8]) -> Result<Option<ParsedLine>, String> {
     let text = std::str::from_utf8(line)
         .map_err(|_| "stdout line is not UTF-8".to_owned())?
         .trim_end_matches('\r');
@@ -810,15 +951,89 @@ fn parse_line(line: &[u8]) -> Result<Option<LifecycleEvent>, String> {
                     return Err("heartbeat detail is not a string".to_owned());
                 }
             }
-            Ok(Some(LifecycleEvent::Heartbeat))
+            Ok(Some(ParsedLine::Control(LifecycleEvent::Heartbeat)))
         }
-        "bye" => Ok(Some(LifecycleEvent::Bye)),
+        "bye" => Ok(Some(ParsedLine::Control(LifecycleEvent::Bye))),
         "log" => {
-            // M3.4-C owns log forwarding. The line is validated as JSON here
-            // and kept out of state; it is never accumulated.
-            Ok(None)
+            // A log line is untrusted data. Only its message is retained, and
+            // the bounded sink truncates even that; it is never interpreted as
+            // a control command.
+            let message = object
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(|| text.to_owned(), str::to_owned);
+            Ok(Some(ParsedLine::Log(message)))
         }
         "hello" => Err("a second hello line is not valid after the handshake".to_owned()),
-        _ => Ok(Some(LifecycleEvent::UnknownType)),
+        _ => Ok(Some(ParsedLine::Control(LifecycleEvent::UnknownType))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
+
+    use super::{LifecycleEvent, read_stderr, read_stdout};
+    use crate::logging::{LogKind, LogSink, LogStream, ReaderStatus};
+
+    struct FailingReader;
+
+    impl AsyncRead for FailingReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::Error::other("synthetic read failure")))
+        }
+    }
+
+    impl AsyncBufRead for FailingReader {
+        fn poll_fill_buf(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<&[u8]>> {
+            Poll::Ready(Err(std::io::Error::other("synthetic read failure")))
+        }
+
+        fn consume(self: Pin<&mut Self>, _amount: usize) {}
+    }
+
+    #[tokio::test]
+    async fn c07_stdout_reader_error_is_reported() {
+        let (sink, mut logs, status) = LogSink::new();
+        let (events, mut control) = tokio::sync::mpsc::channel(4);
+        let reader = tokio::spawn(read_stdout(FailingReader, events, sink));
+        reader.await.expect("reader returns");
+
+        assert!(matches!(
+            control.recv().await,
+            Some(LifecycleEvent::ReadFailed(_))
+        ));
+        assert!(matches!(
+            status.snapshot().stdout_reader,
+            ReaderStatus::Failed(detail) if detail.contains("read stdout")
+        ));
+        let event = logs.try_recv().expect("a diagnostic log event");
+        assert_eq!(event.stream, LogStream::Stdout);
+        assert_eq!(event.kind, LogKind::ReaderError);
+    }
+
+    #[tokio::test]
+    async fn c08_stderr_reader_error_is_reported() {
+        let (sink, mut logs, status) = LogSink::new();
+        let reader = tokio::spawn(read_stderr(FailingReader, sink));
+        reader.await.expect("reader returns");
+
+        assert!(matches!(
+            status.snapshot().stderr_reader,
+            ReaderStatus::Failed(detail) if detail.contains("read stderr")
+        ));
+        let event = logs.try_recv().expect("a diagnostic log event");
+        assert_eq!(event.stream, LogStream::Stderr);
+        assert_eq!(event.kind, LogKind::ReaderError);
     }
 }
