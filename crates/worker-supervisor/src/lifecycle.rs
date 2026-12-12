@@ -900,7 +900,7 @@ where
         bytes = bytes.saturating_add(consumed as u64);
 
         if !oversized {
-            let content = newline.map_or(available.len(), |position| position);
+            let content = newline.unwrap_or(available.len());
             if line.len().saturating_add(content) > MAX_LINE_BYTES {
                 oversized = true;
                 line.clear();
