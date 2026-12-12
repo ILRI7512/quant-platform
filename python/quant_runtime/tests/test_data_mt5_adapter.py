@@ -66,6 +66,26 @@ def calls(tmp_path: Path) -> list[str]:
     return [json.loads(line)["name"] for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+class _HistoryProbe:
+    """A tiny read-only probe stub for the bounded oldest-bar search."""
+
+    def __init__(self, responses: dict[int, object]) -> None:
+        self.responses = responses
+        self.calls: list[int] = []
+
+    def copy_rates_from_pos(
+        self, symbol: str, timeframe: int, position: int, count: int
+    ) -> object:
+        self.calls.append(position)
+        response = self.responses.get(position, [])
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def last_error(self) -> tuple[int, str]:
+        return 0, "stub"
+
+
 class TestChildEnvironment:
     def test_unrelated_parent_secrets_do_not_reach_the_child(
         self, monkeypatch: pytest.MonkeyPatch
@@ -197,6 +217,92 @@ class TestRanges:
         with pytest.raises(DataError) as exc:
             client(tmp_path, {"from_pos_none": True}).ranges()
         assert exc.value.code is DataErrorCode.API_RETURNED_NONE
+
+    def test_a_nonzero_probe_none_after_a_good_latest_is_an_api_error(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DataError) as exc:
+            client(
+                tmp_path,
+                {
+                    "rates": [rate(BASE), rate(BASE + 60)],
+                    "from_pos_none_positions": [1],
+                },
+            ).ranges()
+        assert exc.value.code is DataErrorCode.API_RETURNED_NONE
+        assert exc.value.retryable is True
+        assert "position=1" in exc.value.message
+
+    def test_a_nonzero_probe_exception_is_an_api_error_not_a_boundary(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(DataError) as exc:
+            client(
+                tmp_path,
+                {
+                    "rates": [rate(BASE), rate(BASE + 60)],
+                    "from_pos_raises_positions": [1],
+                },
+            ).ranges()
+        assert exc.value.code is DataErrorCode.API_ERROR
+        assert "copy_rates_from_pos raised" in exc.value.message
+
+
+class TestHistoryProbeBoundary:
+    def test_nonzero_none_is_an_api_error_after_a_good_latest(self) -> None:
+        probe = _HistoryProbe({1: None})
+        with pytest.raises(DataError) as exc:
+            _oldest_bar(
+                probe,
+                "XAUUSDm",
+                1,
+                maxbars=500,
+                latest=[rate(BASE + 60)],
+            )
+        assert exc.value.code is DataErrorCode.API_RETURNED_NONE
+        assert exc.value.retryable is True
+        assert "position=1" in exc.value.message
+        assert probe.calls == [1]
+
+    def test_empty_historical_probe_is_a_search_boundary(self) -> None:
+        probe = _HistoryProbe({1: [rate(BASE)], 2: []})
+        oldest, status = _oldest_bar(
+            probe,
+            "XAUUSDm",
+            1,
+            maxbars=500,
+            latest=[rate(BASE + 60)],
+        )
+        assert status == "known"
+        assert oldest is not None and oldest["time"] == BASE
+        assert probe.calls == [1, 2, 1]
+
+    def test_bar_historical_probe_continues_the_search(self) -> None:
+        probe = _HistoryProbe({1: [rate(BASE + 60)], 2: [rate(BASE)], 4: []})
+        oldest, status = _oldest_bar(
+            probe,
+            "XAUUSDm",
+            1,
+            maxbars=500,
+            latest=[rate(BASE + 120)],
+        )
+        assert status == "known"
+        assert oldest is not None and oldest["time"] == BASE
+        assert probe.calls == [1, 2, 4, 3, 2]
+
+    def test_probe_exception_is_an_api_error_not_a_boundary(self) -> None:
+        probe = _HistoryProbe({1: RuntimeError("boom")})
+        with pytest.raises(DataError) as exc:
+            _oldest_bar(
+                probe,
+                "XAUUSDm",
+                1,
+                maxbars=500,
+                latest=[rate(BASE + 60)],
+            )
+        assert exc.value.code is DataErrorCode.API_ERROR
+        assert "copy_rates_from_pos raised" in exc.value.message
+        assert probe.calls == [1]
 
 
 def test_fake_copy_rates_from_uses_documented_open_time_filter(

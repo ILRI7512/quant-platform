@@ -214,13 +214,13 @@ HISTORY_SEARCH_MAX_POSITION = 100_000_000
 
 def _probe_position(
     mt5: object, symbol: str, value: int, position: int
-) -> list[dict[str, object]] | None:
-    """Returns one bar at position, or None when the position does not exist.
+) -> list[dict[str, object]]:
+    """Returns the bar at position; an empty list means no bar is available.
 
-    MetaTrader5 reports both "position beyond available history" and a terminal
-    call failure as None. A position probe is used only to bracket the oldest
-    bar; an unbracketable or inconsistent search is reported as unknown rather
-    than guessed.
+    An empty list is a usable history-search boundary. ``None`` is not a
+    boundary: it is an abnormal API result and is raised as
+    ``API_RETURNED_NONE`` with retryable diagnostics. A failed probe must never
+    be reinterpreted as the earliest available bar.
     """
     try:
         rows = mt5.copy_rates_from_pos(symbol, value, position, 1)  # type: ignore[attr-defined]
@@ -231,7 +231,13 @@ def _probe_position(
             retryable=True,
         ) from exc
     if rows is None:
-        return None
+        code, message = _last_error(mt5)
+        raise DataError(
+            DataErrorCode.API_RETURNED_NONE,
+            f"copy_rates_from_pos(position={position}) returned None "
+            f"(last_error={code}: {message})",
+            retryable=True,
+        )
     return [_row_to_dict(row) for row in rows]
 
 
@@ -262,7 +268,7 @@ def _oldest_bar(
     while step <= limit and probes < HISTORY_SEARCH_MAX_PROBES:
         probes += 1
         rows = _probe_position(mt5, symbol, value, step)
-        if rows is None or not rows:
+        if not rows:
             upper = step
             break
         lower = step
@@ -273,7 +279,7 @@ def _oldest_bar(
         probes += 1
         middle = (lower + upper) // 2
         rows = _probe_position(mt5, symbol, value, middle)
-        if rows is None or not rows:
+        if not rows:
             upper = middle
         else:
             lower = middle
@@ -281,7 +287,7 @@ def _oldest_bar(
         return None, "unknown"
     probes += 1
     rows = _probe_position(mt5, symbol, value, lower)
-    if rows is None or not rows:
+    if not rows:
         return None, "unknown"
     return rows[0], "known"
 

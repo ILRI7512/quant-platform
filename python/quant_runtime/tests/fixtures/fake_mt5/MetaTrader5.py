@@ -125,17 +125,22 @@ def copy_rates_from_pos(symbol: str, timeframe: int, start_pos: int, count: int)
         {"symbol": symbol, "timeframe": timeframe, "start_pos": start_pos, "count": count},
     )
     scenario = _scenario()
-    if scenario.get("from_pos_none"):
+    if scenario.get("from_pos_none") or start_pos in scenario.get(
+        "from_pos_none_positions", []
+    ):
         return None
+    if start_pos in scenario.get("from_pos_raises_positions", []):
+        raise RuntimeError("copy_rates_from_pos exploded")
     rows = _rows()
     if start_pos < 0 or count <= 0:
         return None
     # Position 0 is the newest bar; the window ends at that position and is
-    # returned oldest-first. A position beyond the array is an error, which the
-    # real module reports as None.
+    # returned oldest-first. A position beyond the array has no bar: this
+    # fixture reports an empty list, which is the boundary contract. None is
+    # reserved for the explicitly injected abnormal responses above.
     end = len(rows) - start_pos
     if end <= 0:
-        return None
+        return [] if rows else None
     return rows[max(0, end - count) : end]
 
 
