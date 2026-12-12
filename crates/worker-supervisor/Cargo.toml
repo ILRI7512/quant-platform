@@ -8,6 +8,9 @@ description = "Supervised child processes for the Quant Platform: state machine 
 
 [dependencies]
 quant-engine = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["process", "io-util"] }
 
 [lints]
 workspace = true

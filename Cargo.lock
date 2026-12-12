@@ -1195,6 +1195,9 @@ name = "quant-worker-supervisor"
 version = "0.1.0"
 dependencies = [
  "quant-engine",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

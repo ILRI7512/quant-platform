@@ -90,11 +90,15 @@ pub struct WorkerConfig {
     /// Working directory. `None` inherits the engine's own.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Variables added to the inherited environment.
+    /// Variables exposed to the child after the supervisor's own allowlist.
     ///
     /// Add-only by construction: there is no way to express "remove a variable",
     /// because a worker that needs a pruned environment is a worker that is
-    /// being asked for something the engine cannot reason about.
+    /// being asked for something the engine cannot reason about. These entries
+    /// are not additions to the engine's full environment — the supervisor
+    /// clears it first and copies only reviewed system variables.
+    ///
+    /// Values are never logged as part of a configuration error.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// How long the supervisor waits for the `hello` line.
@@ -352,6 +356,17 @@ fn validate_command(index: usize, worker: &WorkerConfig) -> Result<(), EngineErr
     let base = effective_working_directory(worker);
     match resolve_executable(&worker.command, base.as_deref()) {
         Some(resolved) => {
+            if is_unsupported_worker_executable(&resolved) {
+                return Err(reject(
+                    index,
+                    worker,
+                    RULE_COMMAND,
+                    format!(
+                        "command '{}' resolves to a Windows batch file; only .exe and .com are supported",
+                        safe_to_quote(&resolved.display().to_string())
+                    ),
+                ));
+            }
             // The resolved path is logged, not the configured command: the
             // resolved path is what the supervisor will execute, and it is the
             // value an operator debugging a `PATH` shadowing problem needs.
@@ -413,6 +428,58 @@ fn validate_cwd(index: usize, worker: &WorkerConfig) -> Result<(), EngineError> 
 /// directories.
 fn effective_working_directory(worker: &WorkerConfig) -> Option<PathBuf> {
     worker.cwd.clone()
+}
+
+/// The directory the supervisor must spawn this worker in, if one was declared.
+///
+/// `None` means the engine's own working directory, which a child inherits.
+/// This is the same base that command resolution uses; exposing it keeps the
+/// supervisor from re-deriving it differently.
+#[must_use]
+pub fn worker_working_directory(worker: &WorkerConfig) -> Option<PathBuf> {
+    effective_working_directory(worker)
+}
+
+/// Resolves an enabled worker's configured `command` to an existing file.
+///
+/// Disabled workers resolve to `None` without touching `PATH`, matching the
+/// validation exemption. The returned path is resolved against the worker's
+/// configured cwd (or the engine's own directory), but can itself stay relative
+/// when that cwd is relative; `SpawnSpec` makes it absolute before spawning.
+/// Executability is deliberately not claimed here: the operating system decides
+/// that at spawn time.
+#[must_use]
+pub fn resolve_worker_command(worker: &WorkerConfig) -> Option<PathBuf> {
+    if !worker.enabled || worker.command.trim().is_empty() {
+        return None;
+    }
+    resolve_executable(
+        &worker.command,
+        effective_working_directory(worker).as_deref(),
+    )
+}
+
+/// Whether a resolved path names a Windows batch file the supervisor refuses.
+///
+/// `.cmd` and `.bat` require `cmd.exe` and are a command-injection surface;
+/// the worker protocol uses direct process creation only. On non-Windows
+/// platforms this is always false, because the extension carries no meaning
+/// there.
+#[must_use]
+pub fn is_unsupported_worker_executable(path: &Path) -> bool {
+    #[cfg(windows)]
+    let unsupported = path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        });
+    #[cfg(not(windows))]
+    let unsupported = {
+        let _ = path;
+        false
+    };
+    unsupported
 }
 
 /// Rule 5 — the restart policy must be satisfiable.
@@ -591,7 +658,9 @@ fn in_directory(candidate: &Path, command: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if candidate.extension().is_none() && !command.ends_with('.') {
-            for extension in ["exe", "cmd", "bat", "com"] {
+            // `.cmd` and `.bat` are intentionally absent: they need a shell
+            // interpreter, and the supervisor never routes a worker through one.
+            for extension in ["exe", "com"] {
                 let with_extension = candidate.with_extension(extension);
                 if with_extension.is_file() {
                     return Some(with_extension);
@@ -1427,32 +1496,63 @@ command = '{executable}'
 
     #[cfg(windows)]
     #[test]
-    fn a_bare_name_resolves_through_the_windows_executable_extensions() {
-        // The `PATHEXT` branch lives in `in_directory`, and a bare name reaches
+    fn a_bare_name_resolves_through_the_supported_windows_extensions() {
+        // The extension branch lives in `in_directory`, and a bare name reaches
         // it through a `PATH` lookup. Mutating `PATH` from a test would race
         // every other test in the crate, so the branch is exercised where it
-        // lives: given a stem that only exists as `stem.cmd`, resolution must
+        // lives: given a stem that only exists as `stem.exe`, resolution must
         // find it.
         let (directory, _name) = executable_in_temp_dir("pathext");
         std::fs::copy(
             std::env::current_exe().expect("test binary"),
-            directory.join("worker-stem-no-extension.cmd"),
+            directory.join("worker-stem-no-extension.exe"),
         )
-        .expect("write a .cmd file");
+        .expect("write a .exe file");
         let found = in_directory(
             &directory.join("worker-stem-no-extension"),
             "worker-stem-no-extension",
         );
         assert!(
             found.is_some(),
-            "a `.cmd` file must be found for an extension-less stem"
+            "an `.exe` file must be found for an extension-less stem"
         );
         assert_eq!(
             found
                 .expect("resolved")
                 .extension()
                 .and_then(|extension| extension.to_str()),
-            Some("cmd"),
+            Some("exe"),
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_batch_files_are_refused_as_worker_commands() {
+        // `.cmd`/`.bat` need a shell interpreter and are a command-injection
+        // surface. Resolution must not select them, and validation must reject a
+        // literal path instead of passing it to CreateProcess.
+        let (directory, _name) = executable_in_temp_dir("batch-rejected");
+        let batch = directory.join("worker-stem.cmd");
+        std::fs::copy(std::env::current_exe().expect("test binary"), &batch)
+            .expect("write a .cmd file");
+        assert!(
+            in_directory(&directory.join("worker-stem"), "worker-stem").is_none(),
+            "a .cmd file must not be selected for an extension-less stem"
+        );
+
+        let body = format!(
+            r#"
+name = "python-runtime"
+enabled = true
+command = '{}'
+"#,
+            batch.display()
+        );
+        let error =
+            Config::from_toml_str(&with_worker(&body)).expect_err("a .cmd command must be refused");
+        assert!(
+            error.to_string().contains("batch file"),
+            "the error must name the reason: {error}"
         );
     }
 

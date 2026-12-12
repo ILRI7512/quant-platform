@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 use quant_engine::health::{ComponentReport, Health};
 
+use crate::error::FailureReason;
+
 /// Upper bound on `ComponentReport.detail`, in bytes.
 ///
 /// Detail strings are assembled from numbers and, later, from child stderr.
@@ -62,6 +64,16 @@ pub enum WorkerState {
         since: Instant,
     },
 
+    /// Starting failed before a child reached the ready state.
+    ///
+    /// Only the stable category is kept: a typed `FailureReason` reports
+    /// safely through health, while raw command lines, environment values and
+    /// child stderr stay out of the operator-facing projection.
+    Failed {
+        /// The stable failure category.
+        reason: FailureReason,
+    },
+
     /// The child sent `hello` and its heartbeat is fresh.
     Ready {
         /// Operating-system process id, for operator-facing detail only.
@@ -84,8 +96,9 @@ pub enum WorkerState {
     Exited {
         /// Exit status, or `None` when the child died from a signal.
         code: Option<i32>,
-        /// When the restart becomes due; driven by the backoff policy.
-        restart_at: Instant,
+        /// When the restart becomes due; `None` when this phase does not
+        /// schedule an automatic restart.
+        restart_at: Option<Instant>,
         /// Attempt number the restart will use, for display.
         attempt: u32,
     },
@@ -129,6 +142,8 @@ impl WorkerState {
                 (Health::Degraded, format!("starting (attempt {attempt})"))
             }
 
+            Self::Failed { reason } => (Health::Down, format!("failed: {}", reason.as_str())),
+
             Self::Ready { pid, .. } => (Health::Serving, format!("ready, pid {pid}")),
 
             Self::Stale { last_beat, .. } => {
@@ -144,17 +159,22 @@ impl WorkerState {
                 restart_at,
                 attempt: _,
             } => {
-                let delay = remaining(now, *restart_at);
                 let how = match code {
                     Some(code) => format!("exited with code {code}"),
                     // A signal death has no exit code on Unix; inventing one
                     // would be a fabricated fact in an operator-facing string.
                     None => "exited without a status code".to_owned(),
                 };
-                let when = if delay.is_zero() {
-                    "restart now".to_owned()
-                } else {
-                    format!("restart in {}", short_duration(delay))
+                let when = match restart_at {
+                    Some(restart_at) => {
+                        let delay = remaining(now, *restart_at);
+                        if delay.is_zero() {
+                            "restart now".to_owned()
+                        } else {
+                            format!("restart in {}", short_duration(delay))
+                        }
+                    }
+                    None => "restart not scheduled".to_owned(),
                 };
                 (Health::Down, format!("{how}, {when}"))
             }
@@ -309,7 +329,7 @@ mod tests {
         let now = Instant::now();
         let state = WorkerState::Exited {
             code: Some(1),
-            restart_at: now + Duration::from_secs(2),
+            restart_at: Some(now + Duration::from_secs(2)),
             attempt: 1,
         };
         let report = state.report("python-runtime", now).expect("must report");
@@ -323,7 +343,7 @@ mod tests {
         let now = Instant::now();
         let state = WorkerState::Exited {
             code: None,
-            restart_at: now + Duration::from_millis(1_500),
+            restart_at: Some(now + Duration::from_millis(1_500)),
             attempt: 3,
         };
         let report = state.report("python-runtime", now).expect("must report");
@@ -340,12 +360,38 @@ mod tests {
         let now = Instant::now();
         let state = WorkerState::Exited {
             code: Some(101),
-            restart_at: now - Duration::from_millis(50),
+            restart_at: Some(now - Duration::from_millis(50)),
             attempt: 1,
         };
         let report = state.report("python-runtime", now).expect("must report");
 
         assert_eq!(report.detail, "exited with code 101, restart now");
+    }
+
+    #[test]
+    fn an_exited_worker_without_a_scheduled_restart_says_so() {
+        let now = Instant::now();
+        let state = WorkerState::Exited {
+            code: Some(1),
+            restart_at: None,
+            attempt: 2,
+        };
+        let report = state.report("python-runtime", now).expect("must report");
+
+        assert_eq!(report.health, Health::Down);
+        assert_eq!(report.detail, "exited with code 1, restart not scheduled");
+    }
+
+    #[test]
+    fn a_failed_start_is_down_and_names_only_the_category() {
+        let report = WorkerState::Failed {
+            reason: FailureReason::ExecutableNotFound,
+        }
+        .report("python-runtime", Instant::now())
+        .expect("must report");
+
+        assert_eq!(report.health, Health::Down);
+        assert_eq!(report.detail, "failed: executable not found");
     }
 
     #[test]
@@ -392,6 +438,9 @@ mod tests {
                 attempt: 1,
                 since: now,
             },
+            WorkerState::Failed {
+                reason: FailureReason::HandshakeTimeout,
+            },
             WorkerState::Ready {
                 pid: 1,
                 last_beat: now,
@@ -403,7 +452,7 @@ mod tests {
             },
             WorkerState::Exited {
                 code: Some(0),
-                restart_at: now,
+                restart_at: Some(now),
                 attempt: 1,
             },
             WorkerState::CrashLoop {
