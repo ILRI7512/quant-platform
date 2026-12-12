@@ -339,7 +339,7 @@ async fn e03_malformed_handshake_never_reports_ready() {
 #[tokio::test]
 async fn e04_workers_already_started_are_cleaned_up_on_partial_failure() {
     let scratch = Scratch::new("e04");
-    let healthy = WorkerSpec::simple("alpha-hello", "hello");
+    let healthy = WorkerSpec::simple("alpha-hello", "heartbeat");
     let broken = WorkerSpec::simple("beta-silent", "silent");
     let error = start_error(&[healthy, broken], &scratch).await;
     assert!(error.contains("beta-silent"), "unexpected error: {error}");
@@ -347,8 +347,12 @@ async fn e04_workers_already_started_are_cleaned_up_on_partial_failure() {
         error.contains("previously started worker"),
         "cleanup must be reported: {error}"
     );
-    let pid = read_pid(&scratch.pid_file("beta-silent"));
-    assert_process_gone(pid).await;
+    // Both the worker that failed and the one that had already reached Ready
+    // must be gone; a reported cleanup count alone is not evidence.
+    for component in ["alpha-hello", "beta-silent"] {
+        let pid = read_pid(&scratch.pid_file(component));
+        assert_process_gone(pid).await;
+    }
 }
 
 #[tokio::test]
