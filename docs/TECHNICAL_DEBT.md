@@ -97,7 +97,7 @@ ADR-0015 于同日由 Proposed 改 Accepted（`docs/adr/0015-worker-supervision.
 
 | ID | 摘要 | 严重度 | 优先级 | 归属 | 解除条件 |
 | --- | --- | --- | --- | --- | --- |
-| D-28 | CI 只在 `windows-latest` 运行，`#[cfg(unix)]` 路径无编译与测试证据 | S2 | P1 | M3.4 前（**open**；2026-12-12 显式接受为 M3.4 非阻断技术债，首个真实 spawn 合并前必须完成） | 至少一个 Linux runner 跑 `cargo test` 与集成子集，或为 unix-only 路径建立独立编译门禁 |
+| D-28 | CI 只在 `windows-latest` 运行，`#[cfg(unix)]` 路径无编译与测试证据 | S2 | P1 | M3.4-A/D（**closed 2026-12-12**） | ✅ linux-rust Job 在 `ubuntu-latest` 编译并运行 `cargo test --workspace`（A.0 起）与 `cargo test -p quant-worker-supervisor --tests`（D 增加）；M3.4-D 合并后 Run 48961920989 的 Linux Rust Job 150592867993 实跑 27/16/14/8/11 全绿 |
 | D-30 | 客户端重同步契约缺失：位置在应用前推进、无统一 `mustResync`、`SparseSequence` 悬空 | S2 | **P1** | M3.4（**closed 2026-12-12**；D-30-A/B/C 完成，D-30-D 于 2026-12-10 完成） | D-30-A/B/C 与 D-30-D 均已验收；C-01、C-05…C-09、C-11…C-28 全绿；D-32 于 2026-12-11 关闭。 |
 | D-31 | `GoingAway.retry_after_ms` 是 `uint32`，无法表达"不要重连"；旧构建/第三方将以指数退避无限次重连 | S4 | P3 | 需要时 | D-30 客户端把 `PROTOCOL_ERROR` 定为终态；若要服务端强制终止，需要新增 Proto 字段 |
 | D-32 | **Web 客户端把 `RESYNC_REQUIRED` 当成网络抖动**：`Welcome.resync_required` 仍进 `open`，`GoingAway` 的 `reason` 被忽略，拒绝后继续提交同一失效位置，形成恒定 1 次/秒的无限重握手；`onResync` 全仓零消费者 | **S1** | **P0** | **closed 2026-12-11**（D-30-D PASS） | ✅ C-11…C-28 全绿；C-17 先红（61 socket）后绿（1 socket）；D-30-D 于 2026-12-11 正式关闭 |
@@ -327,7 +327,7 @@ B-3（D-13-B）的剩余两项验收已关闭。本节只记录证据与由此�
 | ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
 | --- | --- | --- | --- | --- | --- | --- |
 | D-38 | `RecoveryGate` 与 `SessionConfig.recovery_gate` 是 `pub` 的测试注入面（`#[doc(hidden)]`、无配置/环境入口）。外部嵌入方若直接构造 `SessionConfig`，可让会话停在恢复阶段；生产二进制与 TOML 均无法触达 | S4 | P3 | open | 下一次测试设施调整 | 用 Cargo feature 或独立 test-support crate 承载该注入面，或改为仅在测试构建中存在的接口；在此之前保持 `doc(hidden)` 与默认 `None` |
-| D-39 | M3.4 前置测试矩阵仍有未执行项（40 项历史矩阵中的余项；关键路径已有 S-01…S-05、B-3 子集、G-01…G-06、K-01…K-02、C-01…C-28 等证据） | S3 | P2 | open | M3.4 实施/收尾 | 在 M3.4 中逐项执行，或按 `PUBLIC_MIGRATION_CLOSEOUT.md` §8 书面降级；不得把未执行项宣称为通过 |
+| D-39 | M3.4 前置测试矩阵仍有未执行项（40 项历史矩阵中的余项；关键路径已有 S-01…S-05、B-3 子集、G-01…G-06、K-01…K-02、C-01…C-28 等证据） | S3 | P2 | open（**2026-12-12 M3.4-D 审计降级**：40 项全部属 Journal/Replay/客户端；与 Worker spawn/生命周期/排空直接相关 0 项） | M3.4 实施/收尾 | 在 M3.4 中逐项执行，或按 `PUBLIC_MIGRATION_CLOSEOUT.md` §8 书面降级；不得把未执行项宣称为通过 |
 
 ## 10. M3.4-B 实施轮新增（2026-12-12）
 
@@ -337,7 +337,7 @@ graceful stop、强制终止和 wait/reap 生命周期。以下两项是实施�
 
 | ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
 | --- | --- | --- | --- | --- | --- | --- |
-| D-40 | `WorkerHandle` 的取消安全边界是"Tokio runtime 仍存活"：`shutdown()` 的观察者可以取消而协调器继续停止/回收；`Drop` 只做有界 best-effort drain，不能 await。若调用方在 drop 之后立即销毁 runtime，协调器任务随 runtime 一起消失，子进程不再被本进程 wait/reap。另一个限制是不提供自动重启，退出后只报告 `Exited` | S3 | P2 | open | M3.4-D / engine-server 接线 | 生产接线必须 await `shutdown()` 或以进程级 supervisor 持有 runtime；自动重启由后续重启预算阶段实现 |
+| D-40 | `WorkerHandle` 的取消安全边界是"Tokio runtime 仍存活"：`shutdown()` 的观察者可以取消而协调器继续停止/回收；`Drop` 只做有界 best-effort drain，不能 await。若调用方在 drop 之后立即销毁 runtime，协调器任务随 runtime 一起消失，子进程不再被本进程 wait/reap。另一个限制是不提供自动重启，退出后只报告 `Exited` | S3 | P2 | **closed 2026-12-12** | M3.4-D 实施 | ✅ supervisor 改为每 Worker 独立 OS 线程 + 独立 current-thread runtime，`Child` 唯一所有权在 `supervise` 栈内；调用方 runtime 销毁不再影响 stop/reap；D40-01…D40-08 真实子进程覆盖。仍不提供自动重启（后续重启预算阶段） |
 | D-41 | B-13 无法在当前操作系统上稳定制造真实的 kill/wait 失败，因此"回收失败"路径用 `StopFailure` + `WorkerState::StopFailed` 的类型化投影与 200 字节截断单测守住，真实失败注入未覆盖 | S4 | P3 | open | M3.4-D 平台矩阵或独立 test-support 注入面 | 提供不进入生产产物的故障注入（如 test-only trait/fd），或由平台矩阵证明错误路径；在此之前不得宣称 B-13 是真实 OS 失败注入 |
 
 ## 11. M3.4-C 实施轮新增（2026-12-12）
@@ -345,7 +345,18 @@ graceful stop、强制终止和 wait/reap 生命周期。以下两项是实施�
 | ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
 | --- | --- | --- | --- | --- | --- | --- |
 | D-42 | stdout 与 stderr 共用一个容量 256 的有界日志队列（全局上界，不是每流上界）。一条持续刷屏的 stderr 可以占满全部槽位，使 stdout 普通日志在队列满期间被丢弃；EOF/ReaderError 事件也走同一队列，因此**可能**被丢弃。ReaderStatus 与 dropped 计数不依赖队列，仍可观测，生命周期控制事件走独立通道不受影响。若消费者按"每条 stdout 日志都必须看到"设计，会观察到有损。 | S3 | P2 | open | M3.4-D / engine-server 接线（出现真实日志消费者时） | 出现需要按流公平性或可靠日志投递的消费者时，改为每流独立有界队列，或把 ReaderStatus 作为唯一权威并把日志队列明确标注为 best-effort；在此之前不得宣称日志队列提供每流容量保证 |
-| D-43 | reader 在 `READER_SETTLE_GRACE`（2 s）后仍存活时的 `abort` 路径与 `Cancelled` 归因没有真实子进程覆盖：真实 Python 子进程退出后两条管道都及时关闭，C-15 只能证明正常 EOF 下两个 reader 退出、C-14 证明 flood 期间 shutdown 不阻塞。现有覆盖是 `lifecycle.rs` 中清理归因代码 + 类型化 `ReaderStatus::Cancelled`，不是 OS 级挂起注入。 | S4 | P3 | open | M3.4-D 平台矩阵或独立 test-support 注入面 | 提供一个不进入生产产物的"管道不关闭"故障注入，或由平台矩阵证明挂起路径；在此之前不得宣称 C 阶段已对 abort 路径做真实进程验证 |
+| D-43 | reader 在 `READER_SETTLE_GRACE`（2 s）后仍存活时的 `abort` 路径与 `Cancelled` 归因没有真实子进程覆盖：真实 Python 子进程退出后两条管道都及时关闭，C-15 只能证明正常 EOF 下两个 reader 退出、C-14 证明 flood 期间 shutdown 不阻塞。现有覆盖是 `lifecycle.rs` 中清理归因代码 + 类型化 `ReaderStatus::Cancelled`，不是 OS 级挂起注入。 | S4 | P3 | **closed 2026-12-12** | M3.4-D 实施 | ✅ `worker_fixture.py` 的 `orphan-pipes` 模式让孙进程持有两条管道；`d43_a_pipe_holder_outliving_the_child_is_aborted` 实测 2.43 s，断言 `READER_SETTLE_GRACE` 超时、两个 reader 均为 `Cancelled` 且 holder 可回收；Linux CI lifecycle 16 passed |
 
 B 阶段另外确认：stderr 在生命周期内保持打开但不读取，完整的 stderr 排空和
 日志策略仍属于 M3.4-C，不在本阶段登记为新的 B 债。
+
+## 12. M3.4-D 实施轮（2026-12-12）
+
+M3.4-D 处理 runtime 生命周期边界，并收尾 D-28/D-39/D-41/D-42/D-43。
+本轮未发现新的 P0/P1 代码债；D-40、D-43、D-28 关闭，D-39 按书面审计降级，
+D-41/D-42 保留。新增一条平台能力边界债：
+
+| ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| D-44 | supervisor 的独立 OS 线程消除了调用方 Tokio runtime 销毁导致的 stop/reap 丢失，但仍有两个不可覆盖窗口：supervisor 线程自身 panic 时只能依赖 `Command::kill_on_drop(true)` 终止子进程，无法 wait/reap；整个宿主进程退出（含被 OS 杀死）时没有进程级 supervisor 代为回收。两者都不是当前代码可修复的正确性缺陷，而是进程内监督的能力边界。 | S4 | P3 | open | engine-server 接线 / 独立进程级 supervisor 阶段 | 生产接线需明确接受"宿主进程存活期间保证 stop/reap"；跨宿主进程退出由操作系统或外部 supervisor 负责，不得宣称进程内可保证 |
+
