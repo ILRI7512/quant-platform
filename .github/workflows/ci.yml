@@ -60,8 +60,10 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Linux baseline (M3.4-A.0, D-28). This job is deliberately not a required
-  # check yet: it records the actual Unix baseline while the real-worker spawn
-  # work lands. It must not be removed or downgraded to make a failure green.
+  # check: it records the actual Unix baseline for the real-worker lifecycle.
+  # The explicit supervisor step makes the Unix evidence easy to cite; the
+  # workspace run already includes the same tests. It must not be removed or
+  # downgraded to make a failure green.
   # ---------------------------------------------------------------------------
   linux-rust:
     name: Linux Rust
@@ -84,6 +86,13 @@ jobs:
 
       - name: Real-process integration (explicit)
         run: cargo test -p quant-engine-server --test real_process
+
+      # D-28 evidence: spawn, lifecycle, logging, and caller-runtime-destruction
+      # tests all execute as real child processes on Unix. The workspace step
+      # above includes these too; this explicit step keeps the Unix worker
+      # evidence visible in the job log.
+      - name: Worker supervisor real-process tests (explicit)
+        run: cargo test -p quant-worker-supervisor --tests
 
   # ---------------------------------------------------------------------------
   # Python: the runtime's own logic, then its client against a live engine.

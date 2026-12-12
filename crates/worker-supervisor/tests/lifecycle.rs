@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use quant_engine::config::workers::{RestartConfig, WorkerConfig};
 use quant_engine::health::Health;
 use quant_worker_supervisor::{
-    MAX_DETAIL_BYTES, StopFailure, StopFailureReason, WorkerHandle, WorkerState,
+    MAX_DETAIL_BYTES, ReaderStatus, StopFailure, StopFailureReason, WorkerHandle, WorkerState,
 };
 use tokio::time::{sleep, timeout};
 
@@ -132,6 +132,28 @@ fn process_alive(pid: u32) -> bool {
         .unwrap_or(true)
 }
 
+/// Kills a fixture grandchild that deliberately outlives its parent.
+///
+/// Only the D-43 real-pipe test uses this: the grandchild inherits the worker's
+/// stdout/stderr so the pipes stay open after the protocol child is reaped.
+#[cfg(windows)]
+fn kill_pipe_holder(pid: u32) {
+    let _ = StdCommand::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(unix)]
+fn kill_pipe_holder(pid: u32) {
+    let _ = StdCommand::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 async fn assert_process_gone(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -166,6 +188,58 @@ async fn shutdown_bounded(handle: &mut WorkerHandle) -> quant_worker_supervisor:
     timeout(HARD_TEST_TIMEOUT, handle.shutdown())
         .await
         .expect("the stop sequence is bounded")
+}
+
+#[tokio::test]
+async fn d43_a_pipe_holder_outliving_the_child_is_aborted() {
+    // D-43 real-pipe injection: the protocol child exits, but a grandchild
+    // inherits both pipes and keeps them open past READER_SETTLE_GRACE. Both
+    // readers therefore take the real abort path, and the coordinator must
+    // still finish and attribute the cancellation.
+    let directory = temp_dir("d43");
+    let pidfile = directory.join("pid");
+    let worker = config("orphan-pipes", &pidfile, &[], 2_000, 500, 2_000);
+    let mut handle = WorkerHandle::start(&worker)
+        .await
+        .expect("start the fixture");
+    let holder = read_pid(&pidfile);
+    // The supervisor publishes Exited only after it has settled both readers,
+    // so this wait spans the whole READER_SETTLE_GRACE window.
+    let started = Instant::now();
+    let state = wait_for(&handle, "natural exit", |state| {
+        matches!(state, WorkerState::Exited { .. })
+    })
+    .await;
+    assert!(
+        matches!(state, WorkerState::Exited { code: Some(0), .. }),
+        "{state:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "readers settled before the grace: {:?}",
+        started.elapsed()
+    );
+
+    let report = shutdown_bounded(&mut handle).await;
+    assert!(
+        matches!(report.state, WorkerState::Exited { .. }),
+        "{report:?}"
+    );
+
+    let stats = handle.log_stats();
+    assert_eq!(
+        stats.stdout_reader,
+        ReaderStatus::Cancelled,
+        "stdout reader did not take the abort path: {stats:?}"
+    );
+    assert_eq!(
+        stats.stderr_reader,
+        ReaderStatus::Cancelled,
+        "stderr reader did not take the abort path: {stats:?}"
+    );
+
+    kill_pipe_holder(holder);
+    assert_process_gone(holder).await;
 }
 
 #[tokio::test]
