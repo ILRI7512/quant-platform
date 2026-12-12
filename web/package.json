@@ -1,6 +1,7 @@
 {
   "name": "quant-web",
   "private": true,
+  "license": "UNLICENSED",
   "version": "0.1.0",
   "type": "module",
   "description": "Quant Platform management UI: gRPC-Web for requests, WebSocket for push.",
