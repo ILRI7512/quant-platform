@@ -1,0 +1,235 @@
+"""quant-data CLI: exit codes, read-only commands and staging-only writes."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "fake_mt5"
+SRC = Path(__file__).resolve().parents[1] / "src"
+BASE = 1_704_499_200  # 2024-01-06T00:00:00Z
+
+
+def rows(count: int) -> list[dict[str, object]]:
+    return [
+        {
+            "time": BASE + index * 3600,
+            "open": 2000.0,
+            "high": 2002.0,
+            "low": 1998.0,
+            "close": 2001.0,
+            "tick_volume": 5,
+            "real_volume": 1,
+            "spread": 20,
+        }
+        for index in range(count)
+    ]
+
+
+def run(tmp_path: Path, args: list[str], scenario: dict[str, object] | None = None) -> subprocess.CompletedProcess[str]:
+    scenario_path = tmp_path / "scenario.json"
+    scenario_path.write_text(json.dumps(scenario or {}), encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(SRC), str(FIXTURES)])
+    env["FAKE_MT5_SCENARIO_PATH"] = str(scenario_path)
+    env["FAKE_MT5_CALL_LOG"] = str(tmp_path / "calls.log")
+    return subprocess.run(
+        [sys.executable, "-m", "quant_runtime.data.cli", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=60,
+    )
+
+
+def payload(result: subprocess.CompletedProcess[str]) -> dict[str, object]:
+    return json.loads(result.stdout)
+
+
+class TestHelpAndArguments:
+    def test_top_level_help_lists_only_read_only_commands(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-m", "quant_runtime.data.cli", "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONPATH": str(SRC)},
+            timeout=30,
+        )
+        assert result.returncode == 0
+        for command in ("doctor", "ranges", "backfill", "update"):
+            assert command in result.stdout
+        for forbidden in ("order_send", "account_info", "positions_get", "trade_"):
+            assert forbidden not in result.stdout.lower()
+
+    def test_missing_required_argument_uses_argparse_exit(self, tmp_path: Path) -> None:
+        assert run(tmp_path, ["backfill", "--json"]).returncode == 2
+
+    def test_invalid_timeout_is_exit_2(self, tmp_path: Path) -> None:
+        result = run(tmp_path, ["doctor", "--json", "--timeout", "0"])
+        assert result.returncode == 2
+        assert "timeout" in (result.stdout + result.stderr)
+
+
+class TestReadOnlyCommands:
+    def test_doctor_writes_nothing(self, tmp_path: Path) -> None:
+        root = tmp_path / "data"
+        result = run(tmp_path, ["doctor", "--json", "--root", str(root)])
+        assert result.returncode == 0
+        doctor = payload(result)
+        assert doctor["terminal"]["company"] == "Fake Broker"
+        assert doctor["symbol"]["name"] == "XAUUSDm"
+        assert not root.exists()
+
+    def test_ranges_writes_nothing(self, tmp_path: Path) -> None:
+        root = tmp_path / "data"
+        result = run(tmp_path, ["ranges", "--json", "--root", str(root)], {"rates": rows(3)})
+        assert result.returncode == 0
+        ranges = payload(result)
+        assert set(ranges["timeframes"]) == {"M1", "M5", "M15", "H1", "H4"}
+        assert not root.exists()
+
+    def test_doctor_missing_symbol_is_a_classified_failure(self, tmp_path: Path) -> None:
+        result = run(tmp_path, ["doctor", "--json", "--root", str(tmp_path / "data")], {"symbol_exists": False})
+        assert result.returncode == 3
+        assert payload(result)["error"]["code"] == "symbol_not_found"
+
+    def test_missing_mt5_extra_is_exit_3(self, tmp_path: Path) -> None:
+        env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(
+                [str(SRC), str(Path(__file__).resolve().parent / "fixtures" / "mt5_unavailable")]
+            ),
+        }
+        result = subprocess.run(
+            [sys.executable, "-m", "quant_runtime.data.cli", "doctor", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=60,
+        )
+        assert result.returncode == 3
+        assert payload(result)["error"]["code"] == "mt5_unavailable"
+
+
+class TestBackfill:
+    def test_backfill_writes_complete_staging_only(self, tmp_path: Path) -> None:
+        root = tmp_path / "data"
+        result = run(
+            tmp_path,
+            [
+                "backfill",
+                "--json",
+                "--root",
+                str(root),
+                "--timeframe",
+                "H1",
+                "--from",
+                "2024-01-06T00:00:00Z",
+                "--to",
+                "2024-01-06T05:00:00Z",
+                "--page-span-days",
+                "1",
+            ],
+            {"rates": rows(6)},
+        )
+        assert result.returncode == 0, result.stderr
+        body = payload(result)
+        assert body["status"] == "ok"
+        assert body["bars"] == 6
+        staged = Path(body["staging"])
+        assert staged.is_file()
+        lines = staged.read_text(encoding="utf-8").splitlines()
+        assert json.loads(lines[-1])["type"] == "complete"
+        assert not list(root.glob("**/*.parquet"))
+        assert not list(root.glob("**/manifest*"))
+
+    def test_empty_weekend_backfill_exits_4_and_still_records_complete_empty_file(self, tmp_path: Path) -> None:
+        root = tmp_path / "data"
+        result = run(
+            tmp_path,
+            [
+                "backfill",
+                "--json",
+                "--root",
+                str(root),
+                "--timeframe",
+                "M5",
+                "--from",
+                "2024-01-06T00:00:00Z",
+                "--to",
+                "2024-01-06T01:00:00Z",
+            ],
+            {"rates": []},
+        )
+        assert result.returncode == 4
+        body = payload(result)
+        assert body["status"] == "empty_result"
+        assert body["classification"] == "weekend_closure_heuristic"
+        staged = Path(body["staging"])
+        assert json.loads(staged.read_text(encoding="utf-8").splitlines()[-1])["bars"] == 0
+
+    def test_repeated_backfill_is_stable(self, tmp_path: Path) -> None:
+        root = tmp_path / "data"
+        args = [
+            "backfill",
+            "--json",
+            "--root",
+            str(root),
+            "--timeframe",
+            "H1",
+            "--from",
+            "2024-01-06T00:00:00Z",
+            "--to",
+            "2024-01-06T03:00:00Z",
+        ]
+        first = run(tmp_path, args, {"rates": rows(4)})
+        second = run(tmp_path, args, {"rates": rows(4)})
+        assert first.returncode == second.returncode == 0
+        one, two = payload(first), payload(second)
+        assert one["bars"] == two["bars"]
+        assert Path(one["staging"]) == Path(two["staging"])
+        header = json.loads(Path(one["staging"]).read_text(encoding="utf-8").splitlines()[0])
+        assert header["content_hash"] == json.loads(
+            Path(two["staging"]).read_text(encoding="utf-8").splitlines()[0]
+        )["content_hash"]
+
+    def test_update_without_staging_is_a_clear_argument_error(self, tmp_path: Path) -> None:
+        result = run(
+            tmp_path,
+            ["update", "--json", "--root", str(tmp_path / "data"), "--timeframe", "H1"],
+        )
+        assert result.returncode == 2
+        assert "no staged file" in payload(result)["error"]["message"]
+
+    def test_unsafe_staging_root_is_exit_2(self, tmp_path: Path) -> None:
+        repo = Path(__file__).resolve().parents[3]
+        root = repo / "a1-cli-unsafe-test"
+        try:
+            result = run(
+                tmp_path,
+                [
+                    "backfill",
+                    "--json",
+                    "--root",
+                    str(root),
+                    "--timeframe",
+                    "H1",
+                    "--from",
+                    "2024-01-06T00:00:00Z",
+                    "--to",
+                    "2024-01-06T03:00:00Z",
+                ],
+                {"rates": rows(2)},
+            )
+            assert result.returncode == 2
+            assert payload(result)["error"]["code"] == "staging_unsafe_root"
+        finally:
+            import shutil
+
+            shutil.rmtree(root, ignore_errors=True)
