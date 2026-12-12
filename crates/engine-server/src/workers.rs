@@ -83,17 +83,23 @@ pub struct WorkerShutdownReport {
 }
 
 impl WorkerShutdownReport {
-    /// True only when every child was observed reaped.
+    /// True when there is no child left unstopped.
+    ///
+    /// An empty set has nothing unstopped, so it is vacuously clean. Requiring
+    /// a non-empty set would make "shutdown succeeded" depend on whether any
+    /// worker happened to be configured, and an engine with zero workers could
+    /// never report a clean shutdown.
     #[must_use]
     pub fn all_stopped(&self) -> bool {
-        !self.entries.is_empty()
-            && self
-                .entries
-                .iter()
-                .all(|entry| entry.report.as_ref().is_some_and(StopReport::stopped))
+        self.entries
+            .iter()
+            .all(|entry| entry.report.as_ref().is_some_and(StopReport::stopped))
     }
 
-    /// True when any child was not observed reaped.
+    /// True when any existing child was not observed reaped.
+    ///
+    /// The empty set has no failures. For reports produced by shutdown this is
+    /// the complement of all_stopped, so a zero-worker shutdown is clean.
     #[must_use]
     pub fn any_failed(&self) -> bool {
         self.entries.iter().any(|entry| {
@@ -464,6 +470,86 @@ mod tests {
                 .any(|report| report.component == "python-runtime")
         );
         drop(state);
+    }
+
+    fn stop_report(state: WorkerState) -> StopReport {
+        StopReport {
+            state,
+            forced: false,
+            failure: None,
+        }
+    }
+
+    fn shutdown_entry(
+        component: &str,
+        report: Option<StopReport>,
+        timed_out: bool,
+    ) -> WorkerShutdownEntry {
+        WorkerShutdownEntry {
+            component: component.to_owned(),
+            pid: 1000,
+            report,
+            timed_out,
+        }
+    }
+
+    fn report(entries: Vec<WorkerShutdownEntry>) -> WorkerShutdownReport {
+        WorkerShutdownReport {
+            entries,
+            timeout: Duration::from_millis(10),
+        }
+    }
+
+    #[test]
+    fn an_empty_shutdown_report_is_clean() {
+        let report = report(Vec::new());
+        assert!(report.entries.is_empty());
+        assert!(report.all_stopped(), "zero workers are all stopped");
+        assert!(!report.any_failed(), "zero workers have no failures");
+    }
+
+    #[test]
+    fn a_stopped_worker_keeps_the_existing_clean_semantics() {
+        let report = report(vec![shutdown_entry(
+            "python-runtime",
+            Some(stop_report(WorkerState::Stopped)),
+            false,
+        )]);
+        assert!(report.all_stopped());
+        assert!(!report.any_failed());
+    }
+
+    #[test]
+    fn a_timed_out_worker_is_still_a_failure() {
+        let report = report(vec![shutdown_entry("python-runtime", None, true)]);
+        assert!(!report.all_stopped());
+        assert!(report.any_failed());
+    }
+
+    #[test]
+    fn a_natural_exit_is_not_a_stopped_worker() {
+        let exited = WorkerState::Exited {
+            code: Some(0),
+            restart_at: None,
+            attempt: 1,
+        };
+        let report = report(vec![shutdown_entry(
+            "python-runtime",
+            Some(stop_report(exited)),
+            false,
+        )]);
+        assert!(!report.all_stopped());
+        assert!(report.any_failed());
+    }
+
+    #[test]
+    fn one_failed_worker_among_several_determines_the_whole_report() {
+        let report = report(vec![
+            shutdown_entry("alpha", Some(stop_report(WorkerState::Stopped)), false),
+            shutdown_entry("beta", None, true),
+        ]);
+        assert!(!report.all_stopped());
+        assert!(report.any_failed());
     }
 
     #[test]

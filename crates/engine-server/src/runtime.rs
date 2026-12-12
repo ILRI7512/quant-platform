@@ -45,6 +45,8 @@ pub struct EngineShutdownReport {
 
 impl EngineShutdownReport {
     /// True only when every worker was reaped and the gRPC loop ended cleanly.
+    ///
+    /// Zero workers is a clean configuration: there is nothing left running.
     #[must_use]
     pub fn clean(&self) -> bool {
         self.workers.all_stopped() && self.grpc_error.is_none()
@@ -77,6 +79,33 @@ pub struct RunningEngine {
     grpc_failure: Option<tokio::sync::oneshot::Receiver<String>>,
 }
 
+/// Renders worker cleanup for a startup error without hiding a timed-out or
+/// failed stop behind a boolean.
+fn worker_cleanup_summary(cleanup: &WorkerShutdownReport) -> String {
+    let entries = cleanup
+        .entries
+        .iter()
+        .map(|entry| {
+            let report = entry
+                .report
+                .as_ref()
+                .map(|report| format!("{report:?}"))
+                .unwrap_or_else(|| "none".to_owned());
+            format!(
+                "{} pid={} timed_out={} report={report}",
+                entry.component, entry.pid, entry.timed_out
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "worker cleanup: all_stopped={} any_failed={} timeout={:?} entries=[{entries}]",
+        cleanup.all_stopped(),
+        cleanup.any_failed(),
+        cleanup.timeout
+    )
+}
+
 impl RunningEngine {
     /// Starts both listeners and every enabled worker.
     ///
@@ -106,38 +135,41 @@ impl RunningEngine {
             .local_addr()
             .context("bound gRPC listener has no address")?;
 
+        // Every deterministic startup failure is handled before a child exists.
+        // Parsing and binding the push listener here removes the old window in
+        // which a valid worker was already running when the WebSocket address
+        // failed to parse or its port was taken. On failure this listener is
+        // simply dropped, so no worker needs to be stopped.
+        let push_listener = if config.websocket.enabled {
+            let push_addr = push_bind_address(config).map_err(anyhow::Error::msg)?;
+            let listener = bind(push_addr)
+                .await
+                .with_context(|| format!("failed to bind websocket channel on {push_addr}"))?;
+            Some(listener)
+        } else {
+            None
+        };
+
         let mut workers = WorkerManager::start_all(&config.workers, registry)
             .await
             .map_err(anyhow::Error::new)
             .context("failed to start supervised workers")?;
 
-        let push = if config.websocket.enabled {
-            let push_addr = push_bind_address(config).map_err(anyhow::Error::msg)?;
-            let push_listener = match bind(push_addr)
-                .await
-                .with_context(|| format!("failed to bind websocket channel on {push_addr}"))
-            {
-                Ok(listener) => listener,
-                Err(error) => {
-                    let cleanup = workers.shutdown().await;
-                    return Err(error.context(format!(
-                        "workers cleaned up before failing startup: all_stopped={}",
-                        cleanup.all_stopped()
-                    )));
-                }
-            };
-            match serve_push_on(push_listener, serving.clone()).await {
+        // Starting the push channel can still fail on a non-deterministic OS
+        // error (the secure epoch). That path owns started workers, so it must
+        // wait for their real stop report before returning the startup error.
+        let push = match push_listener {
+            Some(listener) => match serve_push_on(listener, serving.clone()).await {
                 Ok(handle) => Some(handle),
                 Err(error) => {
                     let cleanup = workers.shutdown().await;
                     return Err(anyhow::Error::new(error).context(format!(
-                        "websocket push channel failed to start; workers cleaned up: all_stopped={}",
-                        cleanup.all_stopped()
+                        "websocket push channel failed to start; {}",
+                        worker_cleanup_summary(&cleanup)
                     )));
                 }
-            }
-        } else {
-            None
+            },
+            None => None,
         };
 
         let push_addr = push.as_ref().map(|handle| handle.addr);
@@ -306,5 +338,63 @@ impl Drop for RunningEngine {
         if let Some(push) = self.push.take() {
             push.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workers::WorkerShutdownEntry;
+
+    fn no_workers() -> WorkerShutdownReport {
+        WorkerShutdownReport {
+            entries: Vec::new(),
+            timeout: Duration::ZERO,
+        }
+    }
+
+    fn empty_engine(grpc_error: Option<String>) -> EngineShutdownReport {
+        EngineShutdownReport {
+            workers: no_workers(),
+            push_stopped: false,
+            grpc_error,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn an_engine_without_workers_is_clean_after_shutdown() {
+        let report = empty_engine(None);
+        assert!(report.workers.all_stopped());
+        assert!(!report.workers.any_failed());
+        assert!(
+            report.clean(),
+            "zero workers must not make shutdown unclean"
+        );
+    }
+
+    #[test]
+    fn a_grpc_failure_still_makes_an_empty_engine_unclean() {
+        let report = empty_engine(Some("accept loop failed".to_owned()));
+        assert!(!report.clean());
+    }
+
+    #[test]
+    fn cleanup_summary_retains_a_failed_worker_instead_of_a_boolean() {
+        let cleanup = WorkerShutdownReport {
+            entries: vec![WorkerShutdownEntry {
+                component: "python-runtime".to_owned(),
+                pid: 4242,
+                report: None,
+                timed_out: true,
+            }],
+            timeout: Duration::from_millis(1200),
+        };
+        let summary = worker_cleanup_summary(&cleanup);
+        assert!(summary.contains("all_stopped=false"), "{summary}");
+        assert!(summary.contains("any_failed=true"), "{summary}");
+        assert!(summary.contains("python-runtime"), "{summary}");
+        assert!(summary.contains("timed_out=true"), "{summary}");
+        assert!(summary.contains("timeout=1.2s"), "{summary}");
     }
 }
