@@ -204,6 +204,88 @@ def _copy(mt5: object, call: str, *args: object) -> list[dict[str, object]]:
     return [_row_to_dict(row) for row in rows]
 
 
+# The terminal receives no account credential and exposes no bar count.
+# Position probes are therefore the only read-only way to locate the oldest
+# available bar: copy_rates_from() is documented to return bars at or before its
+# date argument, so a pre-history date cannot identify the first modern bar.
+HISTORY_SEARCH_MAX_PROBES = 64
+HISTORY_SEARCH_MAX_POSITION = 100_000_000
+
+
+def _probe_position(
+    mt5: object, symbol: str, value: int, position: int
+) -> list[dict[str, object]] | None:
+    """Returns one bar at position, or None when the position does not exist.
+
+    MetaTrader5 reports both "position beyond available history" and a terminal
+    call failure as None. A position probe is used only to bracket the oldest
+    bar; an unbracketable or inconsistent search is reported as unknown rather
+    than guessed.
+    """
+    try:
+        rows = mt5.copy_rates_from_pos(symbol, value, position, 1)  # type: ignore[attr-defined]
+    except Exception as exc:
+        raise DataError(
+            DataErrorCode.API_ERROR,
+            f"copy_rates_from_pos raised: {type(exc).__name__}",
+            retryable=True,
+        ) from exc
+    if rows is None:
+        return None
+    return [_row_to_dict(row) for row in rows]
+
+
+def _oldest_bar(
+    mt5: object,
+    symbol: str,
+    value: int,
+    *,
+    maxbars: int,
+    latest: list[dict[str, object]],
+) -> tuple[dict[str, object] | None, str]:
+    """Locates the oldest available bar by a bounded position search.
+
+    copy_rates_from_pos(0) is the latest bar and increasing positions walk
+    backwards. The terminal exposes no count, so an exponential probe finds an
+    upper bound and a binary search narrows the last valid position. Every loop
+    is capped: failure to bracket the boundary is reported as unknown, not as
+    the earliest date seen so far.
+    """
+    if not latest:
+        return None, "no_history"
+    limit = maxbars if maxbars > 0 else HISTORY_SEARCH_MAX_POSITION
+    limit = min(limit, HISTORY_SEARCH_MAX_POSITION)
+    probes = 0
+    lower = 0
+    upper: int | None = None
+    step = 1
+    while step <= limit and probes < HISTORY_SEARCH_MAX_PROBES:
+        probes += 1
+        rows = _probe_position(mt5, symbol, value, step)
+        if rows is None or not rows:
+            upper = step
+            break
+        lower = step
+        step *= 2
+    if upper is None:
+        return None, "unknown"
+    while upper - lower > 1 and probes < HISTORY_SEARCH_MAX_PROBES:
+        probes += 1
+        middle = (lower + upper) // 2
+        rows = _probe_position(mt5, symbol, value, middle)
+        if rows is None or not rows:
+            upper = middle
+        else:
+            lower = middle
+    if upper - lower > 1:
+        return None, "unknown"
+    probes += 1
+    rows = _probe_position(mt5, symbol, value, lower)
+    if rows is None or not rows:
+        return None, "unknown"
+    return rows[0], "known"
+
+
 def _ranges(mt5: object, symbol: str, terminal_path: str | None) -> dict[str, object]:
     _initialize(mt5, terminal_path)
     try:
@@ -214,20 +296,14 @@ def _ranges(mt5: object, symbol: str, terminal_path: str | None) -> dict[str, ob
         for name in TIMEFRAME_ORDER:
             value = mt5_value(name)
             latest = _copy(mt5, "copy_rates_from_pos", symbol, value, 0, 1)
-            # maxbars is the terminal's chart limit, not the available history
-            # length; using it as a position returns None. Ask for the first bar
-            # at or after the epoch instead.
-            oldest = _copy(
-                mt5,
-                "copy_rates_from",
-                symbol,
-                value,
-                datetime(1970, 1, 1, tzinfo=UTC),
-                1,
+            oldest, oldest_status = _oldest_bar(
+                mt5, symbol, value, maxbars=maxbars, latest=latest
             )
             out[name] = {
                 "latest": latest[0] if latest else None,
-                "oldest": oldest[0] if oldest else None,
+                "oldest": oldest,
+                "oldest_status": oldest_status,
+                "oldest_method": "copy_rates_from_pos_bounded_search",
                 "empty": not latest,
             }
         return {"timeframes": out, "maxbars": maxbars}

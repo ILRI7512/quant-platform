@@ -25,6 +25,7 @@ from quant_runtime.data.contract import (
     bar_from_json_dict,
     dataset_content_hash,
     iso_utc,
+    parse_utc_ms,
     strict_sorted_unique,
 )
 from quant_runtime.data.errors import DataError, DataErrorCode
@@ -279,9 +280,93 @@ def read_staging(path: Path) -> tuple[Bar, ...]:
     return inspection.bars
 
 
-def latest_staging(root: Path, *, source: str, symbol: str, timeframe: str) -> Path | None:
+@dataclass(frozen=True, slots=True)
+class StagingCandidate:
+    path: Path
+    complete: bool
+    bars: int
+    last_timestamp: int | None
+    requested_to: int | None
+    reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StagingSelection:
+    path: Path
+    last_timestamp: int
+    requested_to: int | None
+    basis: str
+    candidates: tuple[StagingCandidate, ...]
+
+
+def _header_requested_to(path: Path) -> int | None:
+    try:
+        header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+        return parse_utc_ms(str(header["requested_to"]))
+    except (OSError, IndexError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+
+def select_latest_staging(
+    root: Path, *, source: str, symbol: str, timeframe: str
+) -> StagingSelection | None:
+    """Selects the complete staging file with the newest market timestamp.
+
+    File mtime is deliberately ignored: rewriting an older requested range
+    updates mtime without making its market data newer. Candidates are scoped by
+    the source/symbol/timeframe path, verified with inspect_staging(), and a
+    non-empty complete file is required. Ties are resolved deterministically by
+    requested_to and then filename; the basis is returned for CLI output.
+    """
     directory = root / "staging" / source / symbol / timeframe
     if not directory.is_dir():
         return None
-    files = sorted(directory.glob("*.ndjson"), key=lambda item: item.stat().st_mtime_ns)
-    return files[-1] if files else None
+    candidates: list[StagingCandidate] = []
+    for path in directory.glob("*.ndjson"):
+        try:
+            inspection = inspect_staging(path)
+        except DataError as error:
+            candidates.append(
+                StagingCandidate(path, False, 0, None, _header_requested_to(path), str(error))
+            )
+            continue
+        last_timestamp = inspection.bars[-1].timestamp if inspection.bars else None
+        candidates.append(
+            StagingCandidate(
+                path=path,
+                complete=inspection.complete,
+                bars=len(inspection.bars),
+                last_timestamp=last_timestamp,
+                requested_to=_header_requested_to(path),
+                reason=inspection.reason
+                if not inspection.complete
+                else (None if inspection.bars else "complete but empty"),
+            )
+        )
+    eligible = [
+        candidate
+        for candidate in candidates
+        if candidate.complete and candidate.last_timestamp is not None
+    ]
+    if not eligible:
+        return None
+    eligible.sort(
+        key=lambda item: (
+            -int(item.last_timestamp or 0),
+            -int(item.requested_to or 0),
+            item.path.name,
+        )
+    )
+    selected = eligible[0]
+    return StagingSelection(
+        path=selected.path,
+        last_timestamp=int(selected.last_timestamp or 0),
+        requested_to=selected.requested_to,
+        basis="latest last-bar timestamp; then latest requested_to; then filename ascending",
+        candidates=tuple(sorted(candidates, key=lambda item: item.path.name)),
+    )
+
+
+def latest_staging(root: Path, *, source: str, symbol: str, timeframe: str) -> Path | None:
+    selection = select_latest_staging(root, source=source, symbol=symbol, timeframe=timeframe)
+    return selection.path if selection is not None else None

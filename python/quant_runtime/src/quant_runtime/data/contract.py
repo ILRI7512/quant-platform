@@ -33,6 +33,8 @@ from quant_runtime.data.timeframes import (
 )
 
 SCHEMA_VERSION = 1
+# Dataset label, not proof of the broker identity. The A1 read-only smoke only
+# proves a local MT5 terminal exposes XAUUSDm; provenance remains UNVERIFIED.
 SOURCE = "exness-mt5"
 SUPPORTED_SYMBOL = "XAUUSDm"
 _PRICE_FIELDS = ("open", "high", "low", "close")
@@ -120,6 +122,10 @@ class Revision:
     key: tuple[str, str, str, int]
     fields: tuple[str, ...]
     previous_ingest_time: int
+    previous_hash: str
+    new_hash: str
+    previous: Bar
+    current: Bar
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +330,20 @@ def bar_content_hex(bar: Bar) -> str:
     return "sha256:" + bar_content_hash(bar).hex()
 
 
+def revision_to_dict(revision: Revision) -> dict[str, object]:
+    """Observable, JSON-safe revision record: key, fields and both versions."""
+    return {
+        "key": list(revision.key),
+        "fields": list(revision.fields),
+        "previous_ingest_time": iso_utc(revision.previous_ingest_time),
+        "new_ingest_time": iso_utc(revision.current.ingest_time),
+        "previous_hash": revision.previous_hash,
+        "new_hash": revision.new_hash,
+        "previous": revision.previous.to_json_dict(),
+        "new": revision.current.to_json_dict(),
+    }
+
+
 def dataset_content_hash(bars: Sequence[Bar]) -> str:
     """SHA256 over sorted bar hashes; order is the canonical key order."""
     ordered = sorted(bars, key=lambda item: item.key)
@@ -373,6 +393,10 @@ def merge_bars(existing: Sequence[Bar], incoming: Sequence[Bar]) -> MergeResult:
                 key=bar.key,
                 fields=changed or ("ingest_time",),
                 previous_ingest_time=current.ingest_time,
+                previous_hash=bar_content_hex(current),
+                new_hash=bar_content_hex(bar),
+                previous=current,
+                current=bar,
             )
         )
         by_key[bar.key] = bar

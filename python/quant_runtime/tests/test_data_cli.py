@@ -13,8 +13,8 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 BASE = 1_704_499_200  # 2024-01-06T00:00:00Z
 
 
-def rows(count: int) -> list[dict[str, object]]:
-    return [
+def rows(count: int, *, last_close: float | None = None) -> list[dict[str, object]]:
+    payload: list[dict[str, object]] = [
         {
             "time": BASE + index * 3600,
             "open": 2000.0,
@@ -27,6 +27,10 @@ def rows(count: int) -> list[dict[str, object]]:
         }
         for index in range(count)
     ]
+    if last_close is not None and payload:
+        payload[-1]["close"] = last_close
+        payload[-1]["high"] = max(float(payload[-1]["high"]), last_close)
+    return payload
 
 
 def run(tmp_path: Path, args: list[str], scenario: dict[str, object] | None = None) -> subprocess.CompletedProcess[str]:
@@ -206,6 +210,72 @@ class TestBackfill:
         )
         assert result.returncode == 2
         assert "no staged file" in payload(result)["error"]["message"]
+
+
+class TestUpdate:
+    ROOT = "data"
+
+    def _backfill(self, tmp_path: Path, scenario: dict[str, object]) -> dict[str, object]:
+        result = run(
+            tmp_path,
+            [
+                "backfill",
+                "--json",
+                "--root",
+                str(tmp_path / self.ROOT),
+                "--timeframe",
+                "H1",
+                "--from",
+                "2024-01-06T00:00:00Z",
+                "--to",
+                "2024-01-06T03:00:00Z",
+            ],
+            scenario,
+        )
+        assert result.returncode == 0, result.stderr
+        return payload(result)
+
+    def _update(self, tmp_path: Path, scenario: dict[str, object]) -> dict[str, object]:
+        result = run(
+            tmp_path,
+            [
+                "update",
+                "--json",
+                "--root",
+                str(tmp_path / self.ROOT),
+                "--timeframe",
+                "H1",
+                "--to",
+                "2024-01-06T03:00:00Z",
+            ],
+            scenario,
+        )
+        assert result.returncode == 0, result.stderr
+        return payload(result)
+
+    def test_second_update_with_identical_overlap_reports_no_revision(
+        self, tmp_path: Path
+    ) -> None:
+        self._backfill(tmp_path, {"rates": rows(4)})
+        body = self._update(tmp_path, {"rates": rows(4)})
+        assert body["fetched_bars"] == 2
+        assert body["bars"] == 4
+        assert body["unchanged"] == 2
+        assert body["inserted"] == 0
+        assert body["revisions"] == 0
+        assert body["revision_details"] == []
+        assert body["staging_selection"]["path"]
+
+    def test_cross_run_close_change_is_an_observable_revision(self, tmp_path: Path) -> None:
+        self._backfill(tmp_path, {"rates": rows(4)})
+        body = self._update(tmp_path, {"rates": rows(4, last_close=2002.5)})
+        assert body["revisions"] == 1
+        detail = body["revision_details"][0]
+        assert detail["fields"] == ["high", "close"]
+        assert detail["previous_hash"] != detail["new_hash"]
+        assert detail["previous"]["close"] == 2001.0
+        assert detail["new"]["close"] == 2002.5
+        assert detail["previous"]["ingest_time"] != detail["new"]["ingest_time"]
 
     def test_unsafe_staging_root_is_exit_2(self, tmp_path: Path) -> None:
         repo = Path(__file__).resolve().parents[3]

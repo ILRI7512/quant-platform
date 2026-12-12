@@ -15,12 +15,19 @@ from typing import Sequence
 
 from quant_runtime.broker.mt5 import Mt5Client
 from quant_runtime.data.backfill import classify_empty, collect_range, now_ms
-from quant_runtime.data.contract import SUPPORTED_SYMBOL, parse_utc_ms
+from quant_runtime.data.contract import (
+    SUPPORTED_SYMBOL,
+    iso_utc,
+    merge_bars,
+    parse_utc_ms,
+    revision_to_dict,
+)
 from quant_runtime.data.errors import DataError, DataErrorCode
 from quant_runtime.data.staging import (
+    StagingSelection,
     default_data_root,
-    latest_staging,
     read_staging,
+    select_latest_staging,
     stage_bars,
 )
 from quant_runtime.data.timeframes import TIMEFRAME_ORDER, timeframe_ms
@@ -142,14 +149,38 @@ def _classify(
     )
 
 
-def _stage(args: argparse.Namespace, fetch: object, start: int, end: int) -> Path:
+def _stage(args: argparse.Namespace, bars: object, start: int, end: int) -> Path:
     return stage_bars(
-        fetch.bars,  # type: ignore[attr-defined]
+        bars,  # type: ignore[arg-type]
         root=args.root,
         timeframe=args.timeframe,
         requested_from=start,
         requested_to=end,
     )
+
+
+def _selection_payload(selection: StagingSelection) -> dict[str, object]:
+    return {
+        "path": str(selection.path),
+        "last_timestamp": iso_utc(selection.last_timestamp),
+        "requested_to": iso_utc(selection.requested_to) if selection.requested_to else None,
+        "basis": selection.basis,
+        "candidates": [
+            {
+                "path": str(candidate.path),
+                "complete": candidate.complete,
+                "bars": candidate.bars,
+                "last_timestamp": iso_utc(candidate.last_timestamp)
+                if candidate.last_timestamp is not None
+                else None,
+                "requested_to": iso_utc(candidate.requested_to)
+                if candidate.requested_to is not None
+                else None,
+                "reason": candidate.reason,
+            }
+            for candidate in selection.candidates
+        ],
+    }
 
 
 def _backfill(args: argparse.Namespace) -> int:
@@ -165,7 +196,7 @@ def _backfill(args: argparse.Namespace) -> int:
         end_ms=end,
         page_span_ms=args.page_span_days * 86_400_000,
     )
-    path = _stage(args, fetch, start, end)
+    path = _stage(args, fetch.bars, start, end)
     payload = {
         "status": "empty_result" if fetch.empty else "ok",
         "classification": _classify(args, client, fetch, start, end),
@@ -185,27 +216,27 @@ def _backfill(args: argparse.Namespace) -> int:
 
 def _update(args: argparse.Namespace) -> int:
     end = now_ms() if args.to_text is None else parse_utc_ms(args.to_text)
+    selection: StagingSelection | None = None
+    previous_bars = ()
     if args.from_text is not None:
         start = parse_utc_ms(args.from_text)
     else:
-        latest = latest_staging(
+        selection = select_latest_staging(
             args.root,
             source="exness-mt5",
             symbol=SUPPORTED_SYMBOL,
             timeframe=args.timeframe,
         )
-        if latest is None:
+        if selection is None:
             raise DataError(
                 DataErrorCode.INVALID_ARGUMENT,
-                "no staged file found; pass --from for the first update",
+                "no staged file found with a complete, non-empty staging file; "
+                "pass --from for the first update",
             )
-        staged = read_staging(latest)
-        if not staged:
-            raise DataError(
-                DataErrorCode.INVALID_ARGUMENT,
-                "the latest staging file is empty; pass --from explicitly",
-            )
-        start = staged[-1].timestamp - timeframe_ms(args.timeframe)
+        # The selector already verified header, rows and footer. Read again so
+        # the reconciliation uses the same validated bytes.
+        previous_bars = read_staging(selection.path)
+        start = previous_bars[-1].timestamp - timeframe_ms(args.timeframe)
     client = _client(args)
     fetch = collect_range(
         client,
@@ -214,17 +245,32 @@ def _update(args: argparse.Namespace) -> int:
         end_ms=end,
         page_span_ms=args.page_span_days * 86_400_000,
     )
-    path = _stage(args, fetch, start, end)
+    reconciled = merge_bars(previous_bars, fetch.bars)
+    if selection is not None and reconciled.bars:
+        # Keep the previously staged data continuous. The file range reflects
+        # the actual first/last market timestamp, not just this fetch window.
+        stage_from = reconciled.bars[0].timestamp
+        stage_to = max(end, reconciled.bars[-1].timestamp)
+        bars_to_stage = reconciled.bars
+    else:
+        stage_from = start
+        stage_to = end
+        bars_to_stage = fetch.bars
+    path = _stage(args, bars_to_stage, stage_from, stage_to)
     payload = {
         "status": "empty_result" if fetch.empty else "ok",
         "classification": _classify(args, client, fetch, start, end),
-        "bars": len(fetch.bars),
+        "bars": len(bars_to_stage),
+        "fetched_bars": len(fetch.bars),
         "pages": fetch.pages,
         "empty_pages": fetch.empty_pages,
-        "inserted": fetch.inserted,
-        "unchanged": fetch.unchanged,
-        "revisions": fetch.revisions,
+        "inserted": reconciled.inserted,
+        "unchanged": reconciled.unchanged,
+        "revisions": reconciled.revised,
+        "fetch_revisions": fetch.revisions,
+        "revision_details": [revision_to_dict(item) for item in reconciled.revisions],
         "staging": str(path),
+        "staging_selection": _selection_payload(selection) if selection is not None else None,
     }
     _print_payload(payload, args.json)
     return 4 if fetch.empty else 0

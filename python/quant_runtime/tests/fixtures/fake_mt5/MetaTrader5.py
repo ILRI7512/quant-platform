@@ -128,17 +128,32 @@ def copy_rates_from_pos(symbol: str, timeframe: int, start_pos: int, count: int)
     if scenario.get("from_pos_none"):
         return None
     rows = _rows()
-    if start_pos == 0:
-        return rows[-count:] if count else []
-    return rows[:count]
+    if start_pos < 0 or count <= 0:
+        return None
+    # Position 0 is the newest bar; the window ends at that position and is
+    # returned oldest-first. A position beyond the array is an error, which the
+    # real module reports as None.
+    end = len(rows) - start_pos
+    if end <= 0:
+        return None
+    return rows[max(0, end - count) : end]
 
 
 def copy_rates_from(symbol: str, timeframe: int, date_from: object, count: int) -> object:
-    _log("copy_rates_from", {"symbol": symbol, "timeframe": timeframe, "count": count})
+    _log(
+        "copy_rates_from",
+        {"symbol": symbol, "timeframe": timeframe, "date": str(date_from), "count": count},
+    )
     scenario = _scenario()
     if scenario.get("rates_mode") == "none":
         return None
-    return _rows()[:count]
+    if count <= 0:
+        return []
+    # Documented semantics: only bars whose open time is <= date_from. The real
+    # terminal also returns None on failure and an empty array before history.
+    cutoff = int(date_from.timestamp())  # type: ignore[attr-defined]
+    eligible = [row for row in _rows() if int(row["time"]) <= cutoff]
+    return eligible[-count:]
 
 
 def _forbidden(name: str):

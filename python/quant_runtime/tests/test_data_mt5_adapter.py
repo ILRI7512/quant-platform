@@ -7,16 +7,18 @@ not notice a dynamically dispatched forbidden call.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from quant_runtime.broker.mt5 import ALLOWED_MT5_CALLS, Mt5Client, _runtime_env
+from quant_runtime.broker.mt5 import ALLOWED_MT5_CALLS, Mt5Client, _oldest_bar, _runtime_env
 from quant_runtime.data.errors import DataError, DataErrorCode
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -161,13 +163,65 @@ class TestRanges:
             tmp_path, {"maxbars": 500, "rates": [rate(BASE), rate(BASE + 60)]}
         ).ranges()
         assert set(payload["timeframes"]) == {"M1", "M5", "M15", "H1", "H4"}
-        assert payload["timeframes"]["M1"]["latest"]["time"] == BASE + 60
-        assert payload["timeframes"]["M1"]["oldest"]["time"] == BASE
+        entry = payload["timeframes"]["M1"]
+        assert entry["latest"]["time"] == BASE + 60
+        assert entry["oldest"]["time"] == BASE
+        assert entry["oldest_status"] == "known"
+        assert entry["oldest_method"] == "copy_rates_from_pos_bounded_search"
+
+    def test_ranges_never_queries_a_pre_history_date(self, tmp_path: Path) -> None:
+        client(tmp_path, {"maxbars": 500, "rates": [rate(BASE), rate(BASE + 60)]}).ranges()
+        observed = calls(tmp_path)
+        assert "copy_rates_from" not in observed
+        assert observed.count("copy_rates_from_pos") >= 2
+
+    def test_empty_history_is_not_silently_an_oldest_bar(self, tmp_path: Path) -> None:
+        with pytest.raises(DataError) as exc:
+            client(tmp_path, {"rates": []}).ranges()
+        assert exc.value.code is DataErrorCode.API_RETURNED_NONE
+
+    def test_an_empty_latest_list_is_no_history(self) -> None:
+        oldest, status = _oldest_bar(object(), "XAUUSDm", 1, maxbars=1, latest=[])
+        assert oldest is None
+        assert status == "no_history"
+
+    def test_an_unbracketable_search_is_unknown_not_a_guessed_date(self, tmp_path: Path) -> None:
+        payload = client(
+            tmp_path, {"maxbars": 1, "rates": [rate(BASE), rate(BASE + 60)]}
+        ).ranges()
+        entry = payload["timeframes"]["M1"]
+        assert entry["oldest"] is None
+        assert entry["oldest_status"] == "unknown"
 
     def test_from_pos_none_is_not_silently_empty(self, tmp_path: Path) -> None:
         with pytest.raises(DataError) as exc:
             client(tmp_path, {"from_pos_none": True}).ranges()
         assert exc.value.code is DataErrorCode.API_RETURNED_NONE
+
+
+def test_fake_copy_rates_from_uses_documented_open_time_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scenario = tmp_path / "scenario.json"
+    scenario.write_text(
+        json.dumps({"rates": [rate(BASE), rate(BASE + 60)]}), encoding="utf-8"
+    )
+    monkeypatch.setenv("FAKE_MT5_SCENARIO_PATH", str(scenario))
+    spec = importlib.util.spec_from_file_location(
+        "fake_mt5_date_semantics", FIXTURES / "fake_mt5" / "MetaTrader5.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.copy_rates_from("XAUUSDm", 16385, datetime(1970, 1, 1, tzinfo=UTC), 1) == []
+    rows = module.copy_rates_from(
+        "XAUUSDm", 16385, datetime.fromtimestamp(BASE, tz=UTC), 5
+    )
+    assert [int(row["time"]) for row in rows] == [BASE]
+    rows = module.copy_rates_from(
+        "XAUUSDm", 16385, datetime.fromtimestamp(BASE + 120, tz=UTC), 5
+    )
+    assert [int(row["time"]) for row in rows] == [BASE, BASE + 60]
 
 
 class TestCallBoundary:

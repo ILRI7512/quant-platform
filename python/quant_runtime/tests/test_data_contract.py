@@ -12,12 +12,14 @@ from quant_runtime.data.contract import (
     SUPPORTED_SYMBOL,
     Bar,
     bar_content_hash,
+    bar_content_hex,
     bar_from_json_dict,
     dataset_content_hash,
     merge_bars,
     normalize_rates,
     parse_utc_ms,
     reingest,
+    revision_to_dict,
     strict_sorted_unique,
 )
 from quant_runtime.data.errors import DataError, DataErrorCode
@@ -241,8 +243,27 @@ class TestMerge:
         result = merge_bars([first], [revised])
         assert result.bars == (revised,)
         assert result.revised == 1
-        assert result.revisions[0].fields == ("close",)
-        assert result.revisions[0].key == first.key
+        revision = result.revisions[0]
+        assert revision.fields == ("close",)
+        assert revision.key == first.key
+        assert revision.previous == first
+        assert revision.current == revised
+        assert revision.previous_hash == bar_content_hex(first)
+        assert revision.new_hash == bar_content_hex(revised)
+        payload = revision_to_dict(revision)
+        assert payload["fields"] == ["close"]
+        assert payload["previous_hash"] == revision.previous_hash
+        assert payload["new_hash"] == revision.new_hash
+        assert payload["previous"] == first.to_json_dict()
+        assert payload["new"] == revised.to_json_dict()
+
+    def test_ingest_time_alone_is_not_a_revision(self) -> None:
+        first = one_bar(ingest_time=BASE + 1)
+        later = one_bar(ingest_time=BASE + 2)
+        result = merge_bars([first], [later])
+        assert result.revisions == ()
+        assert result.unchanged == 1
+        assert result.bars == (first,)
 
     def test_merge_does_not_mutate_the_existing_sequence(self) -> None:
         existing = [one_bar()]
