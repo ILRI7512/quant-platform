@@ -229,6 +229,17 @@ impl StartedWorker {
         let _ = self.child.start_kill();
         self.child.wait().await
     }
+
+    /// Hands the owned process and pipes to the lifecycle manager.
+    ///
+    /// Only the supervisor crate's lifecycle module may take ownership this
+    /// way: it becomes the single authority that waits for or terminates the
+    /// child, which is what prevents duplicate reaping.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (u32, Child, ChildStdin, BufReader<ChildStdout>, ChildStderr) {
+        (self.pid, self.child, self.stdin, self.stdout, self.stderr)
+    }
 }
 
 #[derive(Deserialize)]

@@ -1,4 +1,4 @@
-//! Typed failures from starting a worker process.
+//! Typed failures from a worker process lifecycle.
 //!
 //! The spawn path returns one of these instead of a bare io::Error because the
 //! operator needs to distinguish "the binary is missing" from "the binary
@@ -188,5 +188,76 @@ impl std::error::Error for SpawnError {
             Self::SpawnFailed { source, .. } | Self::Io { source, .. } => Some(source),
             _ => None,
         }
+    }
+}
+
+/// Stable category of a failure while stopping or reaping a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopFailureReason {
+    /// The stop command could not be written to the child.
+    StopWriteFailed,
+    /// Forced termination could not be requested.
+    TerminateFailed,
+    /// Waiting for the child failed for an operating-system reason.
+    WaitFailed,
+    /// The child did not exit inside the terminate window.
+    WaitTimedOut,
+    /// The lifecycle task ended without returning an outcome.
+    SupervisorGone,
+}
+
+impl StopFailureReason {
+    /// The operator-facing category string.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StopWriteFailed => "could not request stop",
+            Self::TerminateFailed => "could not force termination",
+            Self::WaitFailed => "could not reap child",
+            Self::WaitTimedOut => "child did not exit in time",
+            Self::SupervisorGone => "lifecycle task ended",
+        }
+    }
+}
+
+/// A bounded, operator-facing description of a stop-path failure.
+///
+/// The detail is deliberately a short operating-system message, never a command
+/// line, environment value or child output. Such values can carry credentials;
+/// this type is safe to place in a health report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopFailure {
+    /// Stable failure category.
+    pub reason: StopFailureReason,
+    /// Bounded human-readable diagnostic.
+    pub detail: String,
+}
+
+impl StopFailure {
+    /// Creates a failure with a bounded detail string.
+    #[must_use]
+    pub fn new(reason: StopFailureReason, detail: impl Into<String>) -> Self {
+        let mut detail = detail.into();
+        const LIMIT: usize = 200;
+        if detail.len() > LIMIT {
+            let mut end = LIMIT;
+            while end > 0 && !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            detail.truncate(end);
+        }
+        Self { reason, detail }
+    }
+
+    /// Creates a failure from an operating-system error.
+    #[must_use]
+    pub fn from_io(reason: StopFailureReason, source: &io::Error) -> Self {
+        Self::new(reason, source.to_string())
+    }
+}
+
+impl fmt::Display for StopFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.reason.as_str(), self.detail)
     }
 }
