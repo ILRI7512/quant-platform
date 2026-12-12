@@ -322,7 +322,6 @@ impl LogSink {
 }
 
 /// Converts arbitrary pipe bytes to bounded, lossy UTF-8 text.
-/// Converts arbitrary pipe bytes to bounded, lossy UTF-8 text.
 ///
 /// The flag reports that the line was longer than MAX_LOG_TEXT_BYTES and was
 /// shortened, so the loss cannot be mistaken for the worker's original text.
