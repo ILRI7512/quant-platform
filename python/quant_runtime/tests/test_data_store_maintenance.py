@@ -6,7 +6,10 @@ import dataclasses
 import json
 import os
 import socket
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -169,6 +172,50 @@ class TestLock:
         assert result["status"] == "recovered"
         assert not lock.exists()
         assert (dataset(tmp_path) / result["audit"]).is_file()
+
+    def test_two_recoveries_race_and_only_one_wins(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        committed(tmp_path)
+        lock = paths(tmp_path).lock_path
+        lock.write_text(
+            json.dumps(
+                {
+                    "pid": 999_999,
+                    "host": socket.gethostname(),
+                    "started_at": "2020-01-01T00:00:00Z",
+                    "tool": "dead",
+                    "token": "stale-token",
+                }
+            ),
+            encoding="utf-8",
+        )
+        import quant_runtime.data.store_maintenance as maintenance
+
+        barrier = threading.Barrier(2)
+        real_rename = os.rename
+
+        def raced_rename(source: object, destination: object) -> None:
+            barrier.wait(timeout=5)
+            real_rename(source, destination)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(maintenance.os, "rename", raced_rename)
+
+        def attempt() -> object:
+            try:
+                recover_lock(paths(tmp_path), confirm_token="stale-token")
+                return "recovered"
+            except DataError as exc:
+                return exc.code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(attempt) for _ in range(2)]
+            outcomes = [future.result() for future in futures]
+
+        assert outcomes.count("recovered") == 1
+        assert outcomes.count(DataErrorCode.LOCK_RECOVERY_UNSAFE) == 1
+        assert not lock.exists()
+        assert len(list((dataset(tmp_path) / "audit").glob("lock-recover-*.json"))) == 1
 
     def test_audit_failure_restores_the_lock(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -385,3 +432,42 @@ class TestRecovery:
         assert excinfo.value.code is DataErrorCode.LOCK_RECOVERY_UNSAFE
         assert lock.is_file()
         assert "stale-token" in lock.read_text(encoding="utf-8")
+
+class TestIncrementalUpdate:
+    def test_update_timeout_does_not_touch_the_authoritative_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        committed(tmp_path)
+        manifest = dataset(tmp_path) / "manifest.json"
+        before_manifest = manifest.read_bytes()
+        before_files = sorted(
+            path.relative_to(tmp_path).as_posix()
+            for path in tmp_path.rglob("*")
+        )
+        import quant_runtime.data.cli as cli
+
+        monkeypatch.setattr(cli, "_client", lambda args: object())
+
+        def fail_fetch(*args: object, **kwargs: object) -> object:
+            raise DataError(DataErrorCode.TIMEOUT, "MT5 request timed out")
+
+        monkeypatch.setattr(cli, "collect_range", fail_fetch)
+        args = SimpleNamespace(
+            root=tmp_path,
+            timeframe="M1",
+            to_text=None,
+            from_text=None,
+            page_span_days=7,
+            dry_run=False,
+            json=True,
+        )
+        with pytest.raises(DataError) as excinfo:
+            cli._update(args)  # type: ignore[arg-type]
+
+        assert excinfo.value.code is DataErrorCode.TIMEOUT
+        assert manifest.read_bytes() == before_manifest
+        after_files = sorted(
+            path.relative_to(tmp_path).as_posix()
+            for path in tmp_path.rglob("*")
+        )
+        assert after_files == before_files
