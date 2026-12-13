@@ -1138,7 +1138,7 @@ main）；分支 `m4-a2-2-storage-recovery`。本节只记录落地与证据，�
 | `python/quant_runtime/src/quant_runtime/data/store.py` | 锁 payload 增加 host；`lock_state` 返回 host；`write_lock` 异常清理只删本进程创建的 inode |
 | `python/quant_runtime/src/quant_runtime/data/cli.py` | 新增 `cleanup`（`--dry-run`/`--apply`）、`lock inspect`/`lock recover`、`recover`（`--dry-run`/`--report`/`--apply --confirm`）；`update --dry-run`；`backfill --store` |
 | `python/quant_runtime/src/quant_runtime/data/errors.py` | 新增 `CLEANUP_UNSAFE`（2）、`RECOVERY_UNSAFE`（7）、`LOCK_RECOVERY_UNSAFE`（7） |
-| `python/quant_runtime/tests/test_data_store_maintenance.py` | 21 个维护/恢复/锁测试，含 promotion 失败回滚与锁恢复审计失败回归 |
+| `python/quant_runtime/tests/test_data_store_maintenance.py` | 23 个维护/恢复/锁测试，含 promotion 失败回滚与锁恢复审计失败回归 |
 | `python/quant_runtime/tests/test_data_cli.py` | `TestStoreCli` 6 个端到端 CLI 测试；`cleanup --dry-run` 显式覆盖 |
 | `docs/DATA_SCHEMA.md` | 新增 §3.1.2 维护/恢复/增量写路径 |
 | `docs/TECHNICAL_DEBT.md` | D-47/D-48 关闭，D-46 mitigated；新增 D-52…D-55 |
@@ -1165,7 +1165,7 @@ main）；分支 `m4-a2-2-storage-recovery`。本节只记录落地与证据，�
 
 - `test_data_store_maintenance.py`：21 passed。
 - `test_data_cli.py::TestStoreCli`：6 passed。
-- 全量 Python：**361 passed, 10 skipped**（Python 3.13.5，pyarrow 26.0.1；
+- 全量 Python：**363 passed, 10 skipped**（Python 3.13.5，pyarrow 26.0.1；
   跳过项为既有无 MT5 环境用例）。
 - fixture 真实文件 E2E（临时目录、真实 Parquet/manifest/lock，不是 mock）：
   `backfill --store` 写入 4 根 H1；同数据 `update` 为 unchanged 且不新增

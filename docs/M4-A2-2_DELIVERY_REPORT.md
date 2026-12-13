@@ -110,10 +110,10 @@ imported; partial staging files are refused by the same batch validation.
 ## 6. Test results
 
 - Full Python suite:
-  `PYTHONPATH=src python -m pytest tests -q` → **361 passed, 10 skipped**
+  `PYTHONPATH=src python -m pytest tests -q` → **363 passed, 10 skipped**
   in 34.52 s (Python 3.13.5, pyarrow 26.0.1, tzdata 2025.3).
 - A2-1 suite: 60 tests, no regression.
-- Maintenance/recovery/lock suite: 21 tests, including:
+- Maintenance/recovery/lock suite: 23 tests, including:
   committed files are protected; dry-run does not modify disk; apply deletes an
   orphan generation/revision/temp and writes audit; `previous` is preserved;
   cleanup without a manifest is refused; a missing referenced file is refused;
@@ -121,7 +121,9 @@ imported; partial staging files are refused by the same batch validation.
   refused; exact stale token succeeds; a present lock blocks recovery; valid
   manifest temp promotion works; multiple temps are refused; promotion failure
   restores the previous manifest; audit failure restores the lock; lock-move
-  failure leaves the holder untouched; corrupt referenced file is unrecoverable
+  failure leaves the holder untouched; two concurrent recoveries race and
+  exactly one wins; an MT5 timeout during update leaves the manifest, data
+  files and staging set unchanged; corrupt referenced file is unrecoverable
   and leaves the manifest unchanged.
 - `test_data_cli.py::TestStoreCli`: 6 tests (backfill --store, unchanged update,
   revision/generation 2, dry-run, repeated backfill, empty batch, cleanup
@@ -177,6 +179,8 @@ All remaining items are P2/P3 technical debt or operator acceptance.
 - D-53 (P2): real MT5 acceptance pending operator.
 - D-54 (P3): quarantine/audit are not auto-pruned.
 - D-55 (P3): cleanup audit is not transactional with deletion.
+- D-56 (P3): recovery audit is written after files are quarantined; an audit
+  write failure leaves the recovery applied without a recovery audit record.
 - D-47 and D-48 are closed by this implementation.
 
 ## 11. CI
@@ -185,6 +189,10 @@ All remaining items are P2/P3 technical debt or operator acceptance.
 - Push run `49074122743`: **success** (Linux Rust, Web, Python, Rust, End-to-end all success).
 - Pull-request run `49074126638`: **success** (Python, Web, Rust, Linux Rust, End-to-end all success).
 - Jobs: push run Python 05:56:48–06:00:21Z, Web 05:56:50–05:57:49Z, Rust 05:56:49–05:59:17Z, Linux Rust 05:56:48–05:57:52Z, End-to-end 06:00:24–06:03:56Z; PR run Python 05:56:52–06:00:36Z, Web 05:56:51–05:57:54Z, Rust 05:56:51–05:59:14Z, Linux Rust 05:56:51–05:57:38Z, End-to-end 06:00:38–06:04:24Z.
+- Delivery-report head `26d647d`: PR run `49074973300` **success**; push run
+  `49074969347` first attempt failed the Rust `worker_integration` startup
+  handshake (`worker did not send hello within 5000 ms`), rerun attempt 2
+  **success** for all jobs. The report commit changed documentation only.
 
 ## 12. Next step
 
