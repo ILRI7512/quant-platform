@@ -381,7 +381,7 @@ A2-1 只保证安全失败，不实现自动恢复（A2-2）或质量判定（A2
 
 | ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
 | --- | --- | --- | --- | --- | --- | --- |
-| D-45 | pyarrow 26.0.1 被放进 `data` optional extra，但仍是约百 MB 级依赖；仅用 A1 staging/CLI 的安装不应被迫拉取它 | S3 | P3 | open | A2-4 打包/首个部署 | 提供不装 pyarrow 的纯 A1 安装路径（已由 optional extra 提供）并在部署文档中实测安装体积；若打包体积成为问题，评估拆分 reader/writer 包 |
+| D-45 | pyarrow 26.0.1 被放进 `data` optional extra，但仍是约百 MB 级依赖；Windows 上 pyarrow 物化 UTC 时间戳还依赖 `tzdata==2025.3`（CPython `zoneinfo` 无系统库），故 `data` extra 同时带入该小型包。仅用 A1 staging/CLI 的安装不应被迫拉取它们 | S3 | P3 | open | A2-4 打包/首个部署 | 提供不装 pyarrow/tzdata 的纯 A1 安装路径（已由 optional extra 提供）并在部署文档中实测安装体积；若打包体积成为问题，评估拆分 reader/writer 包 |
 | D-46 | 跨文件提交不是 ACID 事务：Parquet generation、revision JSON、manifest 是三次独立落盘。崩溃时旧 manifest 始终有效，但新 generation/revision 可能成为 orphan；A2-1 只声明“安全失败”，没有自动恢复 | S2 | P2 | open | A2-2 恢复 | A2-2 提供显式 `recover`/orphan 策略并通过故障注入矩阵；在此之前不得宣称崩溃后自动一致 |
 | D-47 | orphan 只由 `scan_orphans` 报告（未引用的 generation、`.tmp.`、未引用 revision、`manifest.json.tmp.*`），不自动删除、不自动采用；长期运行会累积磁盘占用 | S3 | P2 | open | A2-2 | 提供带确认的清理命令/保留策略，并有“绝不删除已引用文件”的测试 |
 | D-48 | 写锁是 `O_CREAT` + `O_EXCL` 文件锁；进程被杀后留下陈旧锁，第二个写入者退出 7，必须人工确认后删除，工具不自动判定锁所有者已死 | S3 | P2 | open | A2-2 | 提供带 pid/启动时间/主机校验的显式 stale-lock 恢复流程；在此之前保持“不自动偷锁” |

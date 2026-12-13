@@ -1085,7 +1085,7 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 | `python/quant_runtime/src/quant_runtime/data/store_manifest.py` | `MonthEntry`/`RevisionRef`/`Manifest`、manifest 原子读写、revision 不可变写入、`store_content_hash` |
 | `python/quant_runtime/src/quant_runtime/data/errors.py` | `STORE_LOCKED=7`、`MANIFEST_INVALID=6`、`FILE_INTEGRITY=6`、`REVISION_CONFLICT_IN_BATCH=4`、`DATA_EXTRA_MISSING=2`、`STORE_IO=6` |
 | `python/quant_runtime/src/quant_runtime/data/cli.py` | A1 命令保留；新增 `import`/`status`/`verify`（`verify --file`、`--dry-run`） |
-| `python/quant_runtime/pyproject.toml` | `data = ["pyarrow==26.0.1"]`；test extra 安装 pyarrow 以便真实读写测试 |
+| `python/quant_runtime/pyproject.toml` | `data = ["pyarrow==26.0.1", "tzdata==2025.3"]`；test extra 安装 pyarrow/tzdata 以便真实读写测试（Windows 的 `zoneinfo` 无系统库，缺 tzdata 时 pyarrow 无法物化 UTC 时间戳） |
 | `python/quant_runtime/tests/store_helpers.py` + 6 个 `test_data_store_*.py` | 60 个 A2-1 测试；全部用临时目录/确定性 fixture，无需 MetaTrader5 |
 | `docs/DATA_SCHEMA.md` | §3.1/§3.1.1 改为已实施 schema、manifest/revision/哈希/锁 |
 | `docs/TECHNICAL_DEBT.md` | §14 登记 D-45…D-51 |
