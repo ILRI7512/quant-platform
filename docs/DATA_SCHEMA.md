@@ -333,6 +333,11 @@ Fixture calendars used by tests are test data, not a broker-verified schedule.
 | `PENDING_OPERATOR` | The real schedule still has to be supplied or confirmed | No |
 | `UNAVAILABLE` | No usable rules | No; quality is at most `UNKNOWN` |
 
+The JSON below is a **structure-only example**. It uses the reserved
+`example.invalid` host and illustrative sessions; it is not, and must not be
+read as, the real Exness XAUUSDm trading schedule. Because no operator-verified
+venue source backs it, the example is marked `PENDING_OPERATOR`, not `VERIFIED`.
+
 ```json
 {
   "calendar_schema_version": 1,
@@ -344,8 +349,8 @@ Fixture calendars used by tests are test data, not a broker-verified schedule.
   "effective_from": "2026-01-01",
   "effective_to": "2026-12-31",
   "retrieved_at": "2026-12-13T00:00:00Z",
-  "verification_status": "VERIFIED",
-  "verification_notes": "checked against the venue schedule",
+  "verification_status": "PENDING_OPERATOR",
+  "verification_notes": "structure example only - not a verified venue schedule",
   "weekly_sessions": [
     {"weekday": 1, "start": "09:30", "end": "16:00"},
     {"weekday": 2, "start": "09:30", "end": "16:00"}
@@ -357,6 +362,18 @@ Fixture calendars used by tests are test data, not a broker-verified schedule.
   ]
 }
 ```
+
+A production `VERIFIED` calendar must be backed by a real, traceable venue
+source, not by an example such as the one above:
+
+- `VERIFIED` requires an actual trading-hours source that can be traced and
+  re-checked (a venue page, an official file, or a documented operator
+  reference).
+- The operator must complete the real verification and fill in the source, the
+  calendar version, the effective dates and the verification notes.
+- Test fixtures, illustrative examples (including the JSON above) and generic or
+  unverified market-hours tables must never be used as a production `VERIFIED`
+  calendar.
 
 Rules enforced by `load_calendar`:
 
