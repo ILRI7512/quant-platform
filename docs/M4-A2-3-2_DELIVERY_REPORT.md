@@ -1,6 +1,6 @@
 M4-A2-3.2 READY FOR REVIEW
 
-PR CI: WAITING FOR PR CI
+PR CI: PASSED on validation head b8f43ef; final docs-only commit reruns CI
 
 # M4-A2-3.2 质量报告持久化与历史追踪交付报告
 
@@ -257,14 +257,19 @@ A2-3.1 基线为 408 passed / 10 skipped；本轮新增 24，A2-2/A2-3.1 无回�
 
 ## 13. CI
 
-代码提交 `103998c` 已推送并创建 PR #17，触发两套 CI：
+代码提交 `103998c` 触发的两套 Run（push `49104743844`、PR `49104782958`）
+在报告提交 `b8f43ef` 推送时被 concurrency 取消；这是新提交取代旧运行，不是测试失败。
 
-- push Run：`49104743844`
-- pull_request Run：`49104782958`
+报告提交 `b8f43ef` 的 CI 已完成，全部 success：
 
-报告落盘时两者均为 `in_progress`（2026-12-13T11:38Z）。本报告不预判结果；
-最终以 PR Checks 为准。任务要求不得把 CI 未完成写成全部验收通过，因此当前状态为
-`WAITING FOR PR CI`。
+- push Run `49104990690`：Rust `151051472468`、Web `151051472724`、Python
+  `151051472765`、Linux Rust `151051472747`、End-to-end `151052516322`，
+  11:39:56–11:46:28Z，均 success。
+- pull_request Run `49104995835`：Python `151051487412`、Rust `151051487661`、
+  Web `151051487777`、Linux Rust `151051487782`、End-to-end `151052603873`，
+  11:39:58–11:48:15Z，均 success。
+
+本报告更新提交为 docs-only；其 CI 结果见 PR #17 Checks。若尚未完成，不得写成已通过。
 
 ## 14. Git 与 PR
 
@@ -273,7 +278,9 @@ A2-3.1 基线为 408 passed / 10 skipped；本轮新增 24，A2-2/A2-3.1 无回�
   （`M4-A2-3.2: persist and compare quality reports`，6 files，+2252/−23）
 - PR：#17 `https://github.com/ILRI7512/quant-platform/pull/17`
 - PR base：`main` @ `74a9e11fe810193873b681227319010959027838`
-- PR head：`103998c991d2ecfb6de4f70d9e7214f35b15327a`
+- 报告提交：`b8f43ef18bdf1975b434eb7d56e9190c7cca92ed`
+  （`M4-A2-3.2: add delivery report`，1 file，+315）
+- 已验证 PR head：`b8f43ef18bdf1975b434eb7d56e9190c7cca92ed`
 - 状态：OPEN，`merged=false`，未自行合并；`main` 未修改。
 - 工作树：仅两份既存未跟踪文档保留。
 
