@@ -385,8 +385,8 @@ A2-1 只保证安全失败，不实现自动恢复（A2-2）或质量判定（A2
 | D-46 | 跨文件提交不是 ACID 事务：Parquet generation、revision JSON、manifest 是三次独立落盘。崩溃时旧 manifest 始终有效，但新 generation/revision 可能成为 orphan。A2-2 已提供 manifest 权威的显式 `recover`、隔离区与故障注入，但提交本身仍非单事务 | S2 | P2 | **open（2026-12-13 A2-2 mitigated）** | A2-3/A2-4 或未来事务化提交 | A2-2 的解除条件（显式 recover/orphan 策略 + 故障注入）已满足；若未来要求“无需人工即可自动一致”，需改为单文件提交或可重放事务日志，届时不得把当前恢复流程宣称为 ACID |
 | D-47 | orphan 只由 `scan_orphans` 报告（未引用的 generation、`.tmp.`、未引用 revision、`manifest.json.tmp.*`），不自动删除、不自动采用；长期运行会累积磁盘占用 | S3 | P2 | **closed 2026-12-13** | A2-2 实施 | ✅ `cleanup` 默认 dry-run、`--apply` 需有效 manifest 且在锁内重扫，保护 current/previous/revision 引用；只删 temp/orphan，corrupt 需 `--include-corrupt`；审计 `audit/cleanup-*.json`；23 个维护测试覆盖“绝不删除已引用文件” |
 | D-48 | 写锁是 `O_CREAT` + `O_EXCL` 文件锁；进程被杀后留下陈旧锁，第二个写入者退出 7，必须人工确认后删除，工具不自动判定锁所有者已死 | S3 | P2 | **closed 2026-12-13** | A2-2 实施 | ✅ `lock inspect` 区分 current/active/stale/other-host/corrupt；`lock recover` 仅接受同 host、PID 不存在、锁龄达标且精确 `--confirm-token`，先移入 quarantine 再复核 token；不自动偷锁 |
-| D-49 | 没有真实交易日历：manifest `quality.status` 固定 `UNKNOWN`，缺口/休市/边界无法判定；A2-1 不把启发式休市伪装成已校验 | S2 | P2 | open | A2-3 质量 | 引入可审计的日历来源与五态质量判定；A1-D09 证据继续保留 |
-| D-50 | 继承 A1-D09：早期历史在各周期上呈“日线样”，分钟级完整性未验证；A2-1 不删除、不合成、不用 M1 聚合冒充高周期权威数据 | S2 | P2 | open | A3 真实性/完整性验收 | 用独立来源或券商历史证明分钟级完整性；否则在质量状态中持续标注 `early_history_daily_like` / `minute_completeness=UNKNOWN` |
+| D-49 | 没有真实交易日历：manifest `quality.status` 固定 `UNKNOWN`，缺口/休市/边界无法判定；A2-1 不把启发式休市伪装成已校验 | S2 | P2 | open（2026-12-13 A2-3.1 已实现可审计日历契约与五态只读引擎；真实 Exness XAUUSDm 日历仍为 PENDING_OPERATOR，未取得可验证来源） | A2-3 质量 / operator | 引入可审计的日历来源与五态质量判定；A1-D09 证据继续保留 |
+| D-50 | 继承 A1-D09：早期历史在各周期上呈“日线样”，分钟级完整性未验证；A2-1 不删除、不合成、不用 M1 聚合冒充高周期权威数据 | S2 | P2 | open（A2-3.1 质量报告已持续标注 `early_history_daily_like` 与 `minute_completeness=UNKNOWN`） | A3 真实性/完整性验收 | 用独立来源或券商历史证明分钟级完整性；否则在质量状态中持续标注 `early_history_daily_like` / `minute_completeness=UNKNOWN` |
 | D-51 | Rust 仍不读 Parquet；A2-1 只证明 Python 写入/回读与文件格式，未证明 Rust 只读互操作（arrow/parquet crate 版本、schema 映射、时区） | S3 | P2 | open | A2-4 互操作 | dev-only Rust 读取测试覆盖本 schema 的 16 列、UTC ms、nullable spread 与 footer；不引入 Rust 写入 |
 
 A2-1 的验证证据：`python/quant_runtime/tests/test_data_store_schema.py`（9）、
@@ -395,7 +395,6 @@ A2-1 的验证证据：`python/quant_runtime/tests/test_data_store_schema.py`（
 `test_data_store_cli.py`（9）；全量 Python 334 passed / 10 skipped（2026-12-13，
 Python 3.13.5，pyarrow 26.0.1）。CI 使用 Python 3.11 与 `.[test]`，结果以 PR
 Run 为准。
-
 
 
 ## 15. M4-A2-2 实施轮新增（2026-12-13）
@@ -415,3 +414,25 @@ M4-A2-2 补齐 orphan 显式清理、陈旧锁人工恢复、manifest 权威的�
 A2-2 的测试证据见 `test_data_store_maintenance.py`（23）与
 `test_data_cli.py::TestStoreCli`（6）；全量 Python 与 CI 结果以交付报告和
 PR Run 为准。
+
+## 16. M4-A2-3.1 实施轮新增（2026-12-13）
+
+M4-A2-3.1 建立只读交易日历契约（\`calendar.py\`）、五态只读质量引擎
+（\`quality.py\`）和 \`quant-data quality report\`。本轮不修改权威行情数据，不进入
+A2-3.2 质量持久化、A2-3.3 完整集成或 A2-4。日历缺口只在覆盖请求区间的
+\`VERIFIED\` 日历下成为确定结论；\`PROVISIONAL\` 只诊断，\`PENDING_OPERATOR\`/
+\`UNAVAILABLE\` 不把“没有规则”解释成“没有缺口”。
+
+D-49 与 D-50 仍为 open：本阶段提供的是可审计机制与标注，不是真实券商日历或
+分钟级完整性证明。D-46 保持 mitigated；D-52、D-53、D-54、D-55、D-56 原状保留。
+
+| ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| D-57 | 质量报告为防止无界扩张设置硬上限：日历预期 Bar 最多 5,000,000 根（超出转 \`UNKNOWN\`）、issues 最多 500 条、gaps 最多 1,000 段。超长区间或大面积损坏时报告会截断并只保留计数，审计者无法从单份 JSON 看到全部条目 | S4 | P3 | open | A2-3.2/A2-4 或大规模历史 | 提供分页/游标或按文件分片的质量报告；在此之前不得把被截断的报告当作完整清单，\`counts.issues_omitted\` 必须保留 |
+| D-58 | \`quality report\` 的“人类可读输出”与 JSON 模式一样输出缩进 JSON，没有独立的表格/摘要渲染；脚本与非交互审计可用，但人工快速阅读仍靠 jq 或外部工具 | S4 | P3 | open | CLI 体验阶段 | 增加稳定的文本摘要（状态、范围、关键计数、前 N 个缺口），且不改变 JSON 契约与退出码 |
+| D-59 | 日历把 session 时钟解释为声明 IANA 时区的本地墙钟；春令时跳变造成的“不存在的本地时间”按最多 3 小时向前平移，秋令时重复时间取 \`fold=0\`。若真实 venue 对跳变日的开收盘另有规则（或规则无法用该模型表达），只能改用显式 UTC 日历或特殊 session，加载器不会猜测 | S3 | P3 | open | 真实日历接入 / operator | 以真实 venue 规则验证 DST 边界；对无法表达的规则提供显式 UTC 清单或逐日 special session，并记录来源 |
+
+验证证据：\`tests/test_data_calendar.py\`（15）、\`tests/test_data_quality.py\`
+（30，含参数化）；全量 Python 408 passed / 10 skipped（2026-12-13，Python
+3.13.5、pyarrow 26.0.1、tzdata 2025.3）。质量报告只读性由执行前后文件 SHA 与
+目录快照断言，不获取写锁，不创建 generation/revision/quarantine/audit。

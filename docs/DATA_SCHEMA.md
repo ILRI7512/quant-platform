@@ -3,8 +3,9 @@
 Status: **partially implemented**. M4-A2-1 implements the authoritative bar
 store described in §3.1–§3.1.1 (Python + pyarrow, Parquet, manifest, revision,
 write lock). M4-A2-2 adds explicit maintenance, recovery and incremental write
-paths (§3.1.2). SQLite (§2), ticks (§3.2), run artifacts (§3.3), DuckDB and the
-retention job remain design-only.
+paths (§3.1.2). M4-A2-3.1 adds the external trading-calendar artifact and the
+read-only quality report (§3.1.3). SQLite (§2), ticks (§3.2), run artifacts
+(§3.3), DuckDB and the retention job remain design-only.
 
 This document fixes the storage *shape* before any code depends on it, because
 a schema that is discovered while writing rows to it is a schema that has to be
@@ -317,6 +318,152 @@ batch validation as `import`; staging remains independently inspectable.
 never treated as authoritative data. Exit codes: 0 success, 2 argument or unsafe
 cleanup, 3 MT5/terminal, 4 data/schema, 5 timeout, 6 manifest/file/hash or partial
 deletion, 7 lock conflict or unsafe recovery.
+### 3.1.3 Trading calendar and read-only quality report (M4-A2-3.1, implemented)
+
+A trading calendar is a separate, versioned, operator-supplied JSON artifact. It
+is **not** embedded in the store and no production calendar is shipped with the
+code: the CLI defaults to `UNAVAILABLE`, and a gap is a definitive finding only
+when the supplied calendar is `VERIFIED` and covers the whole requested range.
+Fixture calendars used by tests are test data, not a broker-verified schedule.
+
+| Status | Meaning | Can a missing bar be a definitive gap? |
+| --- | --- | --- |
+| `VERIFIED` | Traceable source, version, retrieval time, effective dates and verification notes | Yes, inside a covered session |
+| `PROVISIONAL` | A draft schedule that has not been verified against the venue | No; missing bars are diagnostics only |
+| `PENDING_OPERATOR` | The real schedule still has to be supplied or confirmed | No |
+| `UNAVAILABLE` | No usable rules | No; quality is at most `UNKNOWN` |
+
+The JSON below is a **structure-only example**. It uses the reserved
+`example.invalid` host and illustrative sessions; it is not, and must not be
+read as, the real Exness XAUUSDm trading schedule. Because no operator-verified
+venue source backs it, the example is marked `PENDING_OPERATOR`, not `VERIFIED`.
+
+```json
+{
+  "calendar_schema_version": 1,
+  "source_name": "example venue schedule",
+  "source_url": "https://example.invalid/trading-hours",
+  "instrument": "XAUUSDm",
+  "timezone": "America/New_York",
+  "calendar_version": "2026.1",
+  "effective_from": "2026-01-01",
+  "effective_to": "2026-12-31",
+  "retrieved_at": "2026-12-13T00:00:00Z",
+  "verification_status": "PENDING_OPERATOR",
+  "verification_notes": "structure example only - not a verified venue schedule",
+  "weekly_sessions": [
+    {"weekday": 1, "start": "09:30", "end": "16:00"},
+    {"weekday": 2, "start": "09:30", "end": "16:00"}
+  ],
+  "holidays": [
+    {"date": "2026-12-25", "closed": true, "note": "venue holiday"},
+    {"date": "2026-12-24", "closed": false,
+     "sessions": [{"start": "09:30", "end": "13:00"}]}
+  ]
+}
+```
+
+A production `VERIFIED` calendar must be backed by a real, traceable venue
+source, not by an example such as the one above:
+
+- `VERIFIED` requires an actual trading-hours source that can be traced and
+  re-checked (a venue page, an official file, or a documented operator
+  reference).
+- The operator must complete the real verification and fill in the source, the
+  calendar version, the effective dates and the verification notes.
+- Test fixtures, illustrative examples (including the JSON above) and generic or
+  unverified market-hours tables must never be used as a production `VERIFIED`
+  calendar.
+
+Rules enforced by `load_calendar`:
+
+- `weekday` is ISO 1..7 (Monday..Sunday). Session clocks are local wall-clock
+  `HH:MM` in the declared IANA `timezone`; `end < start` means the session
+  crosses midnight (equal start/end is rejected), and `24:00` is accepted only as
+  an end.
+- DST is resolved through `zoneinfo`, never a fixed UTC offset. A wall clock that
+  falls in a spring-forward gap is shifted forward by up to three hours; an
+  ambiguous fall-back time uses `fold=0`; an unrepresentable time is rejected.
+  The matching, explicit UTC alternative is to declare UTC sessions.
+- A bar is expected only when it lies **fully** inside a session and is aligned to
+  the timeframe, so weekend/holiday closures never manufacture expected bars.
+  Expected opens are enumerated for `[start, end)` UTC; boundaries are
+  left-closed, right-open everywhere.
+- `VERIFIED` requires `source_url` or `source_reference`, `effective_from`,
+  `retrieved_at`, `verification_notes` and at least one weekly session.
+  `VERIFIED`/`PROVISIONAL` require `effective_to`; `UNAVAILABLE` must not carry
+  sessions or holidays; `PENDING_OPERATOR` may have none. Duplicate/overlapping
+  sessions, duplicate holiday dates, a closed holiday with sessions, or a
+  non-closed holiday without explicit sessions are rejected. Bad calendars exit
+  2 (`calendar_invalid`); an older rule is never silently overwritten because the
+  artifact is immutable input and carries its own `calendar_version`.
+- A calendar whose life does not cover the request is not extrapolated.
+
+The quality report is produced by `build_quality_report` from the committed
+store only: it reads `manifest.json`, validates every referenced monthly Parquet
+file through `load_validated_store`, and writes nothing. The existing five
+manifest quality names are retained; the semantic aliases are:
+
+| Reported `status` | Semantic | Priority | Trigger |
+| --- | --- | --- | --- |
+| `PASS` | `VALID` | 0 | Every enabled check passed in the requested range |
+| `PASS_WITH_WARNINGS` | `DEGRADED` | 1 | Non-fatal issues only (zero-volume bar, unexpected bar, provisional-calendar diagnostics, volume/spread differences) |
+| `UNKNOWN` | `UNKNOWN` | 2 | Calendar cannot support a conclusion, or a cross-check cannot be compared |
+| `INCOMPLETE` | `INCOMPLETE` | 3 | Requested range not covered, month gap, definitive calendar gap, or more than 1% cross-timeframe OHLC mismatch |
+| `INVALID` | `INVALID` | 4 | Store integrity failure or a bar that violates the contract |
+
+Priority is fixed: `INVALID > INCOMPLETE > UNKNOWN > PASS_WITH_WARNINGS > PASS`.
+An absent calendar never turns into `PASS`; missing history is not reported as
+`INVALID`; a single valid bar does not certify the whole range.
+
+The JSON report carries `report_schema_version`, `rule_version` (currently
+`a2-3.1.0`), `generated_at`, `read_only`, dataset identity, `requested` range,
+`status`/`status_semantic`/`status_priority`, `reason`, `bars`, `coverage`,
+`checks`, `calendar`, `gaps`, `unexpected_bars`, `cross_timeframe`,
+`early_history`, `inputs` (manifest/month/revision SHA-256 plus calendar SHA),
+`counts`, `issues` and fixed `notes`.
+
+Checks and limits:
+
+- Bar contract: schema/source/symbol/timeframe, non-negative timestamp, UTC
+  alignment, `close_time == timestamp + duration`, legal OHLC, non-negative
+  volume and spread, `synthetic` rejected, duplicate keys, logical hash verified
+  by the Parquet reader.
+- Coverage: `requested_from` defaults to the dataset's first bar; a range before
+  the first bar or after the last bar's close is `INCOMPLETE`; missing months
+  between committed months are `INCOMPLETE`. No data is fetched or synthesized.
+- Gaps: with a covering `VERIFIED` calendar, missing expected opens become
+  `error` `calendar_gap` and force `INCOMPLETE`; with `PROVISIONAL` they are
+  warnings only; with no calendar only diagnostics are emitted. Expected
+  expansion is capped at 5,000,000 bars and degrades to `UNKNOWN` beyond it.
+  Gaps are capped at 1,000 entries, issues at 500.
+- Cross-timeframe: compares a higher timeframe against bars aggregated from a
+  lower one (M1 is the reference and is never a target), checks alignment, OHLC,
+  bar counts, volume and spread. If the lower timeframe is missing, unreadable or
+  insufficient, the result is `UNKNOWN` — never a forced pass. OHLC mismatches
+  above 1% are `INCOMPLETE`; volume/spread differences are warnings. The
+  aggregation is verification-only and is never written as authoritative
+  high-timeframe data.
+- Early history: the A1-D09 / D-50 pattern (a run of early bars spaced 23–25h
+  apart) is labelled `early_history_daily_like` and
+  `minute_completeness=UNKNOWN`; it is never inferred to be complete.
+
+CLI (read-only; findings are in the payload, not the exit code):
+
+```
+quant-data quality report --timeframe M1 [--from <UTC>] [--to <UTC>] \\
+  [--calendar <calendar.json>] [--cross-timeframe M5] [--no-auto-cross] \\
+  [--source exness-mt5] [--symbol XAUUSDm] [--json] [--root <dir>]
+```
+
+Exit 0 means a report was produced, whatever the quality status;
+`PENDING_OPERATOR`/`UNAVAILABLE` are explicit in the payload. Exit 2 is a bad
+argument or invalid calendar (`calendar_invalid`); 3/4/5 retain the A1 meanings.
+The command never takes the write lock, never creates a generation, revision,
+quarantine or audit file, and does not alter staging. Before/after SHA snapshots
+of every manifest, Parquet, revision and staging file are asserted by the tests
+in `tests/test_data_quality.py`.
+
 ### 3.2 Ticks
 
 For sources that provide them, same partitioning at a finer resolution
