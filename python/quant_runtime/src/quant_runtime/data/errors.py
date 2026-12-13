@@ -37,6 +37,9 @@ class DataErrorCode(str, Enum):
     REVISION_CONFLICT_IN_BATCH = "revision_conflict_in_batch"
     DATA_EXTRA_MISSING = "data_extra_missing"
     STORE_IO = "store_io"
+    CLEANUP_UNSAFE = "cleanup_unsafe"
+    RECOVERY_UNSAFE = "recovery_unsafe"
+    LOCK_RECOVERY_UNSAFE = "lock_recovery_unsafe"
 
 
 _EXIT_CODES: dict[DataErrorCode, int] = {
@@ -63,6 +66,9 @@ _EXIT_CODES: dict[DataErrorCode, int] = {
     DataErrorCode.REVISION_CONFLICT_IN_BATCH: 4,
     DataErrorCode.DATA_EXTRA_MISSING: 2,
     DataErrorCode.STORE_IO: 6,
+    DataErrorCode.CLEANUP_UNSAFE: 2,
+    DataErrorCode.RECOVERY_UNSAFE: 7,
+    DataErrorCode.LOCK_RECOVERY_UNSAFE: 7,
 }
 
 

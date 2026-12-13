@@ -359,3 +359,180 @@ class TestUpdate:
             import shutil
 
             shutil.rmtree(root, ignore_errors=True)
+
+
+class TestStoreCli:
+    ROOT = "data"
+    TF = "H1"
+
+    def _backfill_store(self, tmp_path: Path, scenario: dict[str, object]) -> dict[str, object]:
+        result = run(
+            tmp_path,
+            [
+                "backfill",
+                "--json",
+                "--root",
+                str(tmp_path / self.ROOT),
+                "--timeframe",
+                self.TF,
+                "--from",
+                "2024-01-06T00:00:00Z",
+                "--to",
+                "2024-01-06T03:00:00Z",
+                "--store",
+            ],
+            scenario,
+        )
+        assert result.returncode == 0, result.stderr
+        return payload(result)
+
+    def _update(
+        self,
+        tmp_path: Path,
+        scenario: dict[str, object],
+        *extra: str,
+    ) -> subprocess.CompletedProcess[str]:
+        return run(
+            tmp_path,
+            [
+                "update",
+                "--json",
+                "--root",
+                str(tmp_path / self.ROOT),
+                "--timeframe",
+                self.TF,
+                "--to",
+                "2024-01-06T03:00:00Z",
+                *extra,
+            ],
+            scenario,
+        )
+
+    def _dataset(self, tmp_path: Path) -> Path:
+        return tmp_path / self.ROOT / "market/exness-mt5/XAUUSDm" / self.TF
+
+    def _generations(self, tmp_path: Path) -> list[Path]:
+        return sorted((self._dataset(tmp_path) / "v1/2024").glob("*.g*.parquet"))
+
+    def test_backfill_store_then_identical_update_is_unchanged(self, tmp_path: Path) -> None:
+        first = self._backfill_store(tmp_path, {"rates": rows(4)})
+        assert first["store_import"]["status"] == "ok"
+        assert len(self._generations(tmp_path)) == 1
+        second = self._update(tmp_path, {"rates": rows(4)})
+        assert second.returncode == 0, second.stderr
+        body = payload(second)
+        assert body["authoritative"] is True
+        assert body["fetched_bars"] == 2
+        assert body["inserted"] == 0
+        assert body["revisions"] == 0
+        assert body["store_import"]["status"] == "unchanged"
+        assert len(self._generations(tmp_path)) == 1
+
+    def test_update_with_changed_latest_bar_writes_a_revision(self, tmp_path: Path) -> None:
+        self._backfill_store(tmp_path, {"rates": rows(4)})
+        result = self._update(tmp_path, {"rates": rows(4, last_close=2003.5)})
+        assert result.returncode == 0, result.stderr
+        body = payload(result)
+        assert body["revisions"] == 1
+        assert body["store_import"]["status"] == "ok"
+        assert body["store_import"]["revisions"] == 1
+        assert len(self._generations(tmp_path)) == 2
+        manifest = json.loads((self._dataset(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["rows_total"] == 4
+        assert manifest["generation"] == 2
+
+    def test_update_dry_run_does_not_write_staging_or_generation(self, tmp_path: Path) -> None:
+        self._backfill_store(tmp_path, {"rates": rows(4)})
+        before = {p for p in (tmp_path / self.ROOT).rglob("*") if p.is_file()}
+        result = self._update(tmp_path, {"rates": rows(4)}, "--dry-run")
+        assert result.returncode == 0, result.stderr
+        body = payload(result)
+        assert body["wrote"] is False
+        assert body["staging"] is None
+        after = {p for p in (tmp_path / self.ROOT).rglob("*") if p.is_file()}
+        assert before == after
+
+    def test_repeated_store_backfill_is_idempotent(self, tmp_path: Path) -> None:
+        self._backfill_store(tmp_path, {"rates": rows(4)})
+        again = self._backfill_store(tmp_path, {"rates": rows(4)})
+        assert again["store_import"]["status"] == "unchanged"
+        assert len(self._generations(tmp_path)) == 1
+
+    def test_empty_store_backfill_does_not_create_a_manifest(self, tmp_path: Path) -> None:
+        result = run(
+            tmp_path,
+            [
+                "backfill",
+                "--json",
+                "--root",
+                str(tmp_path / self.ROOT),
+                "--timeframe", "M5",
+                "--from", "2024-01-06T00:00:00Z",
+                "--to", "2024-01-06T01:00:00Z",
+                "--store",
+            ],
+            {"rates": []},
+        )
+        assert result.returncode == 4
+        assert not list((tmp_path / self.ROOT).rglob("manifest.json"))
+
+    def test_cleanup_and_lock_and_recover_commands(self, tmp_path: Path) -> None:
+        self._backfill_store(tmp_path, {"rates": rows(4)})
+        dataset = self._dataset(tmp_path)
+        orphan = dataset / "v1/2024/2024-01.g0099.parquet"
+        orphan.write_bytes((dataset / "v1/2024/2024-01.g0001.parquet").read_bytes())
+        dry = run(
+            tmp_path,
+            [
+                "cleanup",
+                "--json",
+                "--root",
+                str(tmp_path / self.ROOT),
+                "--timeframe",
+                self.TF,
+                "--dry-run",
+            ],
+        )
+        assert dry.returncode == 0, dry.stderr
+        assert payload(dry)["cleanup"]["status"] == "dry_run"
+        assert orphan.exists()
+        applied = run(
+            tmp_path,
+            ["cleanup", "--json", "--root", str(tmp_path / self.ROOT), "--timeframe", self.TF, "--apply"],
+        )
+        assert applied.returncode == 0, applied.stderr
+        assert not orphan.exists()
+        assert payload(applied)["cleanup"]["audit"]
+
+        inspected = run(
+            tmp_path,
+            ["lock", "inspect", "--json", "--root", str(tmp_path / self.ROOT), "--timeframe", self.TF],
+        )
+        assert inspected.returncode == 0
+        assert payload(inspected)["lock"]["classification"] == "absent"
+        missing = run(
+            tmp_path,
+            ["lock", "recover", "--json", "--root", str(tmp_path / self.ROOT), "--timeframe", self.TF,
+             "--confirm-token", "x"],
+        )
+        assert missing.returncode == 7
+
+        clean = run(
+            tmp_path,
+            ["recover", "--dry-run", "--json", "--root", str(tmp_path / self.ROOT), "--timeframe", self.TF],
+        )
+        assert clean.returncode == 0
+        assert payload(clean)["recover"]["status"] == "clean"
+
+        unconfirmed = run(
+            tmp_path,
+            ["recover", "--apply", "--json", "--root", str(tmp_path / self.ROOT), "--timeframe", self.TF],
+        )
+        assert unconfirmed.returncode == 2
+        confirmed = run(
+            tmp_path,
+            ["recover", "--apply", "--confirm", "--json", "--root", str(tmp_path / self.ROOT),
+             "--timeframe", self.TF],
+        )
+        assert confirmed.returncode == 0, confirmed.stderr
+        assert payload(confirmed)["recover"]["applied"] is False

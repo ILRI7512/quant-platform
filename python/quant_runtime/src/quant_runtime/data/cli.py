@@ -1,8 +1,9 @@
-"""quant-data: M4-A1 read-only market data and A2-1 authoritative store commands.
+"""quant-data: M4-A1 market data and A2 authoritative store commands.
 
 There is no order, position, account or history command. doctor/ranges never
-write. backfill/update write only NDJSON staging. import/status/verify operate on
-the A2-1 Parquet store; verify and status are read-only.
+write. backfill/update write NDJSON staging and can enter the Parquet store only
+through the explicit import/commit path. cleanup is dry-run unless --apply;
+lock recover and recover --apply are explicit operator actions.
 """
 
 from __future__ import annotations
@@ -35,8 +36,17 @@ from quant_runtime.data.store import (
     StorePaths,
     dataset_status,
     import_staging_file,
+    read_manifest,
+    validate_manifest_files,
     verify_dataset,
     verify_parquet_file,
+)
+from quant_runtime.data.store_maintenance import (
+    cleanup_store,
+    inspect_lock,
+    inspect_recovery,
+    recover_lock,
+    recover_store,
 )
 from quant_runtime.data.timeframes import TIMEFRAME_ORDER, timeframe_ms
 
@@ -72,7 +82,10 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="quant-data",
-        description="Read-only M4-A1 XAUUSDm market-data commands (no trading surface).",
+        description=(
+            "M4-A1 XAUUSDm market-data and M4-A2 authoritative store commands "
+            "(no trading surface)."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -90,14 +103,25 @@ def _parser() -> argparse.ArgumentParser:
     backfill.add_argument(
         "--page-span-days", type=int, default=7, help="maximum days per MT5 page"
     )
+    backfill.add_argument(
+        "--store",
+        action="store_true",
+        help="import the complete staging batch into the authoritative Parquet store",
+    )
 
-    update = sub.add_parser("update", help="fetch from the latest staged bar into staging")
+    update = sub.add_parser(
+        "update",
+        help="fetch from the authoritative last bar into staging and the Parquet store",
+    )
     _add_common(update)
     update.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
     update.add_argument("--from", dest="from_text", default=None, help="UTC ISO start override")
     update.add_argument("--to", dest="to_text", default=None, help="UTC ISO end (default: now)")
     update.add_argument(
         "--page-span-days", type=int, default=7, help="maximum days per MT5 page"
+    )
+    update.add_argument(
+        "--dry-run", action="store_true", help="fetch and plan without staging or writing"
     )
 
     import_store = sub.add_parser(
@@ -125,6 +149,64 @@ def _parser() -> argparse.ArgumentParser:
     verify.add_argument("--symbol", default=SUPPORTED_SYMBOL)
     verify.add_argument("--file", type=Path, default=None, help="verify one Parquet file")
     verify.add_argument("--month", default=None, help="expected YYYY-MM for --file")
+
+    cleanup = sub.add_parser(
+        "cleanup", help="inspect or explicitly delete unreferenced store artefacts"
+    )
+    _add_common(cleanup)
+    cleanup.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
+    cleanup.add_argument("--source", default=SOURCE)
+    cleanup.add_argument("--symbol", default=SUPPORTED_SYMBOL)
+    cleanup_mode = cleanup.add_mutually_exclusive_group()
+    cleanup_mode.add_argument(
+        "--dry-run", action="store_true", help="report candidates without deleting (default)"
+    )
+    cleanup_mode.add_argument(
+        "--apply", action="store_true", help="delete the reported candidates"
+    )
+    cleanup.add_argument(
+        "--include-corrupt",
+        action="store_true",
+        help="also delete unreferenced corrupt generations/revisions",
+    )
+
+    lock = sub.add_parser("lock", help="inspect or explicitly recover the write lock")
+    lock_sub = lock.add_subparsers(dest="lock_command", required=True)
+    lock_inspect = lock_sub.add_parser("inspect", help="report the lock holder; changes nothing")
+    _add_common(lock_inspect)
+    lock_inspect.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
+    lock_inspect.add_argument("--source", default=SOURCE)
+    lock_inspect.add_argument("--symbol", default=SUPPORTED_SYMBOL)
+    lock_inspect.add_argument("--min-age-seconds", type=int, default=60)
+    lock_recover = lock_sub.add_parser(
+        "recover", help="recover one confirmed stale lock; never touches a new holder"
+    )
+    _add_common(lock_recover)
+    lock_recover.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
+    lock_recover.add_argument("--source", default=SOURCE)
+    lock_recover.add_argument("--symbol", default=SUPPORTED_SYMBOL)
+    lock_recover.add_argument("--confirm-token", required=True)
+    lock_recover.add_argument("--min-age-seconds", type=int, default=60)
+
+    recover = sub.add_parser(
+        "recover", help="inspect or apply a manifest-authoritative crash recovery"
+    )
+    _add_common(recover)
+    recover.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
+    recover.add_argument("--source", default=SOURCE)
+    recover.add_argument("--symbol", default=SUPPORTED_SYMBOL)
+    recover_mode = recover.add_mutually_exclusive_group()
+    recover_mode.add_argument("--dry-run", action="store_true", help="report; changes nothing")
+    recover_mode.add_argument("--report", action="store_true", help="report and optionally save")
+    recover_mode.add_argument("--apply", action="store_true", help="apply a proven safe recovery")
+    recover.add_argument(
+        "--confirm",
+        action="store_true",
+        help="required with --apply; confirms the explicitly scoped dataset",
+    )
+    recover.add_argument(
+        "--report-path", type=Path, default=None, help="write the --report JSON here"
+    )
     return parser
 
 
@@ -231,6 +313,16 @@ def _backfill(args: argparse.Namespace) -> int:
         page_span_ms=args.page_span_days * 86_400_000,
     )
     path = _stage(args, fetch.bars, start, end)
+    store_import = None
+    if args.store and fetch.bars:
+        store_import = import_staging_file(
+            path,
+            root=args.root,
+            timeframe=args.timeframe,
+            source=SOURCE,
+            symbol=SUPPORTED_SYMBOL,
+            command="backfill",
+        ).as_dict()
     payload = {
         "status": "empty_result" if fetch.empty else "ok",
         "classification": _classify(args, client, fetch, start, end),
@@ -243,6 +335,7 @@ def _backfill(args: argparse.Namespace) -> int:
         "first": fetch.bars[0].to_json_dict()["timestamp"] if fetch.bars else None,
         "last": fetch.bars[-1].to_json_dict()["timestamp"] if fetch.bars else None,
         "staging": str(path),
+        "store_import": store_import,
     }
     _print_payload(payload, args.json)
     return 4 if fetch.empty else 0
@@ -250,10 +343,33 @@ def _backfill(args: argparse.Namespace) -> int:
 
 def _update(args: argparse.Namespace) -> int:
     end = now_ms() if args.to_text is None else parse_utc_ms(args.to_text)
+    paths = StorePaths(
+        root=args.root,
+        source=SOURCE,
+        symbol=SUPPORTED_SYMBOL,
+        timeframe=args.timeframe,
+    )
+    manifest = read_manifest(paths.dataset_dir, required=False)
     selection: StagingSelection | None = None
-    previous_bars = ()
-    if args.from_text is not None:
+    store_bars = ()
+    authoritative = False
+    if manifest is not None:
+        validated = validate_manifest_files(paths, manifest)
+        store_bars = validated.bars
+        authoritative = True
+        if not store_bars:
+            raise DataError(
+                DataErrorCode.MANIFEST_INVALID,
+                "authoritative manifest contains no committed bars",
+            )
+        if args.from_text is not None:
+            start = parse_utc_ms(args.from_text)
+        else:
+            start = store_bars[-1].timestamp - timeframe_ms(args.timeframe)
+        previous_bars = store_bars
+    elif args.from_text is not None:
         start = parse_utc_ms(args.from_text)
+        previous_bars = ()
     else:
         selection = select_latest_staging(
             args.root,
@@ -280,7 +396,49 @@ def _update(args: argparse.Namespace) -> int:
         page_span_ms=args.page_span_days * 86_400_000,
     )
     reconciled = merge_bars(previous_bars, fetch.bars)
-    if selection is not None and reconciled.bars:
+    if args.dry_run:
+        payload = {
+            "status": "dry_run" if not fetch.empty else "empty_result",
+            "classification": _classify(args, client, fetch, start, end),
+            "authoritative": authoritative,
+            "bars": len(reconciled.bars),
+            "fetched_bars": len(fetch.bars),
+            "pages": fetch.pages,
+            "empty_pages": fetch.empty_pages,
+            "inserted": reconciled.inserted,
+            "unchanged": reconciled.unchanged,
+            "revisions": reconciled.revised,
+            "fetch_revisions": fetch.revisions,
+            "revision_details": [revision_to_dict(item) for item in reconciled.revisions],
+            "staging": None,
+            "staging_selection": _selection_payload(selection) if selection is not None else None,
+            "store_import": None,
+            "wrote": False,
+        }
+        _print_payload(payload, args.json)
+        return 4 if fetch.empty else 0
+    if fetch.empty:
+        payload = {
+            "status": "empty_result",
+            "classification": _classify(args, client, fetch, start, end),
+            "authoritative": authoritative,
+            "bars": len(previous_bars),
+            "fetched_bars": 0,
+            "inserted": 0,
+            "unchanged": 0,
+            "revisions": 0,
+            "staging": None,
+            "staging_selection": _selection_payload(selection) if selection is not None else None,
+            "store_import": None,
+            "wrote": False,
+        }
+        _print_payload(payload, args.json)
+        return 4
+    if authoritative:
+        stage_from = start
+        stage_to = max(end, fetch.bars[-1].timestamp)
+        bars_to_stage = fetch.bars
+    elif selection is not None and reconciled.bars:
         # Keep the previously staged data continuous. The file range reflects
         # the actual first/last market timestamp, not just this fetch window.
         stage_from = reconciled.bars[0].timestamp
@@ -291,9 +449,20 @@ def _update(args: argparse.Namespace) -> int:
         stage_to = end
         bars_to_stage = fetch.bars
     path = _stage(args, bars_to_stage, stage_from, stage_to)
+    store_import = None
+    if authoritative:
+        store_import = import_staging_file(
+            path,
+            root=args.root,
+            timeframe=args.timeframe,
+            source=SOURCE,
+            symbol=SUPPORTED_SYMBOL,
+            command="update",
+        ).as_dict()
     payload = {
-        "status": "empty_result" if fetch.empty else "ok",
+        "status": "ok",
         "classification": _classify(args, client, fetch, start, end),
+        "authoritative": authoritative,
         "bars": len(bars_to_stage),
         "fetched_bars": len(fetch.bars),
         "pages": fetch.pages,
@@ -305,9 +474,11 @@ def _update(args: argparse.Namespace) -> int:
         "revision_details": [revision_to_dict(item) for item in reconciled.revisions],
         "staging": str(path),
         "staging_selection": _selection_payload(selection) if selection is not None else None,
+        "store_import": store_import,
+        "wrote": True,
     }
     _print_payload(payload, args.json)
-    return 4 if fetch.empty else 0
+    return 0
 
 
 def _store_paths(args: argparse.Namespace) -> StorePaths:
@@ -353,6 +524,58 @@ def _resolve_verify_file(args: argparse.Namespace) -> Path:
     return args.root / raw
 
 
+def _cleanup(args: argparse.Namespace) -> int:
+    payload = cleanup_store(
+        _store_paths(args), apply=args.apply, include_corrupt=args.include_corrupt
+    )
+    _print_payload({"ok": not payload.get("errors"), "cleanup": payload}, args.json)
+    # A partial delete is not success. The audit record still records every
+    # skipped and failed path, but the exit code must tell automation to stop.
+    return 6 if payload.get("errors") else 0
+
+
+def _lock(args: argparse.Namespace) -> int:
+    paths = _store_paths(args)
+    if args.lock_command == "inspect":
+        payload = inspect_lock(paths, min_age_seconds=args.min_age_seconds)
+    else:
+        payload = recover_lock(
+            paths,
+            confirm_token=args.confirm_token,
+            min_age_seconds=args.min_age_seconds,
+        )
+    _print_payload({"ok": True, "lock": payload}, args.json)
+    return 0
+
+
+def _recover(args: argparse.Namespace) -> int:
+    paths = _store_paths(args)
+    if args.apply:
+        if not args.confirm:
+            raise DataError(
+                DataErrorCode.INVALID_ARGUMENT,
+                "recover --apply requires --confirm for the explicitly scoped dataset",
+            )
+        payload = recover_store(paths, apply=True)
+        _print_payload({"ok": True, "recover": payload}, args.json)
+        return 0
+    payload = inspect_recovery(paths)
+    if args.report and args.report_path is not None:
+        try:
+            args.report_path.parent.mkdir(parents=True, exist_ok=True)
+            args.report_path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=True, default=str) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            raise DataError(
+                DataErrorCode.STORE_IO, "recovery report could not be written"
+            ) from exc
+        payload = {**payload, "report_path": str(args.report_path)}
+    _print_payload({"ok": True, "recover": {**payload, "dry_run": True, "applied": False}}, args.json)
+    return 0
+
+
 def _verify(args: argparse.Namespace) -> int:
     if args.file is not None:
         payload = verify_parquet_file(
@@ -379,6 +602,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _status(args)
         if args.command == "verify":
             return _verify(args)
+        if args.command == "cleanup":
+            return _cleanup(args)
+        if args.command == "lock":
+            return _lock(args)
+        if args.command == "recover":
+            return _recover(args)
         return _update(args)
     except DataError as error:
         if getattr(args, "json", False):

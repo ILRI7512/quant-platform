@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import secrets
+import socket
 import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -697,6 +698,7 @@ def write_lock(paths: StorePaths) -> Iterator[WriteLock]:
     token = secrets.token_hex(16)
     payload = {
         "pid": os.getpid(),
+        "host": socket.gethostname(),
         "started_at": now_iso(),
         "tool": WRITER_TOOL,
         "token": token,
@@ -714,6 +716,7 @@ def write_lock(paths: StorePaths) -> Iterator[WriteLock]:
             "dataset is already being written by another process",
             details={"lock": LOCK_NAME, "holder": holder},
         ) from exc
+    created = os.fstat(fd)
     lock = WriteLock(path=lock_path, token=token)
     payload_written = False
     try:
@@ -729,8 +732,19 @@ def write_lock(paths: StorePaths) -> Iterator[WriteLock]:
         # creator of the path, so removing it cannot steal a foreign lock. After
         # that point only release() may remove it, and only with our token.
         if not payload_written:
-            with contextlib.suppress(OSError):
-                lock_path.unlink()
+            # Delete only the inode this process created. A recovery tool may
+            # have removed the incomplete lock and a new writer may already
+            # hold the path; that new lock must survive.
+            try:
+                current = os.stat(lock_path)
+            except OSError:
+                current = None
+            if current is not None and (current.st_dev, current.st_ino) == (
+                created.st_dev,
+                created.st_ino,
+            ):
+                with contextlib.suppress(OSError):
+                    lock_path.unlink()
         raise
     finally:
         lock.release()
@@ -750,6 +764,7 @@ def lock_state(paths: StorePaths) -> dict[str, object] | None:
         "present": True,
         "readable": True,
         "pid": payload.get("pid"),
+        "host": payload.get("host"),
         "started_at": payload.get("started_at"),
         "tool": payload.get("tool"),
     }
