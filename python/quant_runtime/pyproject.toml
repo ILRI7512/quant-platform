@@ -15,6 +15,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# A2-1 authoritative Parquet store. pyarrow is deliberately optional: the
+# read-only MT5 commands and the Rust engine do not install it.
+data = ["pyarrow==26.0.1"]
 # Read-only MetaTrader5 terminal adapter. Installing this extra does not install a
 # terminal, log in, or grant trading access; the adapter only reads market data.
 mt5 = ["MetaTrader5==5.0.6231"]
@@ -26,6 +29,8 @@ test = [
   # covers both suites; a separate install step is what let the end-to-end job
   # get by without it.
   "grpcio-tools>=1.60",
+  # The A2-1 store tests exercise real Parquet files, not function stubs.
+  "pyarrow==26.0.1",
 ]
 
 [project.scripts]

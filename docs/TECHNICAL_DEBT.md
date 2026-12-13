@@ -373,3 +373,26 @@ D-44 增加接线后的可观测性证据但仍保持 open。
 M3.4-E 的日志消费者只持续排空既有 256 槽有界队列并丢弃 payload，未增加日志平台或
 每流公平性；D-42 的“best-effort、按流容量不保证”结论不变。
 
+## 14. M4-A2-1 实施轮新增（2026-12-13）
+
+M4-A2-1 建立 Python + pyarrow 单一写入者、月分区 Parquet、manifest 最后原子
+提交和 symbol+timeframe 写锁。以下条目均为**非阻断**实现边界；P0=0、P1=0。
+A2-1 只保证安全失败，不实现自动恢复（A2-2）或质量判定（A2-3）。
+
+| ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| D-45 | pyarrow 26.0.1 被放进 `data` optional extra，但仍是约百 MB 级依赖；仅用 A1 staging/CLI 的安装不应被迫拉取它 | S3 | P3 | open | A2-4 打包/首个部署 | 提供不装 pyarrow 的纯 A1 安装路径（已由 optional extra 提供）并在部署文档中实测安装体积；若打包体积成为问题，评估拆分 reader/writer 包 |
+| D-46 | 跨文件提交不是 ACID 事务：Parquet generation、revision JSON、manifest 是三次独立落盘。崩溃时旧 manifest 始终有效，但新 generation/revision 可能成为 orphan；A2-1 只声明“安全失败”，没有自动恢复 | S2 | P2 | open | A2-2 恢复 | A2-2 提供显式 `recover`/orphan 策略并通过故障注入矩阵；在此之前不得宣称崩溃后自动一致 |
+| D-47 | orphan 只由 `scan_orphans` 报告（未引用的 generation、`.tmp.`、未引用 revision、`manifest.json.tmp.*`），不自动删除、不自动采用；长期运行会累积磁盘占用 | S3 | P2 | open | A2-2 | 提供带确认的清理命令/保留策略，并有“绝不删除已引用文件”的测试 |
+| D-48 | 写锁是 `O_CREAT` + `O_EXCL` 文件锁；进程被杀后留下陈旧锁，第二个写入者退出 7，必须人工确认后删除，工具不自动判定锁所有者已死 | S3 | P2 | open | A2-2 | 提供带 pid/启动时间/主机校验的显式 stale-lock 恢复流程；在此之前保持“不自动偷锁” |
+| D-49 | 没有真实交易日历：manifest `quality.status` 固定 `UNKNOWN`，缺口/休市/边界无法判定；A2-1 不把启发式休市伪装成已校验 | S2 | P2 | open | A2-3 质量 | 引入可审计的日历来源与五态质量判定；A1-D09 证据继续保留 |
+| D-50 | 继承 A1-D09：早期历史在各周期上呈“日线样”，分钟级完整性未验证；A2-1 不删除、不合成、不用 M1 聚合冒充高周期权威数据 | S2 | P2 | open | A3 真实性/完整性验收 | 用独立来源或券商历史证明分钟级完整性；否则在质量状态中持续标注 `early_history_daily_like` / `minute_completeness=UNKNOWN` |
+| D-51 | Rust 仍不读 Parquet；A2-1 只证明 Python 写入/回读与文件格式，未证明 Rust 只读互操作（arrow/parquet crate 版本、schema 映射、时区） | S3 | P2 | open | A2-4 互操作 | dev-only Rust 读取测试覆盖本 schema 的 16 列、UTC ms、nullable spread 与 footer；不引入 Rust 写入 |
+
+A2-1 的验证证据：`python/quant_runtime/tests/test_data_store_schema.py`（9）、
+`test_data_store_import.py`（14）、`test_data_store_lock.py`（7）、
+`test_data_store_crash.py`（8）、`test_data_store_verify.py`（13）、
+`test_data_store_cli.py`（9）；全量 Python 334 passed / 10 skipped（2026-12-13，
+Python 3.13.5，pyarrow 26.0.1）。CI 使用 Python 3.11 与 `.[test]`，结果以 PR
+Run 为准。
+
