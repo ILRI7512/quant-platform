@@ -411,28 +411,54 @@ M4-A2-2 补齐 orphan 显式清理、陈旧锁人工恢复、manifest 权威的�
 | D-55 | `cleanup --apply` 的审计文件是删除后的记录：删除前会预创建 `audit/` 目录，但若最终 JSON 写入仍失败（如磁盘满），文件已删除而完整删除清单可能缺失，命令以退出码 6 报告 | S4 | P3 | open | 后续审计加固 | 改为删除前写意图记录并逐项追加，或使用可恢复日志；当前失败会显式报错，不会静默成功 |
 | D-56 | `recover --apply` 在移动未提交/临时文件并完成 manifest 校验后才写恢复审计；若最终审计 JSON 写入失败（如磁盘满），恢复已生效且文件在 quarantine 中，但命令以错误退出且没有恢复审计记录。cleanup 的同类问题见 D-55 | S4 | P3 | open | 后续审计加固 | 先写可恢复的意图记录，或把审计写入纳入可回滚步骤；失败时必须明确报告“恢复已生效、审计缺失” |
 
-A2-2 的测试证据见 `test_data_store_maintenance.py`（23）与
+A2-2 的测试证据见 `test_data_store_maintenance.py`（24）与
 `test_data_cli.py::TestStoreCli`（6）；全量 Python 与 CI 结果以交付报告和
 PR Run 为准。
 
 ## 16. M4-A2-3.1 实施轮新增（2026-12-13）
 
-M4-A2-3.1 建立只读交易日历契约（\`calendar.py\`）、五态只读质量引擎
-（\`quality.py\`）和 \`quant-data quality report\`。本轮不修改权威行情数据，不进入
+M4-A2-3.1 建立只读交易日历契约（`calendar.py`）、五态只读质量引擎
+（`quality.py`）和 `quant-data quality report`。本轮不修改权威行情数据，不进入
 A2-3.2 质量持久化、A2-3.3 完整集成或 A2-4。日历缺口只在覆盖请求区间的
-\`VERIFIED\` 日历下成为确定结论；\`PROVISIONAL\` 只诊断，\`PENDING_OPERATOR\`/
-\`UNAVAILABLE\` 不把“没有规则”解释成“没有缺口”。
+`VERIFIED` 日历下成为确定结论；`PROVISIONAL` 只诊断，`PENDING_OPERATOR`/
+`UNAVAILABLE` 不把“没有规则”解释成“没有缺口”。
 
 D-49 与 D-50 仍为 open：本阶段提供的是可审计机制与标注，不是真实券商日历或
 分钟级完整性证明。D-46 保持 mitigated；D-52、D-53、D-54、D-55、D-56 原状保留。
 
 | ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
 | --- | --- | --- | --- | --- | --- | --- |
-| D-57 | 质量报告为防止无界扩张设置硬上限：日历预期 Bar 最多 5,000,000 根（超出转 \`UNKNOWN\`）、issues 最多 500 条、gaps 最多 1,000 段。超长区间或大面积损坏时报告会截断并只保留计数，审计者无法从单份 JSON 看到全部条目 | S4 | P3 | open | A2-3.2/A2-4 或大规模历史 | 提供分页/游标或按文件分片的质量报告；在此之前不得把被截断的报告当作完整清单，\`counts.issues_omitted\` 必须保留 |
-| D-58 | \`quality report\` 的“人类可读输出”与 JSON 模式一样输出缩进 JSON，没有独立的表格/摘要渲染；脚本与非交互审计可用，但人工快速阅读仍靠 jq 或外部工具 | S4 | P3 | open | CLI 体验阶段 | 增加稳定的文本摘要（状态、范围、关键计数、前 N 个缺口），且不改变 JSON 契约与退出码 |
-| D-59 | 日历把 session 时钟解释为声明 IANA 时区的本地墙钟；春令时跳变造成的“不存在的本地时间”按最多 3 小时向前平移，秋令时重复时间取 \`fold=0\`。若真实 venue 对跳变日的开收盘另有规则（或规则无法用该模型表达），只能改用显式 UTC 日历或特殊 session，加载器不会猜测 | S3 | P3 | open | 真实日历接入 / operator | 以真实 venue 规则验证 DST 边界；对无法表达的规则提供显式 UTC 清单或逐日 special session，并记录来源 |
+| D-57 | 质量报告为防止无界扩张设置硬上限：日历预期 Bar 最多 5,000,000 根（超出转 `UNKNOWN`）、issues 最多 500 条、gaps 最多 1,000 段。超长区间或大面积损坏时报告会截断并只保留计数，审计者无法从单份 JSON 看到全部条目 | S4 | P3 | open | A2-3.2/A2-4 或大规模历史 | 提供分页/游标或按文件分片的质量报告；在此之前不得把被截断的报告当作完整清单，`counts.issues_omitted` 必须保留 |
+| D-58 | `quality report` 的“人类可读输出”与 JSON 模式一样输出缩进 JSON，没有独立的表格/摘要渲染；脚本与非交互审计可用，但人工快速阅读仍靠 jq 或外部工具 | S4 | P3 | open | CLI 体验阶段 | 增加稳定的文本摘要（状态、范围、关键计数、前 N 个缺口），且不改变 JSON 契约与退出码 |
+| D-59 | 日历把 session 时钟解释为声明 IANA 时区的本地墙钟；春令时跳变造成的“不存在的本地时间”按最多 3 小时向前平移，秋令时重复时间取 `fold=0`。若真实 venue 对跳变日的开收盘另有规则（或规则无法用该模型表达），只能改用显式 UTC 日历或特殊 session，加载器不会猜测 | S3 | P3 | open | 真实日历接入 / operator | 以真实 venue 规则验证 DST 边界；对无法表达的规则提供显式 UTC 清单或逐日 special session，并记录来源 |
 
-验证证据：\`tests/test_data_calendar.py\`（15）、\`tests/test_data_quality.py\`
+验证证据：`tests/test_data_calendar.py`（15）、`tests/test_data_quality.py`
 （30，含参数化）；全量 Python 408 passed / 10 skipped（2026-12-13，Python
 3.13.5、pyarrow 26.0.1、tzdata 2025.3）。质量报告只读性由执行前后文件 SHA 与
 目录快照断言，不获取写锁，不创建 generation/revision/quarantine/audit。
+
+
+## 17. M4-A2-3.2 实施轮新增（2026-12-13）
+
+M4-A2-3.2 在 A2-3.1 只读报告之上增加独立、不可变的质量报告持久化、历史查询、
+校验和比较。报告目录 `data/quality-reports/<source>/<symbol>/<timeframe>/<report_id>.json`
+与 Parquet Store 分离；写入只发生在该目录，不修改 Parquet、manifest、revision、
+calendar、generation 或 A2-3.1 质量规则。D-49、D-50 仍为 open：本轮持久化的是
+当前质量结论（包括 `UNKNOWN`），不是真实券商日历或分钟级完整性证明。
+D-46 保持 mitigated；D-52、D-53、D-54、D-55、D-56 原状保留。
+
+| ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| D-60 | 不可覆盖发布依赖硬链接：先写临时文件并校验，再用 `os.link` 原子发布；FAT/exFAT 或部分网络文件系统不支持硬链接时返回 `STORE_IO`，不会退化为覆盖写。失败是安全的，但这类目录无法持久化报告 | S3 | P3 | open | 部署/存储选型 | 在部署文档中要求本地 NTFS/POSIX 文件系统；若必须支持无硬链接目录，需另行设计带锁的 no-overwrite 发布并证明竞态安全 |
+| D-61 | `quality list`/`verify` 每次都完整读取并校验每份报告（含完整 `quality_report`），没有索引或摘要文件；历史报告很多时，时间和内存随总字节数线性增长 | S3 | P2 | open | A2-4 或历史规模增大时 | 增加不可变索引/摘要缓存（仍以报告文件为权威），或把列表字段与完整 payload 分离；在此之前不得宣称列表为常数开销 |
+| D-62 | 报告永久保留，`cleanup` 有意不扫描 `quality-reports`；没有删除、归档或保留期命令。报告只增不减，磁盘由 operator 管理 | S4 | P3 | open | 运维/保留策略 | 提供带确认的导出/归档/保留策略，且不得让普通质量检查静默删除历史 |
+| D-63 | 报告 schema 版本是严格匹配的：当前 loader 只接受 `report_schema_version=1`。未来升级 schema 后，旧报告会被 `list/verify/show` 视为 invalid，而不是用旧 reader 读取 | S3 | P2 | open | 首次报告 schema 升级前 | 在 schema v2 落地前提供旧版本 reader 或显式迁移/只读兼容层；升级时先验证历史可读性 |
+| D-64 | 比较以“完整 finding 对象的 canonical hash”为身份，没有稳定 finding id。同一 `code` 下仅 message 措辞改变会被计为 resolved+added，而不是 changed；这是可解释的精确比较，但不是语义比较 | S3 | P3 | open | 质量规则引入稳定 finding id 时 | 为 finding 增加稳定 id/版本，再按 id 比较并单独报告 message 变化；在此之前报告必须把 added/resolved 解释为对象级差异 |
+| D-65 | `report_hash` 只证明内容自洽和未被意外修改；没有签名或密钥，能写该目录的人可以重算 hash。它不提供对抗性篡改证明 | S3 | P3 | open | 需要审计可信度时 | 引入外部签名/只追加日志或受控目录权限；在此之前不得把 hash 当作对抗内部写者的证明 |
+| D-66 | 报告目录位于 `data/` 下，但不在 Store manifest、`cleanup` 或备份一致性检查内；备份/恢复工具若只处理 `market/` 会漏掉审计报告 | S3 | P3 | open | 备份/运维文档 | 在备份与恢复文档中显式包含 `quality-reports`，并区分“权威数据恢复”和“审计历史恢复” |
+
+验证证据：`tests/test_data_quality_reports.py`（24）。全量 Python
+432 passed / 10 skipped（2026-12-13，Python 3.13.5、pyarrow 26.0.1、
+tzdata 2025.3）；Rust/Web/CI 结果以交付报告为准。只读性由测试执行前后
+Parquet/manifest/revision/calendar SHA 与目录快照断言；报告写入失败、硬链接
+竞态、fsync 失败、临时文件残留和 hash 篡改均有覆盖。

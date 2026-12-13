@@ -4,7 +4,8 @@ Status: **partially implemented**. M4-A2-1 implements the authoritative bar
 store described in §3.1–§3.1.1 (Python + pyarrow, Parquet, manifest, revision,
 write lock). M4-A2-2 adds explicit maintenance, recovery and incremental write
 paths (§3.1.2). M4-A2-3.1 adds the external trading-calendar artifact and the
-read-only quality report (§3.1.3). SQLite (§2), ticks (§3.2), run artifacts
+read-only quality report (§3.1.3). M4-A2-3.2 persists immutable quality reports
+and adds history/verification/comparison (§3.1.4). SQLite (§2), ticks (§3.2), run artifacts
 (§3.3), DuckDB and the retention job remain design-only.
 
 This document fixes the storage *shape* before any code depends on it, because
@@ -460,9 +461,116 @@ Exit 0 means a report was produced, whatever the quality status;
 `PENDING_OPERATOR`/`UNAVAILABLE` are explicit in the payload. Exit 2 is a bad
 argument or invalid calendar (`calendar_invalid`); 3/4/5 retain the A1 meanings.
 The command never takes the write lock, never creates a generation, revision,
-quarantine or audit file, and does not alter staging. Before/after SHA snapshots
+quarantine or audit file, and does not alter staging. A2-3.2 adds an optional
+report artefact under `quality-reports/` only; see §3.1.4. Before/after SHA snapshots
 of every manifest, Parquet, revision and staging file are asserted by the tests
 in `tests/test_data_quality.py`.
+
+### 3.1.4 Persisted quality reports and comparison (M4-A2-3.2, implemented)
+
+Quality reports are **audit artefacts**, not authoritative market data. They are
+stored outside the Parquet store and can be deleted or archived without
+changing a bar. A report is a single immutable JSON document:
+
+```
+data/
+└── quality-reports/
+    └── <source>/<symbol>/<timeframe>/
+        └── <report_id>.json
+```
+
+The report directory has no lock, manifest, revision, generation, quarantine or
+audit file. Writing a report never modifies `data/market` and never takes the
+store write lock. Deleting the whole `quality-reports` directory loses audit
+history only; it does not corrupt the store.
+
+Report schema version 1 contains at least:
+
+| Field | Meaning |
+| --- | --- |
+| `report_schema_version` | Version of this report envelope (currently 1) |
+| `report_id` | 64-hex SHA-256 of the canonical input fingerprint |
+| `created_at` | UTC creation time, ISO 8601 |
+| `source`, `symbol`, `timeframe` | Store identity the report evaluated |
+| `requested_range` | Requested `[from_ms, to_ms)`, with the boundary recorded |
+| `generation`, `manifest_hash` | Store state the report evaluated |
+| `calendar_version`, `calendar_status`, `calendar_sha256` | Calendar input |
+| `quality_engine_version` | Rule/engine version used |
+| `quality_status` | One of `PASS`, `PASS_WITH_WARNINGS`, `INCOMPLETE`, `INVALID`, `UNKNOWN` |
+| `findings` | The engine's issues, copied verbatim |
+| `quality_report` | The complete read-only A2-3.1 report payload |
+| `fingerprint` | Structured input fingerprint |
+| `report_hash` | SHA-256 over the record without `report_hash` |
+
+A production example is intentionally not included: the quality status depends
+on a real operator calendar and real store contents. See §3.1.3 for the calendar
+status semantics.
+
+#### Fingerprint and idempotency
+
+The report id is content-addressed, never timestamp-only. The **input
+fingerprint** includes:
+
+- `report_schema_version`, `quality_engine_version`, and the quality options
+  (`cross_timeframes`, `auto_cross`);
+- `source`, `symbol`, `timeframe`;
+- `generation`, `manifest_hash`, `store_content_hash`;
+- requested `from_ms`/`to_ms`;
+- calendar version, status and file SHA-256.
+
+The **quality content hash** is the SHA-256 of the canonical engine report with
+`generated_at` removed. `report_id` is the SHA-256 of the canonical input
+fingerprint; the two are stored separately so a repeated evaluation with a new
+timestamp still maps to the same id.
+
+Rules:
+
+1. Same inputs and same quality content: return the existing record with
+   `written=false`, `idempotent=true`. The file is not rewritten.
+2. Same `report_id` but different quality content: `QUALITY_REPORT_CONFLICT`;
+   nothing is overwritten.
+3. A new generation, manifest hash, calendar version/status, engine version or
+   report schema version produces a new id. Old reports remain readable.
+4. A report is published with a temporary file, `fsync`, a read-back
+   validation, then an atomic no-overwrite hard link. A crash or failed write
+   leaves any existing report intact and leaves at most a temporary file that
+   the next list/verify reports as `orphaned_temp_files`.
+
+This is deliberately fail-safe rather than automatic cleanup: A2-3.2 does not
+delete reports, including corrupt ones.
+
+#### History and comparison CLI
+
+```
+quant-data quality report --timeframe M1 [--from <UTC>] [--to <UTC>] \
+  [--calendar <calendar.json>] [--cross-timeframe M5] [--no-auto-cross] \
+  [--persist] [--json] [--root <dir>]
+quant-data quality list [--source S] [--symbol X] [--timeframe M1] \
+  [--from <UTC>] [--to <UTC>] [--created-from <UTC>] [--created-to <UTC>] \
+  [--status PASS] [--limit N] [--offset N] [--json]
+quant-data quality show --report-id <id> [--json]
+quant-data quality verify [--report-id <id>] [--json]
+quant-data quality compare --base <id> --target <id> [--json]
+```
+
+`report` without `--persist` remains the A2-3.1 read-only evaluation. With
+`--persist` it writes the immutable report and prints `written`, `idempotent`,
+`report_id` and `quality_report`. `list` filters requested-range overlap using
+half-open intervals; `created-from`/`created-to` filter creation time.
+`verify` recomputes the record hash and fingerprint and checks every referenced
+report; a failure exits 6. `show` verifies one report and returns 4 when it is
+missing.
+
+`compare` is only meaningful when both records describe the same store
+identity, requested range, report schema and engine version. If those differ,
+the result is `NOT_COMPARABLE` with explicit reasons, and `findings` /
+`quality_result_changed` are `null`; the command never presents a version or
+range change as quality improvement. For comparable reports it reports the
+`generation`, `manifest_hash`, `store_content_hash`, calendar, engine and
+schema dimensions, then added/resolved/persistent findings as a multiset. It
+separately flags `data_changed`, `calendar_changed`,
+`quality_engine_changed`, `report_schema_changed`, `quality_status_changed`
+and `quality_result_changed`.
 
 ### 3.2 Ticks
 

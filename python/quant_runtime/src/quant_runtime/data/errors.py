@@ -41,6 +41,9 @@ class DataErrorCode(str, Enum):
     RECOVERY_UNSAFE = "recovery_unsafe"
     LOCK_RECOVERY_UNSAFE = "lock_recovery_unsafe"
     CALENDAR_INVALID = "calendar_invalid"
+    QUALITY_REPORT_INVALID = "quality_report_invalid"
+    QUALITY_REPORT_CONFLICT = "quality_report_conflict"
+    QUALITY_REPORT_NOT_FOUND = "quality_report_not_found"
 
 
 _EXIT_CODES: dict[DataErrorCode, int] = {
@@ -71,6 +74,9 @@ _EXIT_CODES: dict[DataErrorCode, int] = {
     DataErrorCode.RECOVERY_UNSAFE: 7,
     DataErrorCode.LOCK_RECOVERY_UNSAFE: 7,
     DataErrorCode.CALENDAR_INVALID: 2,
+    DataErrorCode.QUALITY_REPORT_INVALID: 6,
+    DataErrorCode.QUALITY_REPORT_CONFLICT: 6,
+    DataErrorCode.QUALITY_REPORT_NOT_FOUND: 4,
 }
 
 
