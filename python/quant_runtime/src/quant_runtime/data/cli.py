@@ -16,6 +16,7 @@ from typing import Sequence
 
 from quant_runtime.broker.mt5 import Mt5Client
 from quant_runtime.data.backfill import classify_empty, collect_range, now_ms
+from quant_runtime.data.calendar import load_calendar, unavailable_calendar
 from quant_runtime.data.contract import (
     SOURCE,
     SUPPORTED_SYMBOL,
@@ -25,6 +26,7 @@ from quant_runtime.data.contract import (
     revision_to_dict,
 )
 from quant_runtime.data.errors import DataError, DataErrorCode
+from quant_runtime.data.quality import QUALITY_RULE_VERSION, build_quality_report
 from quant_runtime.data.staging import (
     StagingSelection,
     default_data_root,
@@ -168,6 +170,42 @@ def _parser() -> argparse.ArgumentParser:
         "--include-corrupt",
         action="store_true",
         help="also delete unreferenced corrupt generations/revisions",
+    )
+
+    quality = sub.add_parser(
+        "quality", help="read-only data quality report from the authoritative store"
+    )
+    quality_sub = quality.add_subparsers(dest="quality_command", required=True)
+    quality_report = quality_sub.add_parser(
+        "report", help="evaluate one UTC range without writing anything"
+    )
+    _add_common(quality_report)
+    quality_report.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
+    quality_report.add_argument("--source", default=SOURCE)
+    quality_report.add_argument("--symbol", default=SUPPORTED_SYMBOL)
+    quality_report.add_argument("--from", dest="from_text", default=None, help="UTC ISO range start")
+    quality_report.add_argument("--to", dest="to_text", default=None, help="UTC ISO range end")
+    quality_report.add_argument(
+        "--calendar",
+        type=Path,
+        default=None,
+        help="verified/provisional trading-calendar JSON; omitted means UNAVAILABLE",
+    )
+    quality_report.add_argument(
+        "--cross-timeframe",
+        dest="cross_timeframes",
+        action="append",
+        choices=TIMEFRAME_ORDER,
+        default=[],
+        help="explicit cross-timeframe check; repeatable",
+    )
+    quality_report.add_argument(
+        "--no-auto-cross",
+        action="store_true",
+        help="do not add the default M1 cross-check for a higher timeframe",
+    )
+    quality_report.add_argument(
+        "--rule-version", default=QUALITY_RULE_VERSION, help="quality rule version label"
     )
 
     lock = sub.add_parser("lock", help="inspect or explicitly recover the write lock")
@@ -576,6 +614,32 @@ def _recover(args: argparse.Namespace) -> int:
     return 0
 
 
+def _quality(args: argparse.Namespace) -> int:
+    start = parse_utc_ms(args.from_text) if args.from_text is not None else None
+    end = parse_utc_ms(args.to_text) if args.to_text is not None else None
+    calendar = (
+        load_calendar(args.calendar)
+        if args.calendar is not None
+        else unavailable_calendar(instrument=args.symbol)
+    )
+    payload = build_quality_report(
+        StorePaths(
+            root=args.root,
+            source=args.source,
+            symbol=args.symbol,
+            timeframe=args.timeframe,
+        ),
+        calendar,
+        requested_from=start,
+        requested_to=end,
+        cross_timeframes=args.cross_timeframes,
+        auto_cross=not args.no_auto_cross,
+        rule_version=args.rule_version,
+    )
+    _print_payload(payload, args.json)
+    return 0
+
+
 def _verify(args: argparse.Namespace) -> int:
     if args.file is not None:
         payload = verify_parquet_file(
@@ -600,6 +664,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _import_store(args)
         if args.command == "status":
             return _status(args)
+        if args.command == "quality":
+            return _quality(args)
         if args.command == "verify":
             return _verify(args)
         if args.command == "cleanup":

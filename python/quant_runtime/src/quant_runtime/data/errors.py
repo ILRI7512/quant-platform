@@ -40,6 +40,7 @@ class DataErrorCode(str, Enum):
     CLEANUP_UNSAFE = "cleanup_unsafe"
     RECOVERY_UNSAFE = "recovery_unsafe"
     LOCK_RECOVERY_UNSAFE = "lock_recovery_unsafe"
+    CALENDAR_INVALID = "calendar_invalid"
 
 
 _EXIT_CODES: dict[DataErrorCode, int] = {
@@ -69,6 +70,7 @@ _EXIT_CODES: dict[DataErrorCode, int] = {
     DataErrorCode.CLEANUP_UNSAFE: 2,
     DataErrorCode.RECOVERY_UNSAFE: 7,
     DataErrorCode.LOCK_RECOVERY_UNSAFE: 7,
+    DataErrorCode.CALENDAR_INVALID: 2,
 }
 
 
