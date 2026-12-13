@@ -268,13 +268,18 @@ def recover_lock(
     _ensure_audit_dir(paths)
     run_dir = paths.dataset_dir / "quarantine" / f"{_stamp()}-{secrets.token_hex(4)}"
     moved = run_dir / "lock.recovery.json"
-    moved.parent.mkdir(parents=True, exist_ok=True)
     try:
+        moved.parent.mkdir(parents=True, exist_ok=True)
         os.rename(lock_path, moved)
     except FileNotFoundError as exc:
         raise DataError(
             DataErrorCode.LOCK_RECOVERY_UNSAFE,
             "lock disappeared before recovery; nothing was deleted",
+        ) from exc
+    except OSError as exc:
+        raise DataError(
+            DataErrorCode.LOCK_RECOVERY_UNSAFE,
+            "lock could not be moved; the current holder was not touched",
         ) from exc
     try:
         payload = json.loads(moved.read_text(encoding="utf-8"))

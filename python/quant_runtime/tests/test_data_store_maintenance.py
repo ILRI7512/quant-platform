@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import socket
 from pathlib import Path
 
@@ -354,3 +355,33 @@ class TestRecovery:
             recover_store(paths(tmp_path), apply=True)
         assert manifest_path.read_text(encoding="utf-8") == "{broken"
         assert temp.is_file()
+
+    def test_lock_move_failure_leaves_the_holder_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import quant_runtime.data.store_maintenance as maintenance
+
+        committed(tmp_path)
+        lock = paths(tmp_path).lock_path
+        lock.write_text(
+            json.dumps(
+                {
+                    "pid": 999_999,
+                    "host": socket.gethostname(),
+                    "started_at": "2020-01-01T00:00:00Z",
+                    "tool": "dead",
+                    "token": "stale-token",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def deny_rename(*args: object, **kwargs: object) -> None:
+            raise PermissionError(13, "injected rename denial")
+
+        monkeypatch.setattr(maintenance.os, "rename", deny_rename)
+        with pytest.raises(DataError) as excinfo:
+            recover_lock(paths(tmp_path), confirm_token="stale-token")
+        assert excinfo.value.code is DataErrorCode.LOCK_RECOVERY_UNSAFE
+        assert lock.is_file()
+        assert "stale-token" in lock.read_text(encoding="utf-8")
