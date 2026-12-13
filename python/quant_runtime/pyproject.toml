@@ -15,6 +15,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Read-only MetaTrader5 terminal adapter. Installing this extra does not install a
+# terminal, log in, or grant trading access; the adapter only reads market data.
+mt5 = ["MetaTrader5==5.0.6231"]
 test = [
   "pytest>=8.0",
   "pytest-asyncio>=0.23",
@@ -27,6 +30,7 @@ test = [
 
 [project.scripts]
 quant-runtime = "quant_runtime.__main__:main"
+quant-data = "quant_runtime.data.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

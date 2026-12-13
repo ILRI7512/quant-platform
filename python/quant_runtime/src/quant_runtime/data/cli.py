@@ -1,0 +1,298 @@
+"""quant-data: read-only M4-A1 commands.
+
+There is no order, position, account or history command, and doctor/ranges never
+write. backfill/update write only NDJSON staging; Parquet and manifest belong to
+A2 and are not reachable from here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from quant_runtime.broker.mt5 import Mt5Client
+from quant_runtime.data.backfill import classify_empty, collect_range, now_ms
+from quant_runtime.data.contract import (
+    SUPPORTED_SYMBOL,
+    iso_utc,
+    merge_bars,
+    parse_utc_ms,
+    revision_to_dict,
+)
+from quant_runtime.data.errors import DataError, DataErrorCode
+from quant_runtime.data.staging import (
+    StagingSelection,
+    default_data_root,
+    read_staging,
+    select_latest_staging,
+    stage_bars,
+)
+from quant_runtime.data.timeframes import TIMEFRAME_ORDER, timeframe_ms
+
+
+def _print_payload(payload: object, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, ensure_ascii=True, default=str))
+    else:
+        print(json.dumps(payload, indent=2, ensure_ascii=True, default=str))
+
+
+def _add_common(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--json", action="store_true", help="emit JSON (the default shape)")
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=default_data_root(),
+        help="data root; staging lives under <root>/staging (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--terminal",
+        default=None,
+        help="optional MetaTrader5 terminal executable path passed to initialize(path)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="hard per-child timeout in seconds (default: %(default)s)",
+    )
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="quant-data",
+        description="Read-only M4-A1 XAUUSDm market-data commands (no trading surface).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    doctor = sub.add_parser("doctor", help="inspect terminal, symbol and version; writes nothing")
+    _add_common(doctor)
+
+    ranges = sub.add_parser("ranges", help="show latest/oldest bar per timeframe; writes nothing")
+    _add_common(ranges)
+
+    backfill = sub.add_parser("backfill", help="fetch a UTC range into NDJSON staging")
+    _add_common(backfill)
+    backfill.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
+    backfill.add_argument("--from", dest="from_text", required=True, help="UTC ISO start")
+    backfill.add_argument("--to", dest="to_text", required=True, help="UTC ISO end")
+    backfill.add_argument(
+        "--page-span-days", type=int, default=7, help="maximum days per MT5 page"
+    )
+
+    update = sub.add_parser("update", help="fetch from the latest staged bar into staging")
+    _add_common(update)
+    update.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
+    update.add_argument("--from", dest="from_text", default=None, help="UTC ISO start override")
+    update.add_argument("--to", dest="to_text", default=None, help="UTC ISO end (default: now)")
+    update.add_argument(
+        "--page-span-days", type=int, default=7, help="maximum days per MT5 page"
+    )
+    return parser
+
+
+def _client(args: argparse.Namespace) -> Mt5Client:
+    if not 0 < args.timeout <= 3600:
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "timeout must be in (0, 3600] seconds")
+    return Mt5Client(terminal_path=args.terminal, timeout_s=args.timeout)
+
+
+def _doctor(args: argparse.Namespace) -> int:
+    payload = _client(args).doctor()
+    if payload.get("symbol") is None:
+        raise DataError(
+            DataErrorCode.SYMBOL_NOT_FOUND, f"symbol {SUPPORTED_SYMBOL!r} is not available"
+        )
+    _print_payload(payload, args.json)
+    return 0
+
+
+def _ranges(args: argparse.Namespace) -> int:
+    payload = _client(args).ranges()
+    _print_payload(payload, args.json)
+    return 0
+
+
+def _classify(
+    args: argparse.Namespace,
+    client: Mt5Client,
+    fetch: object,
+    start: int,
+    end: int,
+) -> str:
+    oldest_ms: int | None = None
+    latest_ms: int | None = None
+    if getattr(fetch, "empty", False):
+        # Bounds turn "empty" into an honest history/source diagnosis. This is a
+        # read-only extra probe and only runs for an empty range.
+        try:
+            ranges = client.ranges()
+            entry = ranges["timeframes"][args.timeframe]  # type: ignore[index]
+            oldest = entry.get("oldest")  # type: ignore[union-attr]
+            latest = entry.get("latest")  # type: ignore[union-attr]
+            if isinstance(oldest, dict) and isinstance(oldest.get("time"), int):
+                oldest_ms = int(oldest["time"]) * 1000
+            if isinstance(latest, dict) and isinstance(latest.get("time"), int):
+                latest_ms = int(latest["time"]) * 1000
+        except (DataError, KeyError, TypeError, AttributeError):
+            pass
+    return classify_empty(
+        fetch,  # type: ignore[arg-type]
+        from_ms=start,
+        to_ms=end,
+        timeframe=args.timeframe,
+        oldest_ms=oldest_ms,
+        latest_ms=latest_ms,
+    )
+
+
+def _stage(args: argparse.Namespace, bars: object, start: int, end: int) -> Path:
+    return stage_bars(
+        bars,  # type: ignore[arg-type]
+        root=args.root,
+        timeframe=args.timeframe,
+        requested_from=start,
+        requested_to=end,
+    )
+
+
+def _selection_payload(selection: StagingSelection) -> dict[str, object]:
+    return {
+        "path": str(selection.path),
+        "last_timestamp": iso_utc(selection.last_timestamp),
+        "requested_to": iso_utc(selection.requested_to) if selection.requested_to else None,
+        "basis": selection.basis,
+        "candidates": [
+            {
+                "path": str(candidate.path),
+                "complete": candidate.complete,
+                "bars": candidate.bars,
+                "last_timestamp": iso_utc(candidate.last_timestamp)
+                if candidate.last_timestamp is not None
+                else None,
+                "requested_to": iso_utc(candidate.requested_to)
+                if candidate.requested_to is not None
+                else None,
+                "reason": candidate.reason,
+            }
+            for candidate in selection.candidates
+        ],
+    }
+
+
+def _backfill(args: argparse.Namespace) -> int:
+    start = parse_utc_ms(args.from_text)
+    end = parse_utc_ms(args.to_text)
+    if args.page_span_days <= 0:
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "page span must be positive")
+    client = _client(args)
+    fetch = collect_range(
+        client,
+        timeframe=args.timeframe,
+        start_ms=start,
+        end_ms=end,
+        page_span_ms=args.page_span_days * 86_400_000,
+    )
+    path = _stage(args, fetch.bars, start, end)
+    payload = {
+        "status": "empty_result" if fetch.empty else "ok",
+        "classification": _classify(args, client, fetch, start, end),
+        "bars": len(fetch.bars),
+        "pages": fetch.pages,
+        "empty_pages": fetch.empty_pages,
+        "inserted": fetch.inserted,
+        "unchanged": fetch.unchanged,
+        "revisions": fetch.revisions,
+        "first": fetch.bars[0].to_json_dict()["timestamp"] if fetch.bars else None,
+        "last": fetch.bars[-1].to_json_dict()["timestamp"] if fetch.bars else None,
+        "staging": str(path),
+    }
+    _print_payload(payload, args.json)
+    return 4 if fetch.empty else 0
+
+
+def _update(args: argparse.Namespace) -> int:
+    end = now_ms() if args.to_text is None else parse_utc_ms(args.to_text)
+    selection: StagingSelection | None = None
+    previous_bars = ()
+    if args.from_text is not None:
+        start = parse_utc_ms(args.from_text)
+    else:
+        selection = select_latest_staging(
+            args.root,
+            source="exness-mt5",
+            symbol=SUPPORTED_SYMBOL,
+            timeframe=args.timeframe,
+        )
+        if selection is None:
+            raise DataError(
+                DataErrorCode.INVALID_ARGUMENT,
+                "no staged file found with a complete, non-empty staging file; "
+                "pass --from for the first update",
+            )
+        # The selector already verified header, rows and footer. Read again so
+        # the reconciliation uses the same validated bytes.
+        previous_bars = read_staging(selection.path)
+        start = previous_bars[-1].timestamp - timeframe_ms(args.timeframe)
+    client = _client(args)
+    fetch = collect_range(
+        client,
+        timeframe=args.timeframe,
+        start_ms=start,
+        end_ms=end,
+        page_span_ms=args.page_span_days * 86_400_000,
+    )
+    reconciled = merge_bars(previous_bars, fetch.bars)
+    if selection is not None and reconciled.bars:
+        # Keep the previously staged data continuous. The file range reflects
+        # the actual first/last market timestamp, not just this fetch window.
+        stage_from = reconciled.bars[0].timestamp
+        stage_to = max(end, reconciled.bars[-1].timestamp)
+        bars_to_stage = reconciled.bars
+    else:
+        stage_from = start
+        stage_to = end
+        bars_to_stage = fetch.bars
+    path = _stage(args, bars_to_stage, stage_from, stage_to)
+    payload = {
+        "status": "empty_result" if fetch.empty else "ok",
+        "classification": _classify(args, client, fetch, start, end),
+        "bars": len(bars_to_stage),
+        "fetched_bars": len(fetch.bars),
+        "pages": fetch.pages,
+        "empty_pages": fetch.empty_pages,
+        "inserted": reconciled.inserted,
+        "unchanged": reconciled.unchanged,
+        "revisions": reconciled.revised,
+        "fetch_revisions": fetch.revisions,
+        "revision_details": [revision_to_dict(item) for item in reconciled.revisions],
+        "staging": str(path),
+        "staging_selection": _selection_payload(selection) if selection is not None else None,
+    }
+    _print_payload(payload, args.json)
+    return 4 if fetch.empty else 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(list(sys.argv[1:] if argv is None else argv))
+    try:
+        if args.command == "doctor":
+            return _doctor(args)
+        if args.command == "ranges":
+            return _ranges(args)
+        if args.command == "backfill":
+            return _backfill(args)
+        return _update(args)
+    except DataError as error:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": error.as_dict()}, indent=2))
+        else:
+            print(f"quant-data: {error}", file=sys.stderr)
+        return error.exit_code
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
