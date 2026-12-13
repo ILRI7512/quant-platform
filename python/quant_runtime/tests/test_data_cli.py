@@ -95,7 +95,63 @@ class TestReadOnlyCommands:
         assert result.returncode == 0
         ranges = payload(result)
         assert set(ranges["timeframes"]) == {"M1", "M5", "M15", "H1", "H4"}
+        entry = ranges["timeframes"]["M1"]
+        assert entry["latest"]["time"] == BASE + 7200
+        assert entry["oldest"]["time"] == BASE
+        assert entry["oldest_status"] == "known"
+        assert entry["oldest_method"] == "copy_rates_from_pos_date_verified"
         assert not root.exists()
+
+    def test_ranges_oldest_unknown_still_outputs_latest_and_exits_zero(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "data"
+        result = run(
+            tmp_path,
+            ["ranges", "--json", "--root", str(root)],
+            {"rates": rows(3), "from_pos_none_positions": [1]},
+        )
+        assert result.returncode == 0
+        entry = payload(result)["timeframes"]["M1"]
+        assert entry["latest"]["time"] == BASE + 7200
+        assert entry["oldest"] is None
+        assert entry["oldest_status"] == "unknown"
+        assert entry["oldest_reason"] == "verification_found_older_bar"
+        assert not root.exists()
+
+    def test_ranges_oldest_probe_exception_is_unknown_not_a_failure(
+        self, tmp_path: Path
+    ) -> None:
+        result = run(
+            tmp_path,
+            ["ranges", "--json"],
+            {"rates": rows(3), "from_pos_raises_positions": [1]},
+        )
+        assert result.returncode == 0
+        entry = payload(result)["timeframes"]["M1"]
+        assert entry["oldest_status"] == "unknown"
+        assert entry["oldest_reason"] == "probe_error"
+
+    def test_ranges_verification_none_is_unknown_not_a_failure(
+        self, tmp_path: Path
+    ) -> None:
+        result = run(
+            tmp_path,
+            ["ranges", "--json"],
+            {"rates": rows(3), "from_date_none": True},
+        )
+        assert result.returncode == 0
+        entry = payload(result)["timeframes"]["M1"]
+        assert entry["oldest_status"] == "unknown"
+        assert entry["oldest_reason"] == "verification_error"
+        assert "copy_rates_from returned None" in entry["oldest_error"]
+
+    def test_ranges_latest_none_is_still_exit_three(self, tmp_path: Path) -> None:
+        result = run(tmp_path, ["ranges", "--json"], {"from_pos_none": True})
+        assert result.returncode == 3
+        error = payload(result)["error"]
+        assert error["code"] == "api_returned_none"
+        assert "copy_rates_from_pos" in error["message"]
 
     def test_doctor_missing_symbol_is_a_classified_failure(self, tmp_path: Path) -> None:
         result = run(tmp_path, ["doctor", "--json", "--root", str(tmp_path / "data")], {"symbol_exists": False})

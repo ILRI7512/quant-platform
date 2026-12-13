@@ -23,6 +23,7 @@ from quant_runtime.data.errors import DataError, DataErrorCode
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 BASE = 1_704_067_200  # 2024-01-01T00:00:00Z
+_UNSET = object()
 
 
 def rate(timestamp: int, **overrides: object) -> dict[str, object]:
@@ -59,25 +60,46 @@ def client(tmp_path: Path, scenario: dict[str, object] | None = None, *, module_
     return Mt5Client(timeout_s=10, env=fake_env(tmp_path, scenario, module_dir=module_dir))
 
 
-def calls(tmp_path: Path) -> list[str]:
+def call_entries(tmp_path: Path) -> list[dict[str, object]]:
     path = tmp_path / "calls.log"
     if not path.exists():
         return []
-    return [json.loads(line)["name"] for line in path.read_text(encoding="utf-8").splitlines()]
+    return [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+
+
+def calls(tmp_path: Path) -> list[str]:
+    return [str(entry["name"]) for entry in call_entries(tmp_path)]
 
 
 class _HistoryProbe:
     """A tiny read-only probe stub for the bounded oldest-bar search."""
 
-    def __init__(self, responses: dict[int, object]) -> None:
+    def __init__(
+        self, responses: dict[int, object], *, from_response: object = _UNSET
+    ) -> None:
         self.responses = responses
+        self.from_response = (
+            [rate(BASE)] if from_response is _UNSET else from_response
+        )
         self.calls: list[int] = []
+        self.from_calls: list[tuple[datetime, int]] = []
 
     def copy_rates_from_pos(
         self, symbol: str, timeframe: int, position: int, count: int
     ) -> object:
         self.calls.append(position)
         response = self.responses.get(position, [])
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def copy_rates_from(
+        self, symbol: str, timeframe: int, date_from: datetime, count: int
+    ) -> object:
+        self.from_calls.append((date_from, count))
+        response = self.from_response
         if isinstance(response, Exception):
             raise response
         return response
@@ -187,13 +209,21 @@ class TestRanges:
         assert entry["latest"]["time"] == BASE + 60
         assert entry["oldest"]["time"] == BASE
         assert entry["oldest_status"] == "known"
-        assert entry["oldest_method"] == "copy_rates_from_pos_bounded_search"
+        assert entry["oldest_method"] == "copy_rates_from_pos_date_verified"
+        assert entry["oldest_reason"] == "verified_by_copy_rates_from"
+        assert entry["oldest_error"] is None
 
-    def test_ranges_never_queries_a_pre_history_date(self, tmp_path: Path) -> None:
+    def test_ranges_verifies_with_a_bounded_date_window_not_1970(
+        self, tmp_path: Path
+    ) -> None:
         client(tmp_path, {"maxbars": 500, "rates": [rate(BASE), rate(BASE + 60)]}).ranges()
-        observed = calls(tmp_path)
-        assert "copy_rates_from" not in observed
-        assert observed.count("copy_rates_from_pos") >= 2
+        observed = [
+            entry for entry in call_entries(tmp_path) if entry["name"] == "copy_rates_from"
+        ]
+        assert observed
+        assert all(entry["detail"]["count"] == 2 for entry in observed)
+        assert all("1970" not in entry["detail"]["date"] for entry in observed)
+        assert observed[0]["detail"]["date"] == "2023-12-31 23:59:59+00:00"
 
     def test_empty_history_is_not_silently_an_oldest_bar(self, tmp_path: Path) -> None:
         with pytest.raises(DataError) as exc:
@@ -201,9 +231,10 @@ class TestRanges:
         assert exc.value.code is DataErrorCode.API_RETURNED_NONE
 
     def test_an_empty_latest_list_is_no_history(self) -> None:
-        oldest, status = _oldest_bar(object(), "XAUUSDm", 1, maxbars=1, latest=[])
-        assert oldest is None
-        assert status == "no_history"
+        boundary = _oldest_bar(object(), "XAUUSDm", 1, maxbars=1, latest=[])
+        assert boundary.bar is None
+        assert boundary.status == "no_history"
+        assert boundary.reason == "no_latest_bar"
 
     def test_an_unbracketable_search_is_unknown_not_a_guessed_date(self, tmp_path: Path) -> None:
         payload = client(
@@ -212,100 +243,215 @@ class TestRanges:
         entry = payload["timeframes"]["M1"]
         assert entry["oldest"] is None
         assert entry["oldest_status"] == "unknown"
+        assert entry["oldest_reason"] == "search_limit"
 
     def test_from_pos_none_is_not_silently_empty(self, tmp_path: Path) -> None:
         with pytest.raises(DataError) as exc:
             client(tmp_path, {"from_pos_none": True}).ranges()
         assert exc.value.code is DataErrorCode.API_RETURNED_NONE
 
-    def test_a_nonzero_probe_none_after_a_good_latest_is_an_api_error(
+    def test_a_nonzero_probe_none_after_a_good_latest_is_oldest_unknown(
         self, tmp_path: Path
     ) -> None:
-        with pytest.raises(DataError) as exc:
-            client(
-                tmp_path,
-                {
-                    "rates": [rate(BASE), rate(BASE + 60)],
-                    "from_pos_none_positions": [1],
-                },
-            ).ranges()
-        assert exc.value.code is DataErrorCode.API_RETURNED_NONE
-        assert exc.value.retryable is True
-        assert "position=1" in exc.value.message
+        payload = client(
+            tmp_path,
+            {
+                "rates": [rate(BASE), rate(BASE + 60)],
+                "from_pos_none_positions": [1],
+            },
+        ).ranges()
+        entry = payload["timeframes"]["M1"]
+        assert entry["latest"]["time"] == BASE + 60
+        assert entry["oldest"] is None
+        assert entry["oldest_status"] == "unknown"
+        assert entry["oldest_reason"] == "verification_found_older_bar"
+        assert entry["oldest_error"] is None
 
-    def test_a_nonzero_probe_exception_is_an_api_error_not_a_boundary(
+    def test_a_nonzero_probe_exception_is_oldest_unknown_not_a_boundary(
         self, tmp_path: Path
     ) -> None:
-        with pytest.raises(DataError) as exc:
-            client(
-                tmp_path,
-                {
-                    "rates": [rate(BASE), rate(BASE + 60)],
-                    "from_pos_raises_positions": [1],
-                },
-            ).ranges()
-        assert exc.value.code is DataErrorCode.API_ERROR
-        assert "copy_rates_from_pos raised" in exc.value.message
+        payload = client(
+            tmp_path,
+            {
+                "rates": [rate(BASE), rate(BASE + 60)],
+                "from_pos_raises_positions": [1],
+            },
+        ).ranges()
+        entry = payload["timeframes"]["M1"]
+        assert entry["latest"]["time"] == BASE + 60
+        assert entry["oldest"] is None
+        assert entry["oldest_status"] == "unknown"
+        assert entry["oldest_reason"] == "probe_error"
+        assert "copy_rates_from_pos raised" in entry["oldest_error"]
+
+    def test_an_empty_list_boundary_is_still_verified_known(self, tmp_path: Path) -> None:
+        payload = client(
+            tmp_path,
+            {
+                "rates": [rate(BASE), rate(BASE + 60)],
+                "from_pos_empty_beyond": True,
+            },
+        ).ranges()
+        entry = payload["timeframes"]["M1"]
+        assert entry["oldest"]["time"] == BASE
+        assert entry["oldest_status"] == "known"
+        assert entry["oldest_reason"] == "verified_by_copy_rates_from"
+
+    @pytest.mark.parametrize("code", [-1, 0, 10004])
+    def test_last_error_does_not_decide_the_boundary(
+        self, tmp_path: Path, code: int
+    ) -> None:
+        payload = client(
+            tmp_path,
+            {
+                "rates": [rate(BASE), rate(BASE + 60)],
+                "from_pos_none_positions": [1],
+                "error_code": code,
+                "error_message": f"injected-{code}",
+            },
+        ).ranges()
+        entry = payload["timeframes"]["M1"]
+        assert entry["oldest_status"] == "unknown"
+        assert entry["oldest_reason"] == "verification_found_older_bar"
+
+    def test_verification_none_is_unknown_not_known(self, tmp_path: Path) -> None:
+        payload = client(
+            tmp_path,
+            {
+                "rates": [rate(BASE), rate(BASE + 60)],
+                "from_date_none": True,
+            },
+        ).ranges()
+        entry = payload["timeframes"]["M1"]
+        assert entry["latest"]["time"] == BASE + 60
+        assert entry["oldest"] is None
+        assert entry["oldest_status"] == "unknown"
+        assert entry["oldest_reason"] == "verification_error"
+        assert "copy_rates_from returned None" in entry["oldest_error"]
+
+    def test_verification_exception_is_unknown_not_known(self, tmp_path: Path) -> None:
+        payload = client(
+            tmp_path,
+            {
+                "rates": [rate(BASE), rate(BASE + 60)],
+                "from_date_raises": True,
+            },
+        ).ranges()
+        entry = payload["timeframes"]["M1"]
+        assert entry["oldest_status"] == "unknown"
+        assert entry["oldest_reason"] == "verification_error"
+        assert "copy_rates_from raised" in entry["oldest_error"]
+
+    def test_verification_empty_is_unknown_not_known(self, tmp_path: Path) -> None:
+        payload = client(
+            tmp_path,
+            {
+                "rates": [rate(BASE), rate(BASE + 60)],
+                "from_date_empty": True,
+            },
+        ).ranges()
+        entry = payload["timeframes"]["M1"]
+        assert entry["oldest_status"] == "unknown"
+        assert entry["oldest_reason"] == "verification_empty"
 
 
 class TestHistoryProbeBoundary:
-    def test_nonzero_none_is_an_api_error_after_a_good_latest(self) -> None:
-        probe = _HistoryProbe({1: None})
-        with pytest.raises(DataError) as exc:
-            _oldest_bar(
-                probe,
-                "XAUUSDm",
-                1,
-                maxbars=500,
-                latest=[rate(BASE + 60)],
-            )
-        assert exc.value.code is DataErrorCode.API_RETURNED_NONE
-        assert exc.value.retryable is True
-        assert "position=1" in exc.value.message
-        assert probe.calls == [1]
-
-    def test_empty_historical_probe_is_a_search_boundary(self) -> None:
-        probe = _HistoryProbe({1: [rate(BASE)], 2: []})
-        oldest, status = _oldest_bar(
+    def test_nonzero_none_is_unknown_after_a_good_latest(self) -> None:
+        probe = _HistoryProbe({0: [rate(BASE + 60)], 1: None})
+        result = _oldest_bar(
             probe,
             "XAUUSDm",
             1,
             maxbars=500,
             latest=[rate(BASE + 60)],
         )
-        assert status == "known"
-        assert oldest is not None and oldest["time"] == BASE
+        assert result.bar is None
+        assert result.status == "unknown"
+        assert result.reason == "verification_found_older_bar"
+        assert probe.calls == [1, 0]
+        assert probe.from_calls and probe.from_calls[0][1] == 2
+
+    def test_empty_historical_probe_is_a_search_boundary(self) -> None:
+        probe = _HistoryProbe({1: [rate(BASE)], 2: []})
+        result = _oldest_bar(
+            probe,
+            "XAUUSDm",
+            1,
+            maxbars=500,
+            latest=[rate(BASE + 60)],
+        )
+        assert result.status == "known"
+        assert result.bar is not None and result.bar["time"] == BASE
         assert probe.calls == [1, 2, 1]
+        assert probe.from_calls and probe.from_calls[0][1] == 2
 
     def test_bar_historical_probe_continues_the_search(self) -> None:
         probe = _HistoryProbe({1: [rate(BASE + 60)], 2: [rate(BASE)], 4: []})
-        oldest, status = _oldest_bar(
+        result = _oldest_bar(
             probe,
             "XAUUSDm",
             1,
             maxbars=500,
             latest=[rate(BASE + 120)],
         )
-        assert status == "known"
-        assert oldest is not None and oldest["time"] == BASE
+        assert result.status == "known"
+        assert result.bar is not None and result.bar["time"] == BASE
         assert probe.calls == [1, 2, 4, 3, 2]
 
-    def test_probe_exception_is_an_api_error_not_a_boundary(self) -> None:
+    def test_probe_exception_is_unknown_not_a_boundary(self) -> None:
         probe = _HistoryProbe({1: RuntimeError("boom")})
-        with pytest.raises(DataError) as exc:
-            _oldest_bar(
-                probe,
-                "XAUUSDm",
-                1,
-                maxbars=500,
-                latest=[rate(BASE + 60)],
-            )
-        assert exc.value.code is DataErrorCode.API_ERROR
-        assert "copy_rates_from_pos raised" in exc.value.message
+        result = _oldest_bar(
+            probe,
+            "XAUUSDm",
+            1,
+            maxbars=500,
+            latest=[rate(BASE + 60)],
+        )
+        assert result.status == "unknown"
+        assert result.reason == "probe_error"
+        assert "copy_rates_from_pos raised" in (result.error or "")
         assert probe.calls == [1]
+        assert probe.from_calls == []
 
+    def test_verification_none_is_unknown(self) -> None:
+        probe = _HistoryProbe({1: [rate(BASE)], 2: []}, from_response=None)
+        result = _oldest_bar(
+            probe, "XAUUSDm", 1, maxbars=500, latest=[rate(BASE + 60)]
+        )
+        assert result.status == "unknown"
+        assert result.reason == "verification_error"
+        assert "returned None" in (result.error or "")
 
-def test_fake_copy_rates_from_uses_documented_open_time_filter(
+    def test_verification_exception_is_unknown(self) -> None:
+        probe = _HistoryProbe(
+            {1: [rate(BASE)], 2: []}, from_response=RuntimeError("boom")
+        )
+        result = _oldest_bar(
+            probe, "XAUUSDm", 1, maxbars=500, latest=[rate(BASE + 60)]
+        )
+        assert result.status == "unknown"
+        assert result.reason == "verification_error"
+        assert "raised: RuntimeError" in (result.error or "")
+
+    def test_verification_empty_is_unknown(self) -> None:
+        probe = _HistoryProbe({1: [rate(BASE)], 2: []}, from_response=[])
+        result = _oldest_bar(
+            probe, "XAUUSDm", 1, maxbars=500, latest=[rate(BASE + 60)]
+        )
+        assert result.status == "unknown"
+        assert result.reason == "verification_empty"
+
+    def test_verification_older_bar_is_unknown(self) -> None:
+        probe = _HistoryProbe(
+            {1: [rate(BASE)], 2: []}, from_response=[rate(BASE - 60)]
+        )
+        result = _oldest_bar(
+            probe, "XAUUSDm", 1, maxbars=500, latest=[rate(BASE + 60)]
+        )
+        assert result.status == "unknown"
+        assert result.reason == "verification_found_older_bar"
+
+def test_fake_copy_rates_from_returns_the_oldest_bar_before_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     scenario = tmp_path / "scenario.json"
@@ -319,7 +465,10 @@ def test_fake_copy_rates_from_uses_documented_open_time_filter(
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.copy_rates_from("XAUUSDm", 16385, datetime(1970, 1, 1, tzinfo=UTC), 1) == []
+    before = module.copy_rates_from(
+        "XAUUSDm", 16385, datetime(1970, 1, 1, tzinfo=UTC), 100
+    )
+    assert [int(row["time"]) for row in before] == [BASE]
     rows = module.copy_rates_from(
         "XAUUSDm", 16385, datetime.fromtimestamp(BASE, tz=UTC), 5
     )
@@ -328,6 +477,25 @@ def test_fake_copy_rates_from_uses_documented_open_time_filter(
         "XAUUSDm", 16385, datetime.fromtimestamp(BASE + 120, tz=UTC), 5
     )
     assert [int(row["time"]) for row in rows] == [BASE, BASE + 60]
+
+
+def test_fake_copy_rates_from_pos_truncates_a_batch_at_the_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scenario = tmp_path / "scenario.json"
+    scenario.write_text(
+        json.dumps({"rates": [rate(BASE), rate(BASE + 60)]}), encoding="utf-8"
+    )
+    monkeypatch.setenv("FAKE_MT5_SCENARIO_PATH", str(scenario))
+    spec = importlib.util.spec_from_file_location(
+        "fake_mt5_position_semantics", FIXTURES / "fake_mt5" / "MetaTrader5.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    rows = module.copy_rates_from_pos("XAUUSDm", 16385, 1, 10)
+    assert [int(row["time"]) for row in rows] == [BASE]
+    assert module.copy_rates_from_pos("XAUUSDm", 16385, 2, 10) is None
 
 
 class TestCallBoundary:

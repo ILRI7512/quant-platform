@@ -217,10 +217,11 @@ def _probe_position(
 ) -> list[dict[str, object]]:
     """Returns the bar at position; an empty list means no bar is available.
 
-    An empty list is a usable history-search boundary. ``None`` is not a
-    boundary: it is an abnormal API result and is raised as
-    ``API_RETURNED_NONE`` with retryable diagnostics. A failed probe must never
-    be reinterpreted as the earliest available bar.
+    An empty list is a usable history-search boundary. ``None`` is only a
+    provisional boundary: the real terminal also returns None when a position is
+    past the oldest bar, but the same response can be a transient terminal
+    failure. Callers must verify the resulting candidate independently before
+    reporting it as known; this probe never turns None into a date by itself.
     """
     try:
         rows = mt5.copy_rates_from_pos(symbol, value, position, 1)  # type: ignore[attr-defined]
@@ -241,6 +242,45 @@ def _probe_position(
     return [_row_to_dict(row) for row in rows]
 
 
+def _read_rates_from(
+    mt5: object, symbol: str, value: int, date_from: datetime, count: int
+) -> list[dict[str, object]]:
+    """Reads a bounded date window for independent oldest-bar verification.
+
+    ``copy_rates_from`` returns up to ``count`` bars whose open time is at or
+    before ``date_from``, oldest first. The real terminal returns the oldest
+    available bar for dates before the history starts, which lets the caller
+    distinguish "this really is the oldest bar" from "a position probe failed".
+    None is always an API error here, never an empty result.
+    """
+    try:
+        rows = mt5.copy_rates_from(symbol, value, date_from, count)  # type: ignore[attr-defined]
+    except Exception as exc:
+        raise DataError(
+            DataErrorCode.API_ERROR,
+            f"copy_rates_from raised: {type(exc).__name__}",
+            retryable=True,
+        ) from exc
+    if rows is None:
+        code, message = _last_error(mt5)
+        raise DataError(
+            DataErrorCode.API_RETURNED_NONE,
+            f"copy_rates_from returned None (last_error={code}: {message})",
+            retryable=True,
+        )
+    return [_row_to_dict(row) for row in rows]
+
+
+@dataclass(frozen=True)
+class OldestBoundary:
+    """The oldest-bar search result, including why it is unknown."""
+
+    bar: dict[str, object] | None
+    status: str
+    reason: str
+    error: str | None = None
+
+
 def _oldest_bar(
     mt5: object,
     symbol: str,
@@ -248,17 +288,21 @@ def _oldest_bar(
     *,
     maxbars: int,
     latest: list[dict[str, object]],
-) -> tuple[dict[str, object] | None, str]:
-    """Locates the oldest available bar by a bounded position search.
+) -> OldestBoundary:
+    """Locates the oldest available bar by a bounded position search + verification.
 
     copy_rates_from_pos(0) is the latest bar and increasing positions walk
-    backwards. The terminal exposes no count, so an exponential probe finds an
-    upper bound and a binary search narrows the last valid position. Every loop
-    is capped: failure to bracket the boundary is reported as unknown, not as
-    the earliest date seen so far.
+    backwards. The terminal exposes no bar count, so an exponential probe finds
+    a provisional upper bound and a binary search narrows the last valid
+    position. A None probe is treated as a provisional upper bound, never as a
+    date: the candidate is then verified with copy_rates_from(candidate - 1s, 2).
+    If that call returns exactly the candidate as its oldest row, the bar is
+    known. Any other result is unknown with a diagnostic reason, so a transient
+    failure can neither fabricate an oldest bar nor discard the readable latest
+    bar.
     """
     if not latest:
-        return None, "no_history"
+        return OldestBoundary(None, "no_history", "no_latest_bar")
     limit = maxbars if maxbars > 0 else HISTORY_SEARCH_MAX_POSITION
     limit = min(limit, HISTORY_SEARCH_MAX_POSITION)
     probes = 0
@@ -267,29 +311,54 @@ def _oldest_bar(
     step = 1
     while step <= limit and probes < HISTORY_SEARCH_MAX_PROBES:
         probes += 1
-        rows = _probe_position(mt5, symbol, value, step)
+        try:
+            rows = _probe_position(mt5, symbol, value, step)
+        except DataError as exc:
+            if exc.code is DataErrorCode.API_RETURNED_NONE:
+                upper = step
+                break
+            return OldestBoundary(None, "unknown", "probe_error", exc.message)
         if not rows:
             upper = step
             break
         lower = step
         step *= 2
     if upper is None:
-        return None, "unknown"
+        return OldestBoundary(None, "unknown", "search_limit")
     while upper - lower > 1 and probes < HISTORY_SEARCH_MAX_PROBES:
         probes += 1
         middle = (lower + upper) // 2
-        rows = _probe_position(mt5, symbol, value, middle)
+        try:
+            rows = _probe_position(mt5, symbol, value, middle)
+        except DataError as exc:
+            if exc.code is DataErrorCode.API_RETURNED_NONE:
+                upper = middle
+                continue
+            return OldestBoundary(None, "unknown", "probe_error", exc.message)
         if not rows:
             upper = middle
         else:
             lower = middle
     if upper - lower > 1:
-        return None, "unknown"
+        return OldestBoundary(None, "unknown", "search_limit")
     probes += 1
-    rows = _probe_position(mt5, symbol, value, lower)
+    try:
+        rows = _probe_position(mt5, symbol, value, lower)
+    except DataError as exc:
+        return OldestBoundary(None, "unknown", "candidate_error", exc.message)
     if not rows:
-        return None, "unknown"
-    return rows[0], "known"
+        return OldestBoundary(None, "unknown", "candidate_missing")
+    candidate = rows[0]
+    cutoff = datetime.fromtimestamp(int(candidate["time"]) - 1, tz=UTC)
+    try:
+        verified = _read_rates_from(mt5, symbol, value, cutoff, 2)
+    except DataError as exc:
+        return OldestBoundary(None, "unknown", "verification_error", exc.message)
+    if not verified:
+        return OldestBoundary(None, "unknown", "verification_empty")
+    if int(verified[0]["time"]) != int(candidate["time"]):
+        return OldestBoundary(None, "unknown", "verification_found_older_bar")
+    return OldestBoundary(candidate, "known", "verified_by_copy_rates_from")
 
 
 def _ranges(mt5: object, symbol: str, terminal_path: str | None) -> dict[str, object]:
@@ -302,14 +371,16 @@ def _ranges(mt5: object, symbol: str, terminal_path: str | None) -> dict[str, ob
         for name in TIMEFRAME_ORDER:
             value = mt5_value(name)
             latest = _copy(mt5, "copy_rates_from_pos", symbol, value, 0, 1)
-            oldest, oldest_status = _oldest_bar(
+            boundary = _oldest_bar(
                 mt5, symbol, value, maxbars=maxbars, latest=latest
             )
             out[name] = {
                 "latest": latest[0] if latest else None,
-                "oldest": oldest,
-                "oldest_status": oldest_status,
-                "oldest_method": "copy_rates_from_pos_bounded_search",
+                "oldest": boundary.bar,
+                "oldest_status": boundary.status,
+                "oldest_method": "copy_rates_from_pos_date_verified",
+                "oldest_reason": boundary.reason,
+                "oldest_error": boundary.error,
                 "empty": not latest,
             }
         return {"timeframes": out, "maxbars": maxbars}

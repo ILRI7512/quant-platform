@@ -135,12 +135,15 @@ def copy_rates_from_pos(symbol: str, timeframe: int, start_pos: int, count: int)
     if start_pos < 0 or count <= 0:
         return None
     # Position 0 is the newest bar; the window ends at that position and is
-    # returned oldest-first. A position beyond the array has no bar: this
-    # fixture reports an empty list, which is the boundary contract. None is
-    # reserved for the explicitly injected abnormal responses above.
+    # returned oldest-first. A position beyond the array has no bar; the real
+    # terminal returns None there and can also truncate a batch at the boundary.
+    # from_pos_empty_beyond keeps the legacy empty-list boundary available for
+    # tests that explicitly exercise that contract.
     end = len(rows) - start_pos
     if end <= 0:
-        return [] if rows else None
+        if not rows:
+            return None
+        return [] if scenario.get("from_pos_empty_beyond") else None
     return rows[max(0, end - count) : end]
 
 
@@ -150,14 +153,23 @@ def copy_rates_from(symbol: str, timeframe: int, date_from: object, count: int) 
         {"symbol": symbol, "timeframe": timeframe, "date": str(date_from), "count": count},
     )
     scenario = _scenario()
-    if scenario.get("rates_mode") == "none":
+    if scenario.get("from_date_none"):
         return None
+    if scenario.get("from_date_raises"):
+        raise RuntimeError("copy_rates_from exploded")
     if count <= 0:
         return []
-    # Documented semantics: only bars whose open time is <= date_from. The real
-    # terminal also returns None on failure and an empty array before history.
+    # Documented semantics: only bars whose open time is <= date_from, oldest
+    # first, at most count. The real terminal returns the oldest available bar
+    # when date_from is before history, not an empty array; that is what makes
+    # candidate verification possible. None is reserved for injected failures.
     cutoff = int(date_from.timestamp())  # type: ignore[attr-defined]
-    eligible = [row for row in _rows() if int(row["time"]) <= cutoff]
+    all_rows = _rows()
+    eligible = [row for row in all_rows if int(row["time"]) <= cutoff]
+    if scenario.get("from_date_empty"):
+        return []
+    if not eligible:
+        return all_rows[:1]
     return eligible[-count:]
 
 
