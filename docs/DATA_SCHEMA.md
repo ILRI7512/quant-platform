@@ -1,6 +1,9 @@
 # Quant Platform — Data Schema
 
-Status: **design only**. M0 reads and writes no database and no data file.
+Status: **partially implemented**. M4-A2-1 implements the authoritative bar
+store described in §3.1–§3.1.1 (Python + pyarrow, Parquet, manifest, revision,
+write lock). SQLite (§2), ticks (§3.2), run artifacts (§3.3), DuckDB and the
+retention job remain design-only.
 
 This document fixes the storage *shape* before any code depends on it, because
 a schema that is discovered while writing rows to it is a schema that has to be
@@ -170,23 +173,85 @@ something happened and who asked; it never records a credential (see
 
 ## 3. Parquet schema
 
-### 3.1 Bars
+### 3.1 Bars (M4-A2-1, implemented)
 
-One file per `<source>/<symbol>/<timeframe>/<year>/<month>.parquet`.
+One file per month and generation:
 
-| Column | Arrow type | Notes |
+```
+data/market/<source>/<symbol>/<timeframe>/v1/<year>/<YYYY-MM>.g<NNNN>.parquet
+```
+
+A generation is immutable: an update writes `g<NNNN+1>` and never overwrites
+an older file. A file never spans months. This replaces the older
+`<year>/<month>.parquet` sketch; the authoritative definition is
+[`M4-A2_TECHNICAL_DECISION.md`](M4-A2_TECHNICAL_DECISION.md) §4–§7.
+
+| Column | Arrow type | Null | Notes |
+| --- | --- | --- | --- |
+| `schema_version` | `uint16` | no | Bar schema, currently 1 |
+| `source` | `string` | no | `exness-mt5` |
+| `symbol` | `string` | no | `XAUUSDm` |
+| `timeframe` | `string` | no | M1/M5/M15/H1/H4 |
+| `timestamp` | `timestamp[ms, UTC]` | no | Bar open time |
+| `close_time` | `timestamp[ms, UTC]` | no | `timestamp + timeframe` |
+| `open` | `float64` | no | Positive |
+| `high` | `float64` | no | OHLC constraint |
+| `low` | `float64` | no | OHLC constraint |
+| `close` | `float64` | no | Positive |
+| `tick_volume` | `int64` | no | Non-negative |
+| `real_volume` | `int64` | no | Non-negative |
+| `spread_points` | `int32` | yes | Non-negative when present |
+| `synthetic` | `bool` | no | Must be `false` in the authoritative store |
+| `ingest_time` | `timestamp[ms, UTC]` | no | Excluded from the logical hash |
+| `logical_hash` | `fixed_size_binary[32]` | no | SHA-256 of the bar content |
+
+Sorted by `(timestamp)` ascending within a file, keys unique. Sort and
+uniqueness are enforced on write and on every read/verify, not conventions.
+Parquet footer metadata carries `quant.parquet_schema_version`,
+`quant.bar_schema_version`, `quant.source`, `quant.symbol`,
+`quant.timeframe`, `quant.month`, `quant.generation`, `quant.rows`,
+`quant.content_hash`, `quant.writer` and `quant.created_at`.
+
+### 3.1.1 Manifest, revision and hashes (M4-A2-1, implemented)
+
+Each timeframe has one authoritative `manifest.json` next to its `v1/`
+directory. It is replaced atomically and last; it records the committed
+generation per month, file path, byte SHA-256, rows, first/last open time,
+logical `content_hash`, `store_content_hash`, revision references,
+`quality.status` (currently `UNKNOWN`) and
+`provenance.status = "unverified"`. A manifest never points at a temp file or
+a partially written generation.
+
+Business changes to an existing key write an immutable
+`revisions/<txn_id>.json` containing old/new bar, old/new logical hash and
+changed fields. `ingest_time`-only changes are `unchanged` and write nothing.
+
+Four distinct hashes are kept apart:
+
+| Hash | Scope | Excludes |
 | --- | --- | --- |
-| `timestamp` | `timestamp[ms, UTC]` | Bar open time |
-| `open` | `float64` | |
-| `high` | `float64` | |
-| `low` | `float64` | |
-| `close` | `float64` | |
-| `volume` | `float64` | Tick volume or real, per source |
-| `spread` | `float64` | Nullable |
-| `synthetic` | `bool` | True for generated data |
+| row `logical_hash` | one bar | `ingest_time` |
+| month `content_hash` | all bars in one generation, key-sorted | file layout/compression |
+| file byte SHA-256 | exact Parquet bytes | — |
+| `store_content_hash` | all committed months | — |
 
-Sorted by `timestamp` ascending within a file, no duplicates. Sort order is a
-file invariant, not a convention: a reader may binary-search it.
+Writes take `<dataset>/.write.lock` (`O_CREAT|O_EXCL`). A second writer exits
+with code 7; stale locks are reported but never deleted automatically. Commit
+order is: lock → validate old manifest → write temp Parquet + fsync + atomic
+replace → write revision JSON → atomically replace manifest → release lock.
+
+A2-1 CLI (A1 commands `doctor`/`ranges`/`backfill`/`update` are unchanged):
+
+```
+quant-data import --timeframe M1 --staging <file.ndjson> [--dry-run]
+quant-data status --timeframe M1
+quant-data verify --timeframe M1
+quant-data verify --file <file.parquet> --month 2026-01
+```
+
+`--dry-run` creates no directory, lock or manifest. Exit codes: 0 success,
+2 argument, 3 MT5/terminal, 4 data/schema, 5 timeout, 6 manifest/file/hash,
+7 lock conflict.
 
 ### 3.2 Ticks
 

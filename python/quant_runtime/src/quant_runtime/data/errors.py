@@ -31,6 +31,12 @@ class DataErrorCode(str, Enum):
     SCHEMA_MISMATCH = "schema_mismatch"
     STAGING_INCOMPLETE = "staging_incomplete"
     STAGING_UNSAFE_ROOT = "staging_unsafe_root"
+    STORE_LOCKED = "store_locked"
+    MANIFEST_INVALID = "manifest_invalid"
+    FILE_INTEGRITY = "file_integrity"
+    REVISION_CONFLICT_IN_BATCH = "revision_conflict_in_batch"
+    DATA_EXTRA_MISSING = "data_extra_missing"
+    STORE_IO = "store_io"
 
 
 _EXIT_CODES: dict[DataErrorCode, int] = {
@@ -51,6 +57,12 @@ _EXIT_CODES: dict[DataErrorCode, int] = {
     DataErrorCode.SCHEMA_MISMATCH: 4,
     DataErrorCode.STAGING_INCOMPLETE: 6,
     DataErrorCode.STAGING_UNSAFE_ROOT: 2,
+    DataErrorCode.STORE_LOCKED: 7,
+    DataErrorCode.MANIFEST_INVALID: 6,
+    DataErrorCode.FILE_INTEGRITY: 6,
+    DataErrorCode.REVISION_CONFLICT_IN_BATCH: 4,
+    DataErrorCode.DATA_EXTRA_MISSING: 2,
+    DataErrorCode.STORE_IO: 6,
 }
 
 

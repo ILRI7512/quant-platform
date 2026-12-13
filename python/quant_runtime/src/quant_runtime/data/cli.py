@@ -1,8 +1,8 @@
-"""quant-data: read-only M4-A1 commands.
+"""quant-data: M4-A1 read-only market data and A2-1 authoritative store commands.
 
-There is no order, position, account or history command, and doctor/ranges never
-write. backfill/update write only NDJSON staging; Parquet and manifest belong to
-A2 and are not reachable from here.
+There is no order, position, account or history command. doctor/ranges never
+write. backfill/update write only NDJSON staging. import/status/verify operate on
+the A2-1 Parquet store; verify and status are read-only.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from typing import Sequence
 from quant_runtime.broker.mt5 import Mt5Client
 from quant_runtime.data.backfill import classify_empty, collect_range, now_ms
 from quant_runtime.data.contract import (
+    SOURCE,
     SUPPORTED_SYMBOL,
     iso_utc,
     merge_bars,
@@ -29,6 +30,13 @@ from quant_runtime.data.staging import (
     read_staging,
     select_latest_staging,
     stage_bars,
+)
+from quant_runtime.data.store import (
+    StorePaths,
+    dataset_status,
+    import_staging_file,
+    verify_dataset,
+    verify_parquet_file,
 )
 from quant_runtime.data.timeframes import TIMEFRAME_ORDER, timeframe_ms
 
@@ -91,6 +99,32 @@ def _parser() -> argparse.ArgumentParser:
     update.add_argument(
         "--page-span-days", type=int, default=7, help="maximum days per MT5 page"
     )
+
+    import_store = sub.add_parser(
+        "import", help="import a complete A1 staging file into the Parquet store"
+    )
+    _add_common(import_store)
+    import_store.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
+    import_store.add_argument("--staging", type=Path, required=True, help="A1 NDJSON staging file")
+    import_store.add_argument("--source", default=SOURCE)
+    import_store.add_argument("--symbol", default=SUPPORTED_SYMBOL)
+    import_store.add_argument(
+        "--dry-run", action="store_true", help="validate and plan without writing or locking"
+    )
+
+    status = sub.add_parser("status", help="show the authoritative manifest state")
+    _add_common(status)
+    status.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
+    status.add_argument("--source", default=SOURCE)
+    status.add_argument("--symbol", default=SUPPORTED_SYMBOL)
+
+    verify = sub.add_parser("verify", help="verify the dataset or one Parquet file")
+    _add_common(verify)
+    verify.add_argument("--timeframe", choices=TIMEFRAME_ORDER, default=None)
+    verify.add_argument("--source", default=SOURCE)
+    verify.add_argument("--symbol", default=SUPPORTED_SYMBOL)
+    verify.add_argument("--file", type=Path, default=None, help="verify one Parquet file")
+    verify.add_argument("--month", default=None, help="expected YYYY-MM for --file")
     return parser
 
 
@@ -276,6 +310,60 @@ def _update(args: argparse.Namespace) -> int:
     return 4 if fetch.empty else 0
 
 
+def _store_paths(args: argparse.Namespace) -> StorePaths:
+    if args.timeframe is None:
+        raise DataError(
+            DataErrorCode.INVALID_ARGUMENT, "a timeframe is required for this command"
+        )
+    return StorePaths(
+        root=args.root,
+        source=args.source,
+        symbol=args.symbol,
+        timeframe=args.timeframe,
+    )
+
+
+def _import_store(args: argparse.Namespace) -> int:
+    result = import_staging_file(
+        args.staging,
+        root=args.root,
+        timeframe=args.timeframe,
+        source=args.source,
+        symbol=args.symbol,
+        dry_run=args.dry_run,
+    )
+    _print_payload({"ok": True, "import": result.as_dict()}, args.json)
+    return 0
+
+
+def _status(args: argparse.Namespace) -> int:
+    payload = dataset_status(_store_paths(args))
+    _print_payload(payload, args.json)
+    return 0
+
+
+def _resolve_verify_file(args: argparse.Namespace) -> Path:
+    raw = args.file
+    assert raw is not None
+    if raw.is_absolute():
+        return raw
+    cwd_candidate = Path.cwd() / raw
+    if cwd_candidate.is_file():
+        return cwd_candidate
+    return args.root / raw
+
+
+def _verify(args: argparse.Namespace) -> int:
+    if args.file is not None:
+        payload = verify_parquet_file(
+            _resolve_verify_file(args), expected_month=args.month
+        )
+    else:
+        payload = verify_dataset(_store_paths(args))
+    _print_payload(payload, args.json)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(list(sys.argv[1:] if argv is None else argv))
     try:
@@ -285,6 +373,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _ranges(args)
         if args.command == "backfill":
             return _backfill(args)
+        if args.command == "import":
+            return _import_store(args)
+        if args.command == "status":
+            return _status(args)
+        if args.command == "verify":
+            return _verify(args)
         return _update(args)
     except DataError as error:
         if getattr(args, "json", False):
