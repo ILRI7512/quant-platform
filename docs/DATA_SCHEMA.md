@@ -2,7 +2,8 @@
 
 Status: **partially implemented**. M4-A2-1 implements the authoritative bar
 store described in §3.1–§3.1.1 (Python + pyarrow, Parquet, manifest, revision,
-write lock). SQLite (§2), ticks (§3.2), run artifacts (§3.3), DuckDB and the
+write lock). M4-A2-2 adds explicit maintenance, recovery and incremental write
+paths (§3.1.2). SQLite (§2), ticks (§3.2), run artifacts (§3.3), DuckDB and the
 retention job remain design-only.
 
 This document fixes the storage *shape* before any code depends on it, because
@@ -236,9 +237,11 @@ Four distinct hashes are kept apart:
 | `store_content_hash` | all committed months | — |
 
 Writes take `<dataset>/.write.lock` (`O_CREAT|O_EXCL`). A second writer exits
-with code 7; stale locks are reported but never deleted automatically. Commit
-order is: lock → validate old manifest → write temp Parquet + fsync + atomic
-replace → write revision JSON → atomically replace manifest → release lock.
+with code 7. Stale locks are **reported** by `lock inspect`; they are never
+deleted automatically and only an explicit `lock recover` with the exact token
+may remove one (§3.1.2). Commit order is: lock → validate old manifest → write
+temp Parquet + fsync + atomic replace → write revision JSON → atomically replace
+manifest → release lock.
 
 A2-1 CLI (A1 commands `doctor`/`ranges`/`backfill`/`update` are unchanged):
 
@@ -253,6 +256,67 @@ quant-data verify --file <file.parquet> --month 2026-01
 2 argument, 3 MT5/terminal, 4 data/schema, 5 timeout, 6 manifest/file/hash,
 7 lock conflict.
 
+### 3.1.2 Maintenance, recovery and incremental writes (M4-A2-2, implemented)
+
+`manifest.json` remains the only commit authority. Everything below is an
+explicit operator action; nothing is deleted or promoted automatically, and a
+failed or ambiguous inspection refuses to change the store.
+
+```
+quant-data cleanup --timeframe M1 [--dry-run|--apply] [--include-corrupt]
+quant-data lock inspect --timeframe M1
+quant-data lock recover --timeframe M1 --confirm-token <token> [--min-age-seconds 60]
+quant-data recover --timeframe M1 [--dry-run|--report|--apply --confirm] [--report-path <file>]
+quant-data update --timeframe M1 [--dry-run]
+quant-data backfill --timeframe M1 --from <UTC> --to <UTC> --store
+```
+
+`cleanup` is dry-run by default. `--apply` first requires a readable manifest
+whose referenced files validate, then re-scans under the write lock and protects
+the current generation, every `previous` generation and every revision file.
+Only unreferenced generations, unreferenced revisions and temporary files are
+deletable; corrupt unreferenced files require `--include-corrupt`. A successful
+apply writes `audit/cleanup-<UTC>-<rand>.json` with the deleted, skipped and
+failed entries; a partial failure returns exit 6. The command always requires one
+`--timeframe` dataset and never recursively removes `data/market/`.
+
+`lock inspect` reports `absent`, `current_process`, `active_same_host`,
+`stale_pid_missing`, `other_host`, `missing_host`, `corrupt` or
+`unknown_process`, with pid, host, started_at, tool and token. `lock recover`
+is accepted only for a same-host lock whose PID no longer exists, whose age is at
+least `--min-age-seconds`, and whose token exactly matches `--confirm-token`.
+It renames the lock into `quarantine/` before removing it and verifies the token
+again, so a new holder is never displaced; any mismatch leaves the new lock
+untouched and exits 7. Recovery writes `audit/lock-recover-<UTC>-<rand>.json`.
+
+`recover` treats the manifest as authoritative. When the manifest is valid it
+moves uncommitted generations, temporary files and corrupt unreferenced files
+into `quarantine/<UTC>-<rand>/`; it never adopts them. When the manifest is
+missing or corrupt and exactly one `manifest.json.tmp.*` validates, it promotes
+that temp file and then quarantines the remaining uncommitted artefacts. No
+candidate, several candidates, a referenced file that fails validation, or an
+unknown file makes the state `unrecoverable`; `--apply` refuses. `--apply` also
+requires `--confirm`, holds the write lock, re-inspects, rolls back moved files if
+final validation fails, and writes `audit/recover-<UTC>-<rand>.json`. `--report`
+may save the inspection JSON.
+
+`update` uses the manifest's last committed bar as its anchor: it validates all
+committed files, fetches from `last_timestamp - timeframe_ms` through the existing
+A1 read-only MT5 pagination, merges idempotently, stages only the fetched bars and
+imports through the same manifest-last commit path (`command=update`). No new
+data produces no generation and no manifest change. `--dry-run` performs the fetch
+and plan but writes no staging file, generation or manifest. Without a manifest the
+command retains the original A1 staging-only fallback.
+
+`backfill --store` keeps the original A1 staging flow and then explicitly imports
+that complete staging file through `import_staging_file(command="backfill")`.
+An empty batch is not imported and a partial staging file is refused by the same
+batch validation as `import`; staging remains independently inspectable.
+
+`audit/` and `quarantine/` are deliberately excluded from store scans and are
+never treated as authoritative data. Exit codes: 0 success, 2 argument or unsafe
+cleanup, 3 MT5/terminal, 4 data/schema, 5 timeout, 6 manifest/file/hash or partial
+deletion, 7 lock conflict or unsafe recovery.
 ### 3.2 Ticks
 
 For sources that provide them, same partitioning at a finer resolution

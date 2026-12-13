@@ -1,11 +1,11 @@
 # M4-A2 技术决策与实施任务书
 
-状态：**A2-1 已实施，READY FOR REVIEW**（2026-12-13）。本文主体仍是设计决策记录（设计阶段 P0=0、P1=0）；A2-1 的实际交付、测试与已知边界见 [附录 D](#附录-da2-1-实施记录)。A2-2～A2-4 **尚未开始**，不得据本文宣称已完成。
+状态：**A2-1 已合并；A2-2 已实施，READY FOR REVIEW**（2026-12-13）。本文主体仍是设计决策记录（设计阶段 P0=0、P1=0）；A2-1 的实际交付、测试与已知边界见 [附录 D](#附录-da2-1-实施记录)，A2-2 见 [附录 E](#附录-ea2-2-实施记录2026-12-13)。A2-3～A2-4 **尚未开始**，不得据本文宣称已完成。
 
 仓库：`ILRI7512/quant-platform`  
 本地工作区：`D:/A-lianghua/quant-platform-post-migration-verify`  
-基线：`bb4e505eb9245319f45a317ecc85ffc46fa5a9c3`（main == origin/main，M4-A1 squash merge 后的提交）  
-工作树：仅有两个既有未跟踪文档 `docs/M4_A_TECHNICAL_DESIGN.md`、`docs/PROJECT_STATUS_AND_ROADMAP.md`；本文为新增未跟踪文档。
+基线：`bb4e505eb9245319f45a317ecc85ffc46fa5a9c3`（A2-1 设计基线；PR #14 squash 合并后的 main 为 `b3430045cd4e5f176108ea1e4c097e09c37368de`，A2-2 从该提交开始）
+工作树：A2-2 代码/测试/文档改动，另有两个既有未跟踪文档 `docs/M4_A_TECHNICAL_DESIGN.md`、`docs/PROJECT_STATUS_AND_ROADMAP.md`。
 
 ---
 
@@ -1120,3 +1120,84 @@ orphan。下一次导入用 `_next_generation()` 跳过已占用的 generation�
 - A1 回归：`test_data_cli.py` 等既有套件包含在 334 passed 内。
 - CI：见 PR Run；本记录不预填结论。
 
+
+
+---
+
+## 附录 E：A2-2 实施记录（2026-12-13）
+
+基线 `b3430045cd4e5f176108ea1e4c097e09c37368de`（PR #14 squash 合并后的
+main）；分支 `m4-a2-2-storage-recovery`。本节只记录落地与证据，不改变
+§4–§7 的存储设计，也不提前宣称 A2-3/A2-4 完成。
+
+### E.1 实际文件
+
+| 文件 | 内容 |
+| --- | --- |
+| `python/quant_runtime/src/quant_runtime/data/store_maintenance.py` | 新增：只读盘点、显式清理、陈旧锁检查/恢复、manifest 权威恢复、quarantine/audit |
+| `python/quant_runtime/src/quant_runtime/data/store.py` | 锁 payload 增加 host；`lock_state` 返回 host；`write_lock` 异常清理只删本进程创建的 inode |
+| `python/quant_runtime/src/quant_runtime/data/cli.py` | 新增 `cleanup`（`--dry-run`/`--apply`）、`lock inspect`/`lock recover`、`recover`（`--dry-run`/`--report`/`--apply --confirm`）；`update --dry-run`；`backfill --store` |
+| `python/quant_runtime/src/quant_runtime/data/errors.py` | 新增 `CLEANUP_UNSAFE`（2）、`RECOVERY_UNSAFE`（7）、`LOCK_RECOVERY_UNSAFE`（7） |
+| `python/quant_runtime/tests/test_data_store_maintenance.py` | 20 个维护/恢复/锁测试，含 promotion 失败回滚与锁恢复审计失败回归 |
+| `python/quant_runtime/tests/test_data_cli.py` | `TestStoreCli` 6 个端到端 CLI 测试；`cleanup --dry-run` 显式覆盖 |
+| `docs/DATA_SCHEMA.md` | 新增 §3.1.2 维护/恢复/增量写路径 |
+| `docs/TECHNICAL_DEBT.md` | D-47/D-48 关闭，D-46 mitigated；新增 D-52…D-55 |
+
+### E.2 提交与恢复语义
+
+- Manifest 仍是唯一提交记录。清理、恢复、update、backfill `--store` 都最终
+  经过 `import_staging_file()`，没有绕过 manifest 直接写 Parquet 的路径。
+- 清理默认 dry-run；`--apply` 在锁内重新读取并验证 manifest，保护 current、
+  previous 与 revision 引用，只删除 temp/未引用 generation/未引用 revision；
+  corrupt 需显式 `--include-corrupt`；审计写 `audit/cleanup-*.json`。
+- 锁恢复只接受同 host、PID 不存在、锁龄达标且精确 token；先移入 quarantine
+  再复核 token，活跃/其他主机/损坏锁一律拒绝。
+- 恢复不采用未提交 generation；有效 manifest 下把未提交/临时/损坏未引用文件
+  移入 `quarantine/<UTC>-<rand>/`。仅当 manifest 缺失/损坏且恰好一个
+  `manifest.json.tmp.*` 可验证时提升该 temp；无候选、多候选、引用文件损坏
+  或 unknown 文件均拒绝 `--apply`。最终校验失败回滚已移动文件。`recover --apply` 还要求显式 `--confirm`，避免仅凭 `--apply` 误触发恢复。
+- `update` 以 manifest 最后一根已提交 Bar 为锚，回退一个 timeframe 取数；
+  `--dry-run` 不写 staging/ generation/ manifest；无新增数据不产生 generation。
+- `backfill --store` 保留 A1 staging，再显式导入完整 staging；空批次不导入，
+  不完整批次由同一批校验拒绝。
+
+### E.3 测试与真实文件证据
+
+- `test_data_store_maintenance.py`：20 passed。
+- `test_data_cli.py::TestStoreCli`：6 passed。
+- 全量 Python：**360 passed, 10 skipped**（Python 3.13.5，pyarrow 26.0.1；
+  跳过项为既有无 MT5 环境用例）。
+- fixture 真实文件 E2E（临时目录、真实 Parquet/manifest/lock，不是 mock）：
+  `backfill --store` 写入 4 根 H1；同数据 `update` 为 unchanged 且不新增
+  generation；最新 Bar 变化生成 1 个 revision 和 generation 2；`verify`
+  rows=4、revision_files=1；人为写入的未引用 `g0099` 被 cleanup dry-run 识别、
+  `--apply` 删除且写审计；`recover --dry-run` 为 clean。所有步骤退出码 0。
+- 真实 Windows 陈旧锁演练：子进程创建锁后被 kill（PID 3452），
+  `lock inspect` 分类 `stale_pid_missing`、`can_recover=true`；
+  `lock recover --confirm-token <token>` 退出 0 并写
+  `audit/lock-recover-*.json`；活跃同 host 锁分类 `active_same_host`，
+  recover 退出 7 且锁保留。
+
+### E.4 真实 MT5 验收状态（未执行）
+
+本机 `terminal64.exe` 在运行，但 `quant-data doctor --json` 与显式
+`--terminal "C:/Program Files/MetaTrader 5/terminal64.exe"` 均退出 3：
+`terminal_unavailable`，`MT5 initialize failed (last_error=-6: Terminal:
+Authorization failed)`。因此真实 MT5 的增量/重复/无新增/跨月/中断恢复演练
+**未执行**，必须由已授权登录的 operator 补做；不得用 fixture 结果冒充。
+
+### E.5 与 A2-1/D33 的兼容性
+
+- A1 命令 `doctor/ranges/backfill/update` 保留；无 manifest 时 `update`
+  仍走原 A1 staging fallback。
+- A2-1 的 16 列 schema、manifest/revision 字段、`import`/`status`/`verify`
+  不变；A2-2 只增加显式维护与写路径。
+- 未修改 Rust、Proto、Web、engine-server、D33-A～F 安全边界，未引入新框架/
+  消息队列/数据库。
+
+### E.6 残余边界
+
+D-46 仍非 ACID（已按解除条件 mitigated）；D-52 `update`/`recover` 的
+全量回读校验随历史线性增长；D-53 真实 MT5 验收待 operator；D-54
+quarantine/audit 不自动清理；D-55 cleanup 审计文件非事务化。以上均登记为
+P2/P3，不阻断 A2-2 的安全实施。

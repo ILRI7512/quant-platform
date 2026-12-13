@@ -382,9 +382,9 @@ A2-1 只保证安全失败，不实现自动恢复（A2-2）或质量判定（A2
 | ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
 | --- | --- | --- | --- | --- | --- | --- |
 | D-45 | pyarrow 26.0.1 被放进 `data` optional extra，但仍是约百 MB 级依赖；Windows 上 pyarrow 物化 UTC 时间戳还依赖 `tzdata==2025.3`（CPython `zoneinfo` 无系统库），故 `data` extra 同时带入该小型包。仅用 A1 staging/CLI 的安装不应被迫拉取它们 | S3 | P3 | open | A2-4 打包/首个部署 | 提供不装 pyarrow/tzdata 的纯 A1 安装路径（已由 optional extra 提供）并在部署文档中实测安装体积；若打包体积成为问题，评估拆分 reader/writer 包 |
-| D-46 | 跨文件提交不是 ACID 事务：Parquet generation、revision JSON、manifest 是三次独立落盘。崩溃时旧 manifest 始终有效，但新 generation/revision 可能成为 orphan；A2-1 只声明“安全失败”，没有自动恢复 | S2 | P2 | open | A2-2 恢复 | A2-2 提供显式 `recover`/orphan 策略并通过故障注入矩阵；在此之前不得宣称崩溃后自动一致 |
-| D-47 | orphan 只由 `scan_orphans` 报告（未引用的 generation、`.tmp.`、未引用 revision、`manifest.json.tmp.*`），不自动删除、不自动采用；长期运行会累积磁盘占用 | S3 | P2 | open | A2-2 | 提供带确认的清理命令/保留策略，并有“绝不删除已引用文件”的测试 |
-| D-48 | 写锁是 `O_CREAT` + `O_EXCL` 文件锁；进程被杀后留下陈旧锁，第二个写入者退出 7，必须人工确认后删除，工具不自动判定锁所有者已死 | S3 | P2 | open | A2-2 | 提供带 pid/启动时间/主机校验的显式 stale-lock 恢复流程；在此之前保持“不自动偷锁” |
+| D-46 | 跨文件提交不是 ACID 事务：Parquet generation、revision JSON、manifest 是三次独立落盘。崩溃时旧 manifest 始终有效，但新 generation/revision 可能成为 orphan。A2-2 已提供 manifest 权威的显式 `recover`、隔离区与故障注入，但提交本身仍非单事务 | S2 | P2 | **open（2026-12-13 A2-2 mitigated）** | A2-3/A2-4 或未来事务化提交 | A2-2 的解除条件（显式 recover/orphan 策略 + 故障注入）已满足；若未来要求“无需人工即可自动一致”，需改为单文件提交或可重放事务日志，届时不得把当前恢复流程宣称为 ACID |
+| D-47 | orphan 只由 `scan_orphans` 报告（未引用的 generation、`.tmp.`、未引用 revision、`manifest.json.tmp.*`），不自动删除、不自动采用；长期运行会累积磁盘占用 | S3 | P2 | **closed 2026-12-13** | A2-2 实施 | ✅ `cleanup` 默认 dry-run、`--apply` 需有效 manifest 且在锁内重扫，保护 current/previous/revision 引用；只删 temp/orphan，corrupt 需 `--include-corrupt`；审计 `audit/cleanup-*.json`；20 个维护测试覆盖“绝不删除已引用文件” |
+| D-48 | 写锁是 `O_CREAT` + `O_EXCL` 文件锁；进程被杀后留下陈旧锁，第二个写入者退出 7，必须人工确认后删除，工具不自动判定锁所有者已死 | S3 | P2 | **closed 2026-12-13** | A2-2 实施 | ✅ `lock inspect` 区分 current/active/stale/other-host/corrupt；`lock recover` 仅接受同 host、PID 不存在、锁龄达标且精确 `--confirm-token`，先移入 quarantine 再复核 token；不自动偷锁 |
 | D-49 | 没有真实交易日历：manifest `quality.status` 固定 `UNKNOWN`，缺口/休市/边界无法判定；A2-1 不把启发式休市伪装成已校验 | S2 | P2 | open | A2-3 质量 | 引入可审计的日历来源与五态质量判定；A1-D09 证据继续保留 |
 | D-50 | 继承 A1-D09：早期历史在各周期上呈“日线样”，分钟级完整性未验证；A2-1 不删除、不合成、不用 M1 聚合冒充高周期权威数据 | S2 | P2 | open | A3 真实性/完整性验收 | 用独立来源或券商历史证明分钟级完整性；否则在质量状态中持续标注 `early_history_daily_like` / `minute_completeness=UNKNOWN` |
 | D-51 | Rust 仍不读 Parquet；A2-1 只证明 Python 写入/回读与文件格式，未证明 Rust 只读互操作（arrow/parquet crate 版本、schema 映射、时区） | S3 | P2 | open | A2-4 互操作 | dev-only Rust 读取测试覆盖本 schema 的 16 列、UTC ms、nullable spread 与 footer；不引入 Rust 写入 |
@@ -396,3 +396,21 @@ A2-1 的验证证据：`python/quant_runtime/tests/test_data_store_schema.py`（
 Python 3.13.5，pyarrow 26.0.1）。CI 使用 Python 3.11 与 `.[test]`，结果以 PR
 Run 为准。
 
+
+
+## 15. M4-A2-2 实施轮新增（2026-12-13）
+
+M4-A2-2 补齐 orphan 显式清理、陈旧锁人工恢复、manifest 权威的崩溃恢复、
+`update` 增量写入与 `backfill --store`。本轮未发现新的 P0/P1；D-47、D-48
+关闭，D-46 按解除条件降级为 mitigated，D-45、D-49、D-50、D-51 保留。
+
+| ID | 摘要 | 严重度 | 优先级 | 状态 | 归属 | 解除条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| D-52 | `update` 与 `recover` 校验 manifest 时会把该 timeframe 的全部已提交 Bar 读入内存（`load_validated_store`）；这是 A2-1 的“全量回读校验”语义，历史很长时内存/时间随数据量线性增长，尚不是流式校验 | S3 | P2 | open | A2-3/A2-4 或大规模历史阶段 | 需要处理超大历史时，改为按文件流式校验并只加载锚点附近数据；在此之前不得宣称 update 的复杂度与历史长度无关 |
+| D-53 | 真实 MT5 端到端验收未执行：本机 `terminal64.exe` 在运行但 `initialize` 返回 `last_error=-6: Terminal: Authorization failed`，因此只完成 fixture/真实文件级验证 | S3 | P2 | open（待 operator） | A2-2 真实验收 / operator | 在已授权登录的终端上执行一次 dry-run、一次增量、一次重复更新、一次无新增、一次跨月；不得用 fixture 冒充真实验收 |
+| D-54 | `cleanup` 不清理 `quarantine/` 与 `audit/`：恢复移入的损坏/未提交文件与审计 JSON 会持续累积，且扫描有意跳过这两个目录 | S3 | P3 | open | 运维/后续保留策略 | 提供带确认的 quarantine/audit 保留或导出策略；在此之前不得宣称清理命令会释放全部磁盘 |
+| D-55 | `cleanup --apply` 的审计文件是删除后的记录：删除前会预创建 `audit/` 目录，但若最终 JSON 写入仍失败（如磁盘满），文件已删除而完整删除清单可能缺失，命令以退出码 6 报告 | S4 | P3 | open | 后续审计加固 | 改为删除前写意图记录并逐项追加，或使用可恢复日志；当前失败会显式报错，不会静默成功 |
+
+A2-2 的测试证据见 `test_data_store_maintenance.py`（19）与
+`test_data_cli.py::TestStoreCli`（6）；全量 Python 与 CI 结果以交付报告和
+PR Run 为准。
