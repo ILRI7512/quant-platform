@@ -3,15 +3,17 @@
 - 日期：2026-12-13（Asia/Shanghai）
 - 定点修复：M4-A1-FIX，代码提交 47cbbe46058c5154081c37d61a09429878bf546d（父提交 072b3348836b61b837478055651ce769a9e91496）
 - 定点修复：M4-A1-FIX-02，代码提交 62a656fd5ea28d80959f127c5c37fb239456666b（父提交 4fa76539e4f2cdb518bb69a40727ab25b41f7420）
+- 定点修复：M4-A1-D08（历史边界），代码提交 54ef479224414aafebf77f2505bc9ffee946934c（父提交 2a1cab32a4bd05156b0649a9b7bca2018a25ab2f）
 - 仓库：ILRI7512/quant-platform（public）
-- 任务书：m14573（M4-A1）与 m15499（M4-A1-FIX-02）
+- 任务书：m14573（M4-A1）、m15499（M4-A1-FIX-02）、m15637（M4-A1-D08）
 - 分支：m4-a1-xauusdm-readonly
 - A1 初始代码提交：bf944c1610d991695f1b8aedb0361eed3787f0f9
 - FIX-02 代码提交：62a656fd5ea28d80959f127c5c37fb239456666b
 - FIX-02 报告 HEAD：74f9fe266df4fb4f876bbe20446b140789aaa305（随后仅修正本页表头，最终 HEAD 见交付答复）
+- D08 报告 HEAD：本页提交（本轮报告提交，最终 HEAD 与 CI 见交付答复）
 - PR：https://github.com/ILRI7512/quant-platform/pull/13（open，未合并）
-- 最终结论：M4-A1-FIX-02 **READY WITH TECHNICAL DEBT**；PR #13 保持 open，等待最终人工审查。P0=0，P1=1（A1-D08），P2=5。
-- 券商来源：`BROKER_PROVENANCE=UNVERIFIED`，`MT5_TERMINAL_SMOKE=PARTIAL`。本机终端可读 XAUUSDm，但 FIX-02 后真实 `ranges` 在越界位置得到 `None` 并以 `API_RETURNED_NONE` 失败（A1-D08）；`company=MetaQuotes Ltd.` 是终端厂商，不是 Exness 身份验证。
+- 最终结论：M4-A1-D08 定点修复 **READY FOR FINAL REVIEW**；PR #13 保持 open，等待最终人工审查。P0=0，P1=0（A1-D08 已关闭），P2=6（含新登记 A1-D09），P3=1（A1-D07）。
+- 券商来源：`BROKER_PROVENANCE=UNVERIFIED`，`MT5_TERMINAL_SMOKE=PASS`。本轮修复后真实 `ranges` 退出 0，五个周期均返回经日期窗口独立验证的 `oldest_status=known`；`company=MetaQuotes Ltd.` 是终端厂商，不是 Exness 身份验证。
 
 > 本报告只陈述已执行、可复核的证据。fixture 结果与真实终端结果分开记录；真实终端只完成只读 smoke，不宣称完成 Exness 交易时段、夏令时或一周真实数据验收。
 
@@ -331,13 +333,13 @@ Web 与集成测试 stderr 中既有 ECONNREFUSED 3000 为预期日志，不是�
 | 空行情与 API 故障区别 | test_empty_and_api_failure_are_different_outcomes；API None 抛 api_returned_none，空区间退出 4 |
 | 历史结束与休市区别 | test_before_oldest_bar_is_history_exhaustion、test_after_latest_bar_is_a_source_gap、test_weekend_after_latest_bar_stays_a_heuristic |
 | 休市判断性质 | 只标记为启发式；没有 Exness 交易日历依据，不写成确定事实 |
-| 是否读取历史行情 | FIX-02 前：是，本机终端五周期有历史，oldest=2014-01-14；FIX-02 后：位置探测越界返回 None，按契约报 `API_RETURNED_NONE`，见 §23.4 |
+| 是否读取历史行情 | FIX-02 前：是，本机终端五周期有历史，oldest=2014-01-14；FIX-02 后：位置探测越界返回 None，按契约报 `API_RETURNED_NONE`（§23.4）；本轮修复后：退出 0，五周期 `known`（§24.5） |
 | 真实 smoke 是否完成 | 是，只读 smoke；完整 A3 真实数据验收未完成 |
 | 周一开盘后需补做 | M1 2026-12-14T00:00Z 首根 Bar、周五收盘到周一开盘缺口、首根 H1/H4 边界、周末后 update 的 revision、maxbars 截断、Exness 交易时段与 DST |
 
 ## 17. 未完成事项和技术债
 
-P0：0。P1：1 项（A1-D08）。P2：5 项。
+P0：0。P1：0（A1-D08 已关闭）。P2：6（A1-D01～A1-D05、A1-D09）。P3：1（A1-D07）。
 
 | id | 级别 | 内容 | 影响与后续 |
 | --- | --- | --- | --- |
@@ -346,7 +348,9 @@ P0：0。P1：1 项（A1-D08）。P2：5 项。
 | A1-D03 | P2 | maxbars 截断行为未专项探测 | 真实 maxbars=100000000，本次范围远低；A3 需构造大范围或核对 MT5 文档/实际截断 |
 | A1-D04 | P2 | ingest_failure 无单一字面码 | 具体原因码更细；不影响区分，但文档命名与任务书不完全一致 |
 | A1-D05 | P2 | Exness 交易时段、H1/H4 实际边界、DST、日常/周末休市未经验证 | 本实现只验证 UTC 对齐和周末启发式；A3 用真实交易日历与多周数据验收 |
-| A1-D08 | P1 | 真实 MT5 5.0.6231 的位置探测在历史越界处返回 None，而 FIX-02 规定 None 必须报 `API_RETURNED_NONE`、不得当历史边界 | `ranges` 无法再定位最早 Bar，`quant-data ranges` 退出 3；行情区间读取/回填不受影响。fixture 的空列表边界不能替代真实边界证据；需要新的、契约允许的边界来源后才能恢复 |
+| A1-D07 | P3 | 真实已结算区间没有观察到跨次 revision | fixture 已覆盖字段/哈希；未结算 Bar 的真实 revision 由 A3 验证 |
+| A1-D08 | P1（已关闭） | 真实 MT5 5.0.6231 的位置探测在历史越界处返回 None，而 FIX-02 规定 None 必须报 `API_RETURNED_NONE`、不得当历史边界 | 已于 2026-12-13 关闭：位置搜索只产生候选，`copy_rates_from` 有界日期窗口独立验证；真实 `ranges` 退出 0、五周期 known。依据见 §24 |
+| A1-D09 | P2 | 终端早期历史在多周期呈现相同日线样 Bar，分钟级历史完整性未验证 | 不影响 `oldest` 定义与本次边界修复；A3 用交易日历和多周期数据交叉验证，禁止用 `oldest` 推断分钟级完整性 |
 
 其他未完成但不属于 A1 的项：Parquet、manifest、质量系统、replay、DuckDB/SQLite、A2/A3、实时行情中心、预测、策略、回测、交易。均未启动。
 
@@ -475,7 +479,7 @@ D33 兼容性：
 | --- | --- | --- | --- |
 | A1-D06 | P2（已关闭） | FIX-01 曾把 `copy_rates_from_pos` 的 None 当作历史搜索上界，可能把失败位置当作最早 Bar | 已于 2026-12-13 关闭：None 现抛 `API_RETURNED_NONE`（retryable，带位置与 last_error），不再返回 `oldest_status=known`；空列表才是边界。关闭依据见 §23 |
 | A1-D07 | P3 | 真实已结算区间没有观察到跨次 revision | fixture 已覆盖字段/哈希；未结算 Bar 的真实 revision 由 A3 验证 |
-| A1-D08 | P1 | 真实 MT5 5.0.6231 越界位置返回 None，按 FIX-02 契约必须报 `API_RETURNED_NONE` | `ranges` 不能定位最早 Bar，命令退出 3；区间读取/回填不受影响；fixture 空列表不代表真实边界，需新的边界来源 |
+| A1-D08 | P1（已关闭） | 真实 MT5 5.0.6231 越界位置返回 None，按 FIX-02 契约必须报 `API_RETURNED_NONE` | 已于 2026-12-13 关闭：M4-A1-D08 修复保留位置搜索作为候选，改用 `copy_rates_from` 有界日期窗口独立验证；真实 `ranges` 退出 0、五周期 known。关闭依据见 §24 |
 
 ### 22.7 越权核对
 
@@ -531,9 +535,190 @@ FIX-02 后用本机既有 MT5 终端重新执行只读 `quant-data ranges --json
 
 不得把本条写成 A3 真实数据验收；周一开盘、未结算 Bar revision、Exness 交易时段/DST 仍未验证，`BROKER_PROVENANCE=UNVERIFIED` 不变。
 
+> 状态更新（2026-12-13）：A1-D08 已在 §24 关闭；本节保留 FIX-02 当时的行为与真实失败证据，不追溯改写。
+
 ### 23.5 A1-D06 关闭依据
 
 1. `None` 不再被 `_oldest_bar` 解释为搜索边界，相关三处 `rows is None or not rows` 已移除。
 2. None 走统一 `API_RETURNED_NONE`，retryable，可诊断位置和 `last_error`，不会返回 `oldest_status=known`。
 3. 上述 6 个新增测试覆盖“最新成功、仅历史位置 None/异常/空/正常”四种情况；原有测试全部保留。
 4. 因此原 A1-D06 所描述的“None 被当边界导致 oldest 可能偏晚”已不可能发生；新暴露的真实 API 边界语义问题另行登记 A1-D08。
+
+## 24. M4-A1-D08 定点修复：历史边界的有界日期窗口验证（关闭 A1-D08）
+
+日期：2026-12-13（Asia/Shanghai）。修复前 HEAD：`2a1cab32a4bd05156b0649a9b7bca2018a25ab2f`；代码 HEAD：`54ef479224414aafebf77f2505bc9ffee946934c`（父提交 `2a1cab3`）；报告 HEAD 见交付答复。代码提交 4 files，+404/−97。PR #13 保持 open，未合并，未改 main。
+
+### 24.1 问题
+
+FIX-02 把 `copy_rates_from_pos` 的 `None` 统一判为 `API_RETURNED_NONE`，避免把 API 故障当成历史边界。但真实终端在**历史越界**位置同样返回 `None`：
+
+```text
+copy_rates_from_pos(position=4194304)
+returned None
+last_error=(-1, 'Terminal: Call failed')
+```
+
+因此 FIX-02 后真实 `quant-data ranges` 退出 3；而 fixture 的“越界返回空列表”与真实终端不一致。本轮要同时满足：不把任何 `None` 直接解释为历史结束、不把真实越界永远当成瞬时故障、不伪造最早 Bar/日期/数量、不破坏既有区间读取与回填。
+
+### 24.2 第一阶段：真实 API 行为验证（只读）
+
+环境：本机既有 MetaTrader 5 终端 build 6410，`version=500/6410`，`connected=true`，`maxbars=100000000`，XAUUSDm 可见。仅调用 allowlist 内的 `initialize/version/terminal_info/symbol_select/symbol_info/copy_rates_*`；未登录新账户，未读取余额、持仓、订单、交易历史，未调用任何交易 API。
+
+| 探测 | 观察 |
+| --- | --- |
+| `copy_rates_from_pos`，M1，position=0/1/2/100/1k/10k/100k/1M/2M/3M/3,395,839，count=1 | 均返回真实 Bar；position 递增走向更早历史 |
+| M1 `pos=3,395,839` / `3,395,840` | 前者 1 根（`2014-01-14T00:00:00Z`），后者 `None`，`last_error=(-1, 'Terminal: Call failed')` |
+| M5/M15/H1/H4 边界 | `682,051/682,052`、`228,926/228,927`、`58,872/58,873`、`16,745/16,746`，模式与 M1 相同 |
+| 越界位置的 `count=1/2/5/10` | 均返回 `None`，不是空列表；加大 `count` 不能把越界变成部分结果 |
+| 边界内批量 | `pos=3,395,836,count=10` 返回 4 根；`pos=3,395,839,count=10` 返回 1 根；按可用历史截断 |
+| `copy_rates_from` 语义 | 返回开盘时间不晚于 `date_from`、按时间升序、至多 `count` 根；非最早日期 `2021-04-19T16:23Z` 减 1s 返回 `16:22Z` |
+| `copy_rates_from` 早于历史 | 1970/2000/2013 及候选日减 1s 均返回最早 Bar `2014-01-14T00:00:00Z`；即使 `count=1,000,000` 也只返回 1 根 |
+| `copy_rates_range` 早于历史 | 2010、2013-12-31..2014-01-02 返回最早 Bar；2014-01-01..20 返回 6 根 |
+| `last_error` | 成功为 `(1, 'Success')`；越界为 `(-1, 'Terminal: Call failed')`；官方 API 未把 -1 定义为边界专用，不能单独据此判定 |
+
+五周期候选独立验证：
+
+| 周期 | 边界下/上（position） | 搜索探测次数 | `copy_rates_from(candidate-1s, 2)` |
+| --- | --- | ---: | --- |
+| M1 | 3,395,839 / 3,395,840 | 45 | 只返回 candidate |
+| M5 | 682,051 / 682,052 | 41 | 只返回 candidate |
+| M15 | 228,926 / 228,927 | 37 | 只返回 candidate |
+| H1 | 58,872 / 58,873 | 33 | 只返回 candidate |
+| H4 | 16,745 / 16,746 | 31 | 只返回 candidate |
+
+上表说明：`copy_rates_from_pos` 的 `None` 不能单独区分“越界”和“调用失败”；`copy_rates_from` 的日期窗口在候选处返回“没有更早 Bar”的可核对证据。两者必须组合使用，且日期窗口是权威证据，位置搜索只负责产生候选。
+
+范围说明：本机终端在 2014-01-14 起的早期历史中，M1/M5/M15/H1/H4 的首根及随后若干根 OHLC/tick_volume 相同、相邻间隔为 1 天，表现更像终端/券商早期历史只含日线数据。这不改变 `oldest` 作为“该周期 API 返回的第一根 Bar”的定义，也不由本适配器构造；但它说明不能用 `oldest` 推断分钟级历史完整性。本轮不修正券商数据，登记为 A1-D09（P2），留待 A3 用交易日历与多周期交叉验证。
+
+### 24.3 方案选择
+
+| 方案 | 判断 |
+| --- | --- |
+| A：批量位置探测 | 可找到候选，但跨边界返回 `None` 时仍无法区分越界与瞬时失败；不能单独作为权威证据 |
+| B：时间范围探测 | 日期窗口可证明候选之前没有更早 Bar，但需要一个候选和停止规则；固定 1970 日期属于被禁止的推断方式 |
+| C：混合策略（采用） | 位置搜索产生候选，`copy_rates_from(candidate-1s, 2)` 独立验证；冲突或无法验证时返回 `unknown`，绝不返回 `known` |
+| D：明确降级 | 作为 C 的失败路径保留：验证不可用时 `oldest_status=unknown`，`ranges` 仍输出 latest 与其余可靠信息，不整体失败 |
+
+选择 C 的理由：复用已 allowlist 的只读 API，不新增依赖/框架；不依赖 1970 哨兵；不通过隐式重试把故障洗成正常；验证失败时保留可读数据并显式降级，符合“宁可 unknown 也不伪造”的约束。
+
+### 24.4 实现与修改文件
+
+修改文件：
+
+- `python/quant_runtime/src/quant_runtime/broker/mt5.py`
+- `python/quant_runtime/tests/fixtures/fake_mt5/MetaTrader5.py`
+- `python/quant_runtime/tests/test_data_mt5_adapter.py`
+- `python/quant_runtime/tests/test_data_cli.py`
+- `docs/M4-A1_DELIVERY_REPORT.md`（本节）
+
+实现要点：
+
+- 新增 `_read_rates_from`：只做有界日期窗口读取；`None` 仍抛 `API_RETURNED_NONE`（retryable，带 `last_error`），异常抛 `API_ERROR`，不转换为空结果。
+- 新增冻结数据类 `OldestBoundary(bar, status, reason, error)`，把“结果”和“为什么未知”一起返回。
+- `_probe_position` 保持严格：空列表才是搜索边界；`None` 抛 `API_RETURNED_NONE`，绝不返回日期。
+- `_oldest_bar` 保留指数探测 + 二分的候选生成；`None` 只作为**临时上界**，不作为结论。最终候选重新探测后，必须通过日期窗口验证：
+
+| 验证结果 | `oldest_status` / `oldest_reason` |
+| --- | --- |
+| 第一根就是候选 | `known` / `verified_by_copy_rates_from` |
+| `None` 或异常 | `unknown` / `verification_error` |
+| 空列表 | `unknown` / `verification_empty` |
+| 第一根早于候选 | `unknown` / `verification_found_older_bar` |
+| 最终候选探测异常/为空 | `unknown` / `candidate_error`、`candidate_missing` |
+| 搜索达到上限或无法收敛 | `unknown` / `search_limit` |
+| 位置探测非 None 异常 | `unknown` / `probe_error` |
+
+- `_ranges` 输出新增 `oldest_reason`、`oldest_error`，`oldest_method=copy_rates_from_pos_date_verified`；`oldest_status=unknown` 不再让整个 `ranges` 抛错，latest 读取失败仍按 API 错误退出 3。
+- CLI 在 `oldest unknown` 时退出 0，保留 latest 与各周期可读状态；不吞掉 latest 的真实 API 错误。
+- 不使用 1970 哨兵、不隐式重试、不构造 Bar、不改 UTC/Bar schema/逻辑哈希/分页/去重/revision/staging 语义。
+
+### 24.5 真实终端结果（不是 fixture）
+
+本轮修复后用本机既有 MT5 终端执行只读 `quant-data ranges --json`：退出码 0。
+
+| 周期 | oldest | oldest_status / method / reason | latest |
+| --- | --- | --- | --- |
+| M1 | `1389657600`（2014-01-14T00:00:00Z） | `known` / `copy_rates_from_pos_date_verified` / `verified_by_copy_rates_from` | `1797026220`（2026-12-11T21:57:00Z） |
+| M5 | `1389657600` | 同上 | `1797026100`（21:55:00Z） |
+| M15 | `1389657600` | 同上 | `1797025500`（21:45:00Z） |
+| H1 | `1389657600` | 同上 | `1797022800`（21:00:00Z） |
+| H4 | `1389657600` | 同上 | `1797019200`（20:00:00Z） |
+
+`oldest_error=null`，`maxbars=100000000`，五周期 `empty=false`。这是当前终端/当前服务器的一次只读观察，不证明 Exness 身份，也不构成 A3 真实交易日历验收；`BROKER_PROVENANCE=UNVERIFIED` 不变。
+
+### 24.6 测试
+
+fixture 已按真实终端语义修正：
+
+- `copy_rates_from_pos` 越界默认返回 `None`；只有显式 `from_pos_empty_beyond` 才返回空列表（保留空列表边界分支的测试能力）。
+- `copy_rates_from` 在 `date_from` 早于历史时返回最早 Bar，而不是空列表；非最早日期返回其前一根。
+- 边界内批量请求按可用数量截断；支持注入 `from_date_none`、`from_date_raises`、`from_date_empty`。
+
+新增/改写的关键测试：
+
+| 测试 | 覆盖 |
+| --- | --- |
+| `TestRanges::test_ranges_returns_latest_and_oldest_per_timeframe` | 真实子进程 fixture 下五周期 known；验证调用 `copy_rates_from` 的日期是 candidate−1s、count=2，不是 1970 |
+| `TestRanges::test_ranges_verifies_with_a_bounded_date_window_not_1970` | 明确断言不使用 1970 哨兵 |
+| `TestRanges::test_an_empty_list_boundary_is_still_verified_known` | 空列表边界仍需日期窗口验证后才 known |
+| `TestRanges::test_a_nonzero_probe_none_after_a_good_latest_is_oldest_unknown` | 有效位置出现瞬时 `None` 时降级 unknown，不伪造边界 |
+| `TestRanges::test_a_nonzero_probe_exception_is_oldest_unknown_not_a_boundary` | 探测异常降级 unknown，不当作边界 |
+| `TestRanges::test_last_error_does_not_decide_the_boundary` | `-1`/`0`/`10004` 都不单独决定边界 |
+| `TestRanges::test_verification_none_is_unknown_not_known` | 验证 `None` → unknown |
+| `TestRanges::test_verification_exception_is_unknown_not_known` | 验证异常 → unknown |
+| `TestRanges::test_verification_empty_is_unknown_not_known` | 验证空 → unknown |
+| `TestHistoryProbeBoundary::test_verification_older_bar_is_unknown` | 验证发现更早 Bar → unknown |
+| `TestRanges::test_an_unbracketable_search_is_unknown_not_a_guessed_date` | 搜索无法收敛 → unknown，不猜日期 |
+| `TestRanges::test_an_empty_latest_list_is_no_history` | 无 latest → `no_history` |
+| `TestRanges::test_from_pos_none_is_not_silently_empty` | latest 读取 `None` 仍是 API 错误，不是空历史 |
+| `TestReadOnlyCommands::test_ranges_oldest_unknown_still_outputs_latest_and_exits_zero` | CLI unknown 退出 0 且保留 latest |
+| `TestReadOnlyCommands::test_ranges_oldest_probe_exception_is_unknown_not_a_failure` | CLI 探测异常退出 0、reason=probe_error |
+| `TestReadOnlyCommands::test_ranges_verification_none_is_unknown_not_a_failure` | CLI 验证 `None` 退出 0、reason=verification_error |
+| `TestReadOnlyCommands::test_ranges_latest_none_is_still_exit_three` | latest 失败仍退出 3 |
+| `test_fake_copy_rates_from_returns_the_oldest_bar_before_history` | fixture 与真实 `copy_rates_from` 早于历史行为一致 |
+| `test_fake_copy_rates_from_pos_truncates_a_batch_at_the_boundary` | 边界内批量按可用数量截断 |
+
+结果：适配器 + CLI 定点测试 68 passed；A1 data tests 159 passed；全量 Python 274 passed / 10 skipped（FIX-02 为 258/10，新增 16 项）。未删除测试、未降低断言、未用跳过代替修复。
+
+### 24.7 回归与 CI
+
+| 项目 | 结果 |
+| --- | --- |
+| A1 data tests | 159 passed |
+| 全量 Python | 274 passed / 10 skipped |
+| Rust | `cargo fmt --all --check` 0；`cargo clippy --workspace --all-targets -- -D warnings` 0；`cargo test --workspace` 452 passed / 0 failed |
+| Web | typecheck/lint/build 0；256 passed / 28 skipped |
+| 集成 | `scripts/integration.ps1` 0，All integration stages passed |
+| 真实 `ranges` | 退出 0，五周期 known（见 §24.5） |
+
+代码提交 `54ef479` 的 CI：PR run `49054433947` success（02:04:42Z–02:10:41Z），push run `49054430802` success（02:04:39Z–02:10:00Z）。五个 Job：
+
+| Job | PR run id | PR 结果 | push run id | push 结果 |
+| --- | ---: | --- | ---: | --- |
+| Web | 150890906539 | success | 150890895936 | success |
+| Rust | 150890906593 | success | 150890896111 | success |
+| Linux Rust | 150890906631 | success | 150890896072 | success |
+| Python | 150890906679 | success | 150890896202 | success |
+| End-to-end (real processes) | 150891820877 | success | 150891642719 | success |
+
+报告提交会触发同等工作流重跑；本报告不把代码提交的 CI 冒充报告 HEAD 的 CI，最终报告 HEAD 的五个 Job 在交付答复中记录。
+
+### 24.8 A1-D08 关闭依据
+
+1. 真实 `ranges` 从退出 3 恢复为退出 0，五周期 `oldest_status=known`，且每根 oldest 都经过独立日期窗口验证。
+2. `None` 仍不会被直接解释为历史边界；它只作为临时上界，最终必须由日期窗口确认。
+3. 验证发现更早 Bar、验证返回 `None`/空/异常、候选探测失败时，一律 `unknown`，不返回伪造 oldest。
+4. `unknown` 不丢弃 latest 或其他周期；latest 的真实失败仍退出 3，不会被 unknown 吞掉。
+5. 新增测试覆盖 known/unknown/API error 三类 CLI 行为，以及 `last_error`、批量截断、验证窗口等边界条件。
+6. 未改 Bar schema、UTC、逻辑哈希、分页、去重、revision、staging 语义；未删除或放宽既有测试。
+
+因此 A1-D08 关闭。剩余限制登记为 A1-D09（P2）：早期历史的周期构成未验证，不能用 `oldest` 推断分钟级完整性；A3 用真实交易日历和多周期数据验收。
+
+### 24.9 越权核对与剩余债务
+
+- 未合并 PR #13、未修改 main、未创建第二个 PR、未 force push、未重写历史、未修改 Ruleset。
+- 未修改 Rust、proto、engine-server、Web、CI；未新增 SQLite/DuckDB/消息队列/框架；未进入 A2/A3/M4-B。
+- 未读取账户、余额、订单、持仓、交易历史；未调用交易 API；未登录新账户。
+- 工作区仅保留两个既有未跟踪文档：`docs/M4_A_TECHNICAL_DESIGN.md`、`docs/PROJECT_STATUS_AND_ROADMAP.md`，本轮未修改。
+
+剩余债务：A1-D01～A1-D05（P2）、A1-D09（P2，新增）、A1-D07（P3）；A1-D06、A1-D08 已关闭。
