@@ -487,6 +487,11 @@ history only; it does not corrupt the store.
 The resolved data root anchors both publication and history lookup. The
 `quality-reports` directory itself must be a real child of that root. A
 redirected report root is rejected even if it points back into the data root.
+The reverse direction is also checked. A link at `market`, its supported
+source, symbol or any of its five timeframe directories must not point into
+the report tree or to an ancestor of it. A separate external market directory
+is allowed. These checks cover Store identity directories without traversing
+the contents of the market datasets.
 Publication checks each existing component, rechecks after directory creation
 and before linking, and rejects aliases such as a Windows drive specifier,
 reserved device, trailing dot or space, or an existing name with different
@@ -533,6 +538,9 @@ same bytes it parses, then validates the files named by that manifest. If a
 writer commits again during evaluation, the recorded generation and hash
 still refer to the same snapshot. Independent timeframes have independent
 commit points. No Store write lock or global transaction is involved.
+An empty manifest is only treated as an empty dataset if its identity matches
+the requested source, symbol and timeframe. A mismatch reports `INVALID` and
+retains the SHA-256 of the manifest read.
 
 New reports with cross-timeframe checks use `input_schema_version=2`. The
 report envelope and outer fingerprint stay at version 1. The input includes
@@ -563,7 +571,9 @@ or reordering those options can therefore change the id.
 Rules:
 
 1. Same inputs and same quality content: return the existing record with
-   `written=false`, `idempotent=true`. The file is not rewritten.
+   `written=false`, `idempotent=true`. The file is not rewritten. The CLI prints
+   the current evaluation's `quality_report.generated_at`. Use `show` to retrieve
+   the original creation time of the saved record.
 2. Same `report_id` but different quality content: `QUALITY_REPORT_CONFLICT`;
    nothing is overwritten.
 3. A new generation, manifest hash, calendar version/status, engine version or
@@ -599,12 +609,20 @@ half-open intervals; `created-from`/`created-to` filter creation time.
 History scans skip linked subdirectories and exclude files outside the report
 root, including orphan temporary files. A report must have exactly three
 parent components under that root, matching `source`, `symbol` and `timeframe`.
-A misplaced report, non-finite number, or mismatched count makes that report
-invalid. Counts must be non-negative integers and agree with the retained
+The actual filename must equal `<report_id>.json` with exact case, including
+on Windows. A misplaced report, duplicate JSON key, non-finite number or
+mismatched count makes that report invalid. Counts must be non-negative
+integers and agree with the retained
 findings and omitted count even if the file hash is recomputed. Both `list` and
 `verify` continue scanning other reports. `verify` recomputes the record hash
 and fingerprint and exits 6 on failure. `show` returns 4 for a missing report
 and 6 for an invalid one.
+
+A missing report root at the start of a scan means empty history. If that
+path is a regular file, or a directory or file cannot be inspected during a
+scan, history commands return `store_io` and exit 6. They cannot certify a
+partial scan or report a hidden ID as missing. A publisher removing its own
+temporary file during the scan is expected and does not invalidate the scan.
 
 `compare` is only meaningful when both records describe the same store
 identity, requested range, report schema, engine version and quality options.
@@ -632,7 +650,17 @@ dataset can change the report ID and `data_changed` even when the aggregate
 and all findings are unchanged.
 
 For comparable reports, the command compares findings as a multiset, counting
-added, resolved and persistent findings. The dimensions include `generation`,
+added, resolved and persistent findings. New OHLC, volume and spread findings
+identify both `target` and `reference`. Older findings retain their original
+fields, so re-evaluation can produce a new ID when those details are added.
+The command also compares the ordered cross-timeframe results, including
+status, counts and recorded examples, excluding only `auxiliary_input`.
+`cross_timeframe_result_changed` detects a change of the affected pair even
+when the overall status and finding totals are identical. A change in that
+result, the overall status or the finding multiset sets `quality_result_changed`.
+Both result flags are null for an incompatible comparison.
+
+The dimensions include `generation`,
 `manifest_hash`, `store_content_hash`, calendar, engine, options, schema and
 quality status. The summary flags `data_changed`, `calendar_changed`,
 `quality_engine_changed`, `quality_options_changed`, `report_schema_changed`,

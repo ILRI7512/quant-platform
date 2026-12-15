@@ -256,14 +256,15 @@ def test_missing_manifest_is_incomplete(tmp_path: Path) -> None:
     assert report["inputs"]["manifest_sha256"] is None
 
 
-def test_empty_manifest_keeps_its_identity(tmp_path: Path) -> None:
+@pytest.mark.parametrize("timeframe", ["M1", "M15"])
+def test_empty_manifest_keeps_its_identity(tmp_path: Path, timeframe: str) -> None:
     from quant_runtime.data.store_manifest import build_manifest, write_manifest_atomic
 
     dataset = paths(tmp_path / "data")
     empty = build_manifest(
         source=dataset.source,
         symbol=dataset.symbol,
-        timeframe=dataset.timeframe,
+        timeframe=timeframe,
         months=(),
         revision_files=(),
         manifest_revision=1,
@@ -273,12 +274,17 @@ def test_empty_manifest_keeps_its_identity(tmp_path: Path) -> None:
     )
     manifest = write_manifest_atomic(dataset.dataset_dir, empty)
     report = build_quality_report(dataset)
-    assert report["status"] == STATUS_INCOMPLETE
-    assert report["checks"]["store_integrity"] == "empty"
-    assert report["dataset"]["generation"] == 0
     assert report["inputs"]["manifest_sha256"] == hashlib.sha256(
         manifest.read_bytes()
     ).hexdigest()
+    if timeframe != dataset.timeframe:
+        assert report["status"] == STATUS_INVALID
+        assert report["checks"]["store_integrity"] == "failed"
+        assert report["dataset"] is None
+    else:
+        assert report["status"] == STATUS_INCOMPLETE
+        assert report["checks"]["store_integrity"] == "empty"
+        assert report["dataset"]["generation"] == 0
 
 
 @pytest.mark.parametrize("raw", [b"{broken", b"\xff"])

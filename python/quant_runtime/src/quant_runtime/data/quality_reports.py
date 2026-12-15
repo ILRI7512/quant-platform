@@ -31,6 +31,7 @@ from .quality import (
 )
 from .store import StorePaths
 from .store_manifest import STORE_NAME
+from .timeframes import TIMEFRAME_ORDER
 
 REPORT_SCHEMA_VERSION = 1
 FINGERPRINT_SCHEMA_VERSION = 1
@@ -232,6 +233,41 @@ def _resolve_child(base: Path, *parts: str) -> Path:
                 "quality-report path could not be verified",
             ) from exc
     return candidate
+
+
+def _check_market_links(reports: Path) -> None:
+    # A real report directory can still be a Store directory through a link
+    # on the market side. Check only the nodes accepted by import_staging_file,
+    # including sibling timeframes, without enumerating any market files.
+    market = reports.parent / "market"
+    source = market / SOURCE
+    symbol = source / SUPPORTED_SYMBOL
+    parents = (market, source, symbol)
+    for node in (*parents, *(symbol / name for name in TIMEFRAME_ORDER)):
+        try:
+            info = node.lstat()
+        except FileNotFoundError:
+            if node in parents:
+                return
+            continue
+        except OSError as exc:
+            raise DataError(
+                DataErrorCode.STORE_IO, "market path could not be verified"
+            ) from exc
+        if not _is_link_or_reparse(info):
+            continue
+        try:
+            # A dangling link may become live when the report tree is created.
+            destination = node.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise DataError(
+                DataErrorCode.STORE_IO, "market link could not be resolved"
+            ) from exc
+        if destination.is_relative_to(reports) or reports.is_relative_to(destination):
+            raise DataError(
+                DataErrorCode.INVALID_ARGUMENT,
+                "quality-report directory overlaps the market store",
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -668,11 +704,23 @@ def _finite_float(token: str) -> float:
     return value
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise _invalid("quality report contains a duplicate JSON key")
+    return fields
+
+
 def load_quality_report(path: Path, *, expected_id: str | None = None) -> dict[str, Any]:
     try:
         size = path.stat().st_size
-    except OSError as exc:
+    except FileNotFoundError as exc:
         raise _not_found("quality report does not exist", path=path.name) from exc
+    except OSError as exc:
+        raise DataError(
+            DataErrorCode.STORE_IO, "quality report could not be inspected",
+            details={"path": path.name},
+        ) from exc
     if size > MAX_REPORT_BYTES:
         raise _invalid("quality report exceeds the size limit", path=path.name)
     try:
@@ -685,7 +733,10 @@ def load_quality_report(path: Path, *, expected_id: str | None = None) -> dict[s
         ) from exc
     try:
         payload = json.loads(
-            raw.decode("utf-8"), parse_constant=_finite_float, parse_float=_finite_float
+            raw.decode("utf-8"),
+            parse_constant=_finite_float,
+            parse_float=_finite_float,
+            object_pairs_hook=_unique_fields,
         )
         return _validate_record(payload, expected_id=expected_id)
     except RecursionError as exc:
@@ -922,10 +973,32 @@ def _summary(record: Mapping[str, Any], path: Path | None, base: Path) -> dict[s
 
 
 def _report_root(root: Path) -> Path:
-    return _resolve_child(root.resolve(), REPORTS_DIRNAME)
+    reports = _resolve_child(root.resolve(), REPORTS_DIRNAME)
+    _check_market_links(reports)
+    return reports
+
+
+def _history_scan_error(base: Path, path: Path) -> DataError:
+    return DataError(
+        DataErrorCode.STORE_IO,
+        "quality report history could not be fully inspected",
+        details={"path": _relative(path, base)},
+    )
 
 
 def _history_files(base: Path, pattern: str) -> Iterator[Path]:
+    from errno import ELOOP
+
+    # Only a missing root at the start of a scan means empty history.
+    try:
+        info = base.stat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise _history_scan_error(base, base) from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise _history_scan_error(base, base)
+
     # Prune links before descending, including Windows junctions on Python 3.11.
     pending = [base]
     while pending:
@@ -934,23 +1007,42 @@ def _history_files(base: Path, pattern: str) -> Iterator[Path]:
             if directory.resolve(strict=True) != directory:
                 continue
             children = list(directory.iterdir())
-        except (OSError, RuntimeError):
-            continue
+        except (OSError, RuntimeError) as exc:
+            raise _history_scan_error(base, directory) from exc
         for path in children:
+            linked = False
             try:
                 info = path.lstat()
+                linked = _is_link_or_reparse(info)
                 if stat.S_ISDIR(info.st_mode):
-                    if not _is_link_or_reparse(info):
+                    if not linked:
                         pending.append(path)
                 elif (
                     path.match(pattern)
                     and base in path.resolve(strict=True).parents
-                    and path.is_file()
+                    and stat.S_ISREG(path.stat().st_mode)
                 ):
                     yield path
-            except (OSError, RuntimeError):
-                # Broken links and symlink loops are not report candidates.
-                continue
+            except (OSError, RuntimeError) as exc:
+                # A publisher may remove its temporary file mid-scan. Broken
+                # links and link loops are not report candidates either.
+                if isinstance(exc, FileNotFoundError) and (linked or path.match("*.tmp")):
+                    continue
+                if linked and (
+                    isinstance(exc, RuntimeError)
+                    or exc.errno == ELOOP
+                    or getattr(exc, "winerror", None) == 1921  # ERROR_CANT_RESOLVE_FILENAME
+                ):
+                    continue
+                raise _history_scan_error(base, path) from exc
+
+
+def _validate_history_filters(
+    source: str | None, symbol: str | None, timeframe: str | None
+) -> None:
+    for field, value in (("source", source), ("symbol", symbol), ("timeframe", timeframe)):
+        if value is not None:
+            _safe_component(value, field)
 
 
 def _matching_report_paths(
@@ -979,6 +1071,12 @@ def _matching_report_paths(
 
 
 def _validate_report_location(base: Path, path: Path, record: Mapping[str, Any]) -> None:
+    if path.name != f"{record['report_id']}.json":
+        raise _invalid(
+            "report_id does not match the report filename",
+            path=_relative(path, base),
+            report_id=record["report_id"],
+        )
     identity = (record["source"], record["symbol"], record["timeframe"])
     if identity != path.parent.relative_to(base).parts:
         raise _invalid(
@@ -995,12 +1093,11 @@ def _scan_reports(
     symbol: str | None = None,
     timeframe: str | None = None,
 ) -> tuple[Path, list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    _validate_history_filters(source, symbol, timeframe)
     base = _report_root(root)
     valid: list[dict[str, Any]] = []
     invalid: list[dict[str, Any]] = []
     orphans: list[str] = []
-    if not base.is_dir():
-        return base, valid, invalid, orphans
     for path in _history_files(base, "*.tmp"):
         orphans.append(_relative(path, base))
     loaded: list[tuple[Path, dict[str, Any]]] = []
@@ -1077,12 +1174,6 @@ def list_quality_reports(
     limit: int = 100,
     offset: int = 0,
 ) -> dict[str, Any]:
-    if source is not None:
-        _safe_component(source, "source")
-    if symbol is not None:
-        _safe_component(symbol, "symbol")
-    if timeframe is not None:
-        _safe_component(timeframe, "timeframe")
     if quality_status is not None and quality_status not in QUALITY_STATUSES:
         raise DataError(
             DataErrorCode.INVALID_ARGUMENT, "unknown quality status filter"
@@ -1138,12 +1229,7 @@ def _find_report_paths(
     timeframe: str | None = None,
 ) -> tuple[Path, list[Path]]:
     identifier = _report_id(report_id)
-    if source is not None:
-        _safe_component(source, "source")
-    if symbol is not None:
-        _safe_component(symbol, "symbol")
-    if timeframe is not None:
-        _safe_component(timeframe, "timeframe")
+    _validate_history_filters(source, symbol, timeframe)
     base = _report_root(root)
     found = _matching_report_paths(
         base, f"{identifier}.json", source=source, symbol=symbol, timeframe=timeframe
@@ -1259,6 +1345,17 @@ def verify_quality_reports(
 
 def _dimension(base: object, target: object) -> dict[str, Any]:
     return {"base": base, "target": target, "changed": base != target}
+
+
+def _cross_results(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Keep the ordered check results, including examples, apart from input revisions."""
+    cross = record["quality_report"].get("cross_timeframe")
+    if cross is None:
+        return []
+    return [
+        {key: value for key, value in check.items() if key != "auxiliary_input"}
+        for check in cross["reports"]
+    ]
 
 
 def _findings(
@@ -1442,22 +1539,21 @@ def compare_quality_reports(
     }
     if comparable:
         findings = _findings(base, target)
+        # Older findings can have identical counts without naming the affected pair.
+        cross_changed = _cross_results(base) != _cross_results(target)
+        findings_changed = bool(findings["counts"]["added"] or findings["counts"]["resolved"])
         result["findings"] = findings
         result["change_summary"] = {
             **summary,
-            "findings_changed": bool(
-                findings["counts"]["added"] or findings["counts"]["resolved"]
-            ),
-            "quality_result_changed": bool(
-                status_changed
-                or findings["counts"]["added"]
-                or findings["counts"]["resolved"]
-            ),
+            "cross_timeframe_result_changed": cross_changed,
+            "findings_changed": findings_changed,
+            "quality_result_changed": status_changed or cross_changed or findings_changed,
         }
     else:
         result["findings"] = None
         result["change_summary"] = {
             **summary,
+            "cross_timeframe_result_changed": None,
             "findings_changed": None,
             "quality_result_changed": None,
             "note": "quality results are not compared because the reports are NOT_COMPARABLE",

@@ -1101,6 +1101,8 @@ def _cross_timeframe_report(
                 "warning",
                 result["reason"],
                 {
+                    "target": target_tf,
+                    "reference": reference_tf,
                     "volume_mismatches": result["volume_mismatches"],
                     "spread_warnings": result["spread_warnings"],
                 },
@@ -1112,6 +1114,13 @@ def _cross_timeframe_report(
 
     ratio = result["mismatched"] / result["compared"]
     result["mismatch_ratio"] = round(ratio, 6)
+    details = {
+        "target": target_tf,
+        "reference": reference_tf,
+        "mismatched": result["mismatched"],
+        "compared": result["compared"],
+        "ratio": result["mismatch_ratio"],
+    }
     if ratio <= CROSS_MISMATCH_TOLERANCE:
         result["status"] = STATUS_WARN
         result["reason"] = "a small fraction of target OHLC differs from the reference aggregation"
@@ -1119,7 +1128,7 @@ def _cross_timeframe_report(
             "cross_timeframe_mismatch",
             "warning",
             result["reason"],
-            {"mismatched": result["mismatched"], "compared": result["compared"], "ratio": result["mismatch_ratio"]},
+            details,
         )
     else:
         result["status"] = STATUS_INCOMPLETE
@@ -1128,7 +1137,7 @@ def _cross_timeframe_report(
             "cross_timeframe_mismatch",
             "error",
             result["reason"],
-            {"mismatched": result["mismatched"], "compared": result["compared"], "ratio": result["mismatch_ratio"]},
+            details,
         )
     return result
 
@@ -1174,12 +1183,17 @@ def build_quality_report(
             return _missing_report(
                 paths, calendar_obj, requested_from, requested_to, rule_version, now
             )
-        if not snapshot.manifest.months:
+        manifest = snapshot.manifest
+        # Only a matching empty manifest represents this dataset. Let the
+        # normal Store validator diagnose any misplaced manifest.
+        if not manifest.months and (
+            manifest.source, manifest.symbol, manifest.timeframe
+        ) == (paths.source, paths.symbol, paths.timeframe):
             return _empty_report(
                 paths, calendar_obj, requested_from, requested_to, rule_version,
-                now, snapshot.manifest, snapshot.sha256,
+                now, manifest, snapshot.sha256,
             )
-        dataset = validate_manifest_files(paths, snapshot.manifest)
+        dataset = validate_manifest_files(paths, manifest)
     except DataError as exc:
         return _invalid_report(
             paths, calendar_obj, requested_from, requested_to, rule_version,

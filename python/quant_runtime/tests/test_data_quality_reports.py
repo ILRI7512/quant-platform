@@ -155,6 +155,65 @@ def _link_directory(link: Path, destination: Path) -> None:
         link.symlink_to(destination, target_is_directory=True)
 
 
+@pytest.mark.parametrize(
+    "depth,linked_timeframe",
+    [(0, "M1"), (1, "M1"), (2, "M1"), (3, "M1"), (3, "M5")],
+    ids=["market", "source", "symbol", "same-timeframe", "other-timeframe"],
+)
+def test_market_link_cannot_overlap_report_tree(
+    tmp_path: Path, depth: int, linked_timeframe: str
+) -> None:
+    root = tmp_path / "data"
+    store = paths(root)
+    identity = (store.source, store.symbol, store.timeframe)
+    linked = (store.source, store.symbol, linked_timeframe)
+    destination = (root / "quality-reports").joinpath(*identity[:depth])
+    link = (root / "market").joinpath(*linked[:depth])
+    destination.mkdir(parents=True)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    _link_directory(link, destination)
+    items = bars(120)
+    import_bars(root, items)
+    before = tree_sha(destination), set(destination.rglob("*"))
+
+    with pytest.raises(DataError) as raised:
+        persist(root, verified_calendar(tmp_path), items)
+    assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+    assert (tree_sha(destination), set(destination.rglob("*"))) == before
+    with pytest.raises(DataError) as raised:
+        verify_quality_reports(root)
+    assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+
+
+def test_dangling_market_link_cannot_become_report_root(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    reports = root / "quality-reports"
+    reports.mkdir(parents=True)
+    _link_directory(root / "market", reports)
+    reports.rmdir()
+
+    with pytest.raises(DataError) as raised:
+        generate_and_persist_quality_report(paths(root))
+    assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+    assert not reports.exists()
+
+
+def test_market_link_to_independent_storage_is_allowed(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    root.mkdir()
+    external = tmp_path / "separate-market"
+    external.mkdir()
+    _link_directory(root / "market", external)
+    items = bars(120)
+    import_bars(root, items)
+    before = tree_sha(external), set(external.rglob("*"))
+
+    result = persist(root, verified_calendar(tmp_path), items)
+    assert result["written"]
+    assert verify_quality_reports(root)["ok"]
+    assert (tree_sha(external), set(external.rglob("*"))) == before
+
+
 def test_report_root_link_cannot_redirect_writes_into_market(tmp_path: Path) -> None:
     root, items = base_store(tmp_path)
     market = root / "market"
@@ -320,6 +379,35 @@ def test_engine_and_schema_versions_participate_in_fingerprint(tmp_path: Path) -
     )
 
 
+def test_inaccessible_report_is_not_reported_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "denied.json"
+    original = Path.stat
+
+    def restricted(item: Path, **kwargs: Any) -> os.stat_result:
+        if item == path:
+            raise PermissionError("denied")
+        return original(item, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", restricted)
+    with pytest.raises(DataError) as failure:
+        load_quality_report(path)
+    assert failure.value.code == DataErrorCode.STORE_IO
+
+
+def test_duplicate_count_key_cannot_hide_a_contradiction(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path)
+    report = persist(root, verified_calendar(tmp_path), items)
+    path = Path(report["path"])
+    raw = path.read_bytes()
+    # An ordinary JSON decoder discards the first total before hash validation.
+    path.write_bytes(raw.replace(b'"total":', b'"total":-1,"total":', 1))
+    result = verify_quality_reports(root)
+    assert result["ok"] is False
+    assert result["invalid"][0]["code"] == DataErrorCode.QUALITY_REPORT_INVALID.value
+
+
 def test_persisted_report_hash_detects_tampering(tmp_path: Path) -> None:
     root, items = base_store(tmp_path)
     result = persist(root, verified_calendar(tmp_path), items)
@@ -427,6 +515,99 @@ def test_report_at_wrong_depth_is_invalid(tmp_path: Path, location: str) -> None
         assert not check["ok"]
     with pytest.raises(DataError) as raised:
         get_quality_report(root, bad["report_id"])
+    assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+
+@pytest.mark.parametrize("failure", ["root-file", "root-scan", "iterdir", "lstat", "stat"])
+def test_incomplete_history_scan_fails_closed(
+    tmp_path: Path,
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from quant_runtime.data.cli import main
+
+    root = tmp_path / "data"
+    root.mkdir()
+    assert verify_quality_reports(root)["ok"]
+    if failure == "root-file":
+        (root / "quality-reports").write_text("not a directory", encoding="utf-8")
+        identifier = "a" * 64
+    else:
+        generate_and_persist_quality_report(paths(root))
+        bad = generate_and_persist_quality_report(paths(root, "M5"))
+        identifier = bad["report_id"]
+        path = Path(bad["path"])
+        path.write_text("{broken", encoding="utf-8")
+        inaccessible = path.parent if failure == "iterdir" else path
+        method = "iterdir" if failure == "root-scan" else failure
+        original = getattr(Path, method)
+
+        def deny_access(current: Path, *args: Any, **kwargs: Any) -> Any:
+            if failure == "root-scan" and current == root / "quality-reports":
+                raise FileNotFoundError("directory disappeared during scan")
+            if current == inaccessible and kwargs.get("follow_symlinks", True):
+                raise PermissionError("cannot inspect history")
+            return original(current, *args, **kwargs)
+
+        monkeypatch.setattr(Path, method, deny_access)
+
+    for command in (
+        ["list"],
+        ["verify"],
+        ["verify", "--report-id", identifier],
+        ["show", "--report-id", identifier],
+    ):
+        assert main(["quality", *command, "--root", str(root), "--json"]) == 6
+        result = json.loads(capsys.readouterr().out)
+        assert not result["ok"]
+        assert result["error"]["code"] == "store_io"
+
+
+def test_history_allows_disappearing_publish_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = generate_and_persist_quality_report(paths(tmp_path))
+    temporary = Path(result["path"]).parent / ".active.tmp"
+    temporary.touch()
+    original = Path.lstat
+
+    def finish_write(path: Path) -> os.stat_result:
+        if path == temporary:
+            path.unlink(missing_ok=True)
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", finish_write)
+    check = verify_quality_reports(tmp_path)
+    assert check["ok"] and check["checked"] == 1
+    assert not check["orphaned_temp_files"]
+
+
+@pytest.mark.parametrize("option", ["--source", "--symbol"])
+def test_verify_rejects_unsafe_history_filter(
+    tmp_path: Path, option: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from quant_runtime.data.cli import main
+
+    args = ["quality", "verify", "--root", str(tmp_path), "--json", option, ".."]
+    assert main(args) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_argument"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows filename matching folds case")
+@pytest.mark.parametrize("part", ["stem", "suffix"])
+def test_history_requires_exact_report_filename(tmp_path: Path, part: str) -> None:
+    result = generate_and_persist_quality_report(paths(tmp_path))
+    identifier = result["report_id"]
+    path = Path(result["path"])
+    name = f"{identifier.upper()}.json" if part == "stem" else f"{identifier}.JSON"
+    path.rename(path.with_name(name))
+    for report_id in (None, identifier):
+        check = verify_quality_reports(tmp_path, report_id=report_id)
+        assert not check["ok"]
+        assert check["invalid"][0]["code"] == "quality_report_invalid"
+    with pytest.raises(DataError) as raised:
+        get_quality_report(tmp_path, identifier)
     assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
 
 
@@ -826,6 +1007,86 @@ def test_cross_input_fingerprint_must_match_snapshot(tmp_path: Path) -> None:
     with pytest.raises(DataError) as raised:
         get_quality_report(root, record["report_id"])
     assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+
+@pytest.mark.parametrize(
+    ("change", "legacy_details"),
+    [({"close": 2002.0}, False), ({"tick_volume": 8}, False), ({"close": 2002.0}, True)],
+)
+def test_compare_cross_failures_moving_between_pairs(
+    tmp_path: Path, change: dict[str, Any], legacy_details: bool
+) -> None:
+    from dataclasses import replace
+
+    root, items = base_store(tmp_path, count=15)
+    calendar = verified_calendar(tmp_path)
+    targets = ["M5", "M15"]
+
+    def evaluate(failing: str) -> str:
+        for timeframe, size in zip(targets, (5, 15)):
+            rows = [
+                replace(row, tick_volume=10 * size)
+                for row in bars(15 // size, timeframe=timeframe)
+            ]
+            if timeframe == failing:
+                rows[0] = replace(rows[0], **change)
+            import_bars(root, rows, timeframe)
+        # Both checks evaluate exactly one target bar with a full reference.
+        report = build_quality_report(
+            paths(root), calendar, requested_from=BASE, requested_to=BASE + 5 * 60_000,
+            cross_timeframes=targets,
+        )
+        assert len(report["issues"]) == 1
+        if legacy_details:
+            # Earlier v2 snapshots have complete checks but unlabelled findings.
+            details = report["issues"][0]["details"]
+            details.pop("target", None)
+            details.pop("reference", None)
+        return persist_quality_report(paths(root), report, cross_timeframes=targets)["report_id"]
+
+    before = evaluate("M5")
+    after = evaluate("M15")
+    result = compare_quality_reports(root, before, after)
+    summary = result["change_summary"]
+    assert result["status"] == "COMPARABLE"
+    assert summary["quality_status_changed"] is False
+    assert summary["quality_result_changed"] is True
+    assert summary["cross_timeframe_result_changed"] is True
+    assert summary["findings_changed"] is (not legacy_details)
+    if not legacy_details:
+        assert result["findings"]["persistent"] == []
+        for key, timeframe in (("resolved", "M5"), ("added", "M15")):
+            details = result["findings"][key][0]["details"]
+            assert (details["target"], details["reference"]) == (timeframe, "M1")
+
+
+def test_cross_result_distinguishes_evidence_from_auxiliary_identity(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path, count=5)
+    calendar = verified_calendar(tmp_path)
+
+    def evaluate(close: float, *, auto_cross: bool = True) -> str:
+        import_bars(root, [bar(BASE, timeframe="M5", close=close)], "M5")
+        return persist(
+            root, calendar, items, cross_timeframes=["M5"], auto_cross=auto_cross
+        )["report_id"]
+
+    first = evaluate(2010.0)
+    second = evaluate(2020.0)
+    changed = compare_quality_reports(root, first, second)["change_summary"]
+    assert changed["findings_changed"] is False
+    assert changed["cross_timeframe_result_changed"] is True  # Different OHLC example.
+    assert changed["quality_result_changed"] is True
+
+    restored = evaluate(2010.0)
+    same = compare_quality_reports(root, first, restored)["change_summary"]
+    assert same["auxiliary_data_changed"] is True
+    assert same["cross_timeframe_result_changed"] is False
+    assert same["quality_result_changed"] is False
+
+    other = evaluate(2020.0, auto_cross=False)
+    incomparable = compare_quality_reports(root, first, other)["change_summary"]
+    assert incomparable["cross_timeframe_result_changed"] is None
+    assert incomparable["quality_result_changed"] is None
 
 
 def test_legacy_cross_report_remains_verifiable_without_inventing_inputs(tmp_path: Path) -> None:
