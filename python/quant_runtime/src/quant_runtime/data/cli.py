@@ -12,7 +12,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import NoReturn, Sequence
 
 from quant_runtime.broker.mt5 import Mt5Client
 from quant_runtime.data.backfill import classify_empty, collect_range, now_ms
@@ -92,8 +92,16 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+class _BindingParser(argparse.ArgumentParser):
+    """Route binding syntax errors through the same JSON contract as Store errors."""
+
+    def error(self, message: str) -> NoReturn:
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, message)
+
+
+def _parser(*, binding_json: bool = False) -> argparse.ArgumentParser:
+    parser_type = _BindingParser if binding_json else argparse.ArgumentParser
+    parser = parser_type(
         prog="quant-data",
         description=(
             "M4-A1 XAUUSDm market-data and M4-A2 authoritative store commands "
@@ -162,6 +170,25 @@ def _parser() -> argparse.ArgumentParser:
     verify.add_argument("--symbol", default=SUPPORTED_SYMBOL)
     verify.add_argument("--file", type=Path, default=None, help="verify one Parquet file")
     verify.add_argument("--month", default=None, help="expected YYYY-MM for --file")
+
+    for command in (status, verify):
+        # --r abbreviated --root before --report-id was added.
+        command.add_argument(
+            "--r", dest="root", type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS
+        )
+        binding = command.add_argument_group("read-only quality binding")
+        binding.add_argument(
+            "--quality",
+            action="store_true",
+            help=(
+                "check a historical report against current inputs using --timeframe "
+                "and --report-id. Strict verification succeeds only on MATCH."
+            ),
+        )
+        binding.add_argument("--report-id", help="persisted report ID for --quality")
+        binding.add_argument(
+            "--calendar", type=Path, help="current trading-calendar JSON for --quality"
+        )
 
     cleanup = sub.add_parser(
         "cleanup", help="inspect or explicitly delete unreferenced store artefacts"
@@ -618,6 +645,24 @@ def _status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _quality_binding(args: argparse.Namespace, *, strict: bool) -> int:
+    if not args.report_id:
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "--quality requires --report-id")
+    if strict and (args.file is not None or args.month is not None):
+        raise DataError(
+            DataErrorCode.INVALID_ARGUMENT, "--quality cannot be used with --file or --month"
+        )
+    paths = _store_paths(args)
+    calendar = load_calendar(args.calendar) if args.calendar is not None else None
+
+    from quant_runtime.data.quality_binding import check_quality_binding
+
+    result = check_quality_binding(paths, args.report_id, calendar=calendar)
+    ok = not strict or result["quality_binding"]["state"] == "MATCH"
+    _print_payload({"ok": ok, **result}, args.json)
+    return 0 if ok else 6
+
+
 def _resolve_verify_file(args: argparse.Namespace) -> Path:
     raw = args.file
     assert raw is not None
@@ -813,8 +858,14 @@ def _verify(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(list(sys.argv[1:] if argv is None else argv))
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = None
+    binding_json = (
+        bool(argv) and argv[0] in ("status", "verify") and "--json" in argv
+        and any(arg.partition("=")[0] in ("--quality", "--report-id", "--calendar") for arg in argv)
+    )
     try:
+        args = _parser(binding_json=binding_json).parse_args(argv)
         if args.command == "doctor":
             return _doctor(args)
         if args.command == "ranges":
@@ -823,12 +874,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _backfill(args)
         if args.command == "import":
             return _import_store(args)
-        if args.command == "status":
-            return _status(args)
+        if args.command in ("status", "verify"):
+            if args.quality:
+                return _quality_binding(args, strict=args.command == "verify")
+            if args.report_id is not None or args.calendar is not None:
+                raise DataError(
+                    DataErrorCode.INVALID_ARGUMENT, "--report-id and --calendar require --quality"
+                )
+            return _status(args) if args.command == "status" else _verify(args)
         if args.command == "quality":
             return _quality(args)
-        if args.command == "verify":
-            return _verify(args)
         if args.command == "cleanup":
             return _cleanup(args)
         if args.command == "lock":
@@ -837,7 +892,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _recover(args)
         return _update(args)
     except DataError as error:
-        if getattr(args, "json", False):
+        if binding_json or getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": error.as_dict()}, indent=2))
         else:
             print(f"quant-data: {error}", file=sys.stderr)

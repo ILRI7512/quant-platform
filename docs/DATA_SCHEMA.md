@@ -672,6 +672,73 @@ quality status. The summary flags `data_changed`, `calendar_changed`,
 `quality_engine_changed`, `quality_options_changed`, `report_schema_changed`,
 `quality_status_changed`, `findings_changed` and `quality_result_changed`.
 
+### 3.1.5 Checking a historical quality report against the Store (M4-A2-3.3)
+
+Use an explicit persisted report ID and primary timeframe. The caller chooses
+the Store root and, if applicable, the current calendar file.
+
+```powershell
+quant-data status --root $root --timeframe M1 --quality --report-id $id --calendar $calendar --json
+quant-data verify --root $root --timeframe M1 --quality --report-id $id --calendar $calendar --json
+```
+
+The same source and symbol defaults apply (`exness-mt5`, `XAUUSDm`).
+These commands take the UTC half-open range and cross-timeframe options
+from the verified report. They never choose a report by recency, follow
+paths recorded in a report, publish a report or change a manifest.
+Omit `--calendar` to declare that no current calendar is available.
+Use `quality verify` for historical integrity alone.
+
+| Result | Meaning | status exit | verify exit |
+| --- | --- | ---: | ---: |
+| `MATCH` | The captured evidence agrees with the report. | 0 | 0 |
+| `STALE` | At least one known input changed. | 0 | 6 |
+| `UNVERIFIABLE` | Evidence needed for the comparison is missing. | 0 | 6 |
+| Argument error | Invalid combination, identity mismatch or invalid explicit calendar. | 2 | 2 |
+| Report absent | A valid ID was not found. | 4 | 4 |
+| Integrity or I/O error | Duplicate or corrupt report, incomplete scan, invalid Store or unreadable reference. | 6 | 6 |
+
+`--report-id` and `--calendar` require `--quality` on these two commands.
+File verification (`--file`, `--month`) is separate. On a completed comparison
+`ok` reflects command success. Both commands return `report_id`, `report_valid`,
+`reported_quality_status`, `requested_range` and `quality_binding`, even when
+strict verification rejects a non-match. The binding includes `recorded` and
+`observed` evidence. The following excerpts omit those two objects, the ID
+and range for readability. They show the same synthetic report, first with
+its calendar and then without the file argument.
+
+```json
+{"ok":true,"report_valid":true,"reported_quality_status":"PASS","quality_binding":{"state":"MATCH","reasons":[]}}
+```
+
+```json
+{"ok":false,"report_valid":true,"reported_quality_status":"PASS","quality_binding":{"state":"UNVERIFIABLE","reasons":["calendar_evidence_missing"]}}
+```
+
+Each timeframe uses a single manifest byte snapshot for parsing and SHA-256.
+The reader validates its identity and referenced Parquet and revision files.
+Generation alone cannot identify the snapshot. Even a formatting change
+to the manifest can produce `manifest_hash_changed`. Relocating identical
+inputs to another root preserves the comparison. A concurrent commit may
+supersede a snapshot before the command returns. There is no global
+transaction across timeframes.
+
+The reader checks the effective ordered pairs, including repeated checks and
+automatic M1 selection. It reuses a snapshot for each distinct auxiliary.
+An automatic M1 appearing or disappearing can change the set of checks.
+A missing required auxiliary or a v1 cross-check without historical evidence
+prevents verification. Missing or empty primary data also prevents verification.
+The calendar comparison includes raw file SHA-256, version, verification
+status, instrument and effective dates. An absent calendar on both sides can
+match. The rule version is checked independently.
+
+Errors take precedence. Missing evidence takes precedence over known changes
+and the reasons retain both, ordered by primary, check selection, auxiliary,
+calendar and rule version. A match does not regrade the historical result,
+certify the calendar or establish quality outside the requested range.
+For example, `UNKNOWN` and `INCOMPLETE` can both match. See the
+[operator acceptance checklist](M4-A2-3-3_CALENDAR_ACCEPTANCE.md).
+
 ### 3.2 Ticks
 
 For sources that provide them, same partitioning at a finer resolution

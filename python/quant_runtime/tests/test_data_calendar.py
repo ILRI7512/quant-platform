@@ -67,6 +67,28 @@ def test_dst_changes_utc_boundaries_instead_of_fixed_offset(tmp_path: Path) -> N
     assert len(before) == len(after) == 390
 
 
+@pytest.mark.parametrize(
+    "day, local_start, local_end, first_utc, count",
+    [
+        ("2026-03-08", "02:30", "04:00", "07:30", 30),  # Gap shifts to 03:30.
+        ("2026-11-01", "01:30", "02:00", "05:30", 90),  # First 01:30, fold=0.
+    ],
+)
+def test_session_boundary_inside_dst_transition(
+    tmp_path: Path, day: str, local_start: str, local_end: str, first_utc: str, count: int
+) -> None:
+    calendar = load_calendar(write_calendar(
+        tmp_path,
+        timezone="America/New_York",
+        weekly_sessions=[{"weekday": 7, "start": local_start, "end": local_end}],
+    ))
+    starts = calendar.expected_opens(
+        "M1", utc(f"{day}T04:00:00Z"), utc(f"{day}T09:00:00Z")
+    )
+    first = utc(f"{day}T{first_utc}:00Z")
+    assert starts == tuple(first + i * 60_000 for i in range(count))
+
+
 def test_closed_holiday_has_no_expected_opens(tmp_path: Path) -> None:
     target = write_calendar(
         tmp_path,
@@ -193,6 +215,75 @@ def test_overlapping_sessions_are_rejected(tmp_path: Path) -> None:
     with pytest.raises(DataError) as excinfo:
         load_calendar(target)
     assert excinfo.value.code is DataErrorCode.CALENDAR_INVALID
+
+
+@pytest.mark.parametrize("next_open", ["03:00", "03:30"])
+def test_special_sessions_after_dst_gap_shift(tmp_path: Path, next_open: str) -> None:
+    path = write_calendar(
+        tmp_path, timezone="America/New_York",
+        holidays=[{
+            "date": "2026-03-08", "closed": False,
+            "sessions": [
+                {"start": "01:00", "end": "02:30"},
+                {"start": next_open, "end": "04:00"},
+            ],
+        }],
+    )
+    # The nonexistent close shifts to 03:30. Only the adjacent session is valid.
+    if next_open == "03:00":
+        with pytest.raises(DataError) as error:
+            load_calendar(path)
+        assert error.value.code is DataErrorCode.CALENDAR_INVALID
+    else:
+        assert load_calendar(path).holidays
+
+
+@pytest.mark.parametrize("previous_special", [False, True])
+def test_holiday_cannot_overlap_previous_overnight_session(
+    tmp_path: Path, previous_special: bool,
+) -> None:
+    overnight = {"start": "22:00", "end": "02:00"}
+    holidays = [{
+        "date": "2026-01-02", "closed": False,
+        "sessions": [{"start": "01:00", "end": "04:00"}],
+    }]
+    if previous_special:
+        holidays.append({"date": "2026-01-01", "closed": False, "sessions": [overnight]})
+    target = write_calendar(
+        tmp_path,
+        weekly_sessions=weekday_sessions() if previous_special else [{"weekday": 4, **overnight}],
+        holidays=holidays,
+    )
+    with pytest.raises(DataError) as error:
+        load_calendar(target)
+    assert error.value.code is DataErrorCode.CALENDAR_INVALID
+
+
+def test_holidays_replace_weekdays_and_allow_touching_sessions(tmp_path: Path) -> None:
+    target = write_calendar(tmp_path, holidays=[
+        {"date": "2026-01-01", "closed": False, "sessions": [
+            {"start": "22:00", "end": "02:00"}, {"start": "20:00", "end": "22:00"},
+        ]},
+        {"date": "2026-01-02", "closed": False, "sessions": [
+            {"start": "02:00", "end": "03:00"},
+        ]},
+    ])
+    calendar = load_calendar(target)
+    assert calendar.expected_opens("H1", utc("2026-01-01T21:00Z"), utc("2026-01-02T04:00Z")) == (
+        utc("2026-01-01T21:00Z"), utc("2026-01-01T22:00Z"), utc("2026-01-01T23:00Z"),
+        utc("2026-01-02T00:00Z"), utc("2026-01-02T01:00Z"), utc("2026-01-02T02:00Z"),
+    )
+
+
+def test_holiday_validation_at_date_limits(tmp_path: Path) -> None:
+    calendar = load_calendar(write_calendar(
+        tmp_path, effective_from="0001-01-01", effective_to="9999-12-31",
+        holidays=[
+            {"date": day, "closed": False, "sessions": [{"start": "10:00", "end": "11:00"}]}
+            for day in ("0001-01-01", "9999-12-31")
+        ],
+    ))
+    assert len(calendar.holidays) == 2
 
 
 def test_utc_and_market_timezone_produce_different_boundaries(tmp_path: Path) -> None:

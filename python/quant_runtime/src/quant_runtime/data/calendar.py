@@ -8,14 +8,15 @@ FX hours. The loader never downloads, repairs or silently replaces a calendar.
 Times in weekly/holiday sessions are local wall-clock times in the declared IANA
 timezone. The engine converts each session boundary to UTC using zoneinfo, so a
 DST transition changes the UTC boundary instead of being modelled as a fixed
-offset. Boundaries that fall into a DST gap are rejected; ambiguous boundaries
-use the earlier occurrence (fold=0).
+offset. A boundary in a DST gap advances in one-hour steps for up to three
+hours. Ambiguous boundaries use the earlier occurrence (fold=0).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -82,7 +83,7 @@ def _parse_date(value: object, field: str) -> date:
 def _parse_clock(value: object, field: str, *, allow_24: bool = False) -> int:
     text = _as_text(value, field)
     pattern = _CLOCK_END_RE if allow_24 else _CLOCK_RE
-    if not pattern.match(text):
+    if not pattern.fullmatch(text):
         raise _invalid(f"{field} must be HH:MM", value=text)
     if text == "24:00":
         if not allow_24:
@@ -377,6 +378,46 @@ def _validate_no_overlap(sessions: Sequence[WeeklySession]) -> None:
                     raise _invalid("weekly sessions overlap")
 
 
+def _validate_holiday_sessions(calendar: TradingCalendar, zone: ZoneInfo) -> None:
+    # An override replaces the sessions starting that day. Overnight sessions
+    # can also overlap a session starting on the preceding or following date.
+    holidays = {rule.day: rule for rule in calendar.holidays}
+    days = {day.toordinal() + offset for day in holidays for offset in (-1, 0, 1)}
+    previous_end = 0
+    previous_utc_end = None
+    for ordinal in sorted(days):
+        if not date.min.toordinal() <= ordinal <= date.max.toordinal():
+            continue
+        day = date.fromordinal(ordinal)
+        midnight = ordinal * 24 * 60
+        for start, end in sorted(calendar._sessions_for_day(day, holidays)):
+            if midnight + start < previous_end:
+                raise _invalid("holiday schedule has overlapping sessions", date=day.isoformat())
+            previous_end = midnight + end + (24 * 60 if end < start else 0)
+            # A close in a DST gap can move past the next local opening.
+            try:
+                utc_start, utc_end = _session_bounds(day, start, end, zone)
+            except (OverflowError, OSError, ValueError) as exc:
+                raise _invalid("holiday session outside supported dates", date=day.isoformat()) from exc
+            if previous_utc_end is not None and utc_start < previous_utc_end:
+                raise _invalid("holiday sessions overlap in UTC", date=day.isoformat())
+            previous_utc_end = utc_end
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise _invalid("calendar numbers must be finite")
+    return value
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise _invalid("calendar contains a duplicate JSON key")
+    return fields
+
+
 def load_calendar(path: Path) -> TradingCalendar:
     """Load and validate one calendar artifact. Never writes or downloads."""
     try:
@@ -384,8 +425,13 @@ def load_calendar(path: Path) -> TradingCalendar:
     except OSError as exc:
         raise _invalid("calendar file could not be read", path=str(path)) from exc
     try:
-        payload = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        payload = json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=_finite_float,
+            parse_float=_finite_float,
+            object_pairs_hook=_unique_fields,
+        )
+    except (ValueError, RecursionError) as exc:
         raise _invalid("calendar file is not valid UTF-8 JSON", path=str(path)) from exc
     if not isinstance(payload, Mapping):
         raise _invalid("calendar root must be an object")
@@ -402,7 +448,7 @@ def load_calendar(path: Path) -> TradingCalendar:
         "calendar",
     )
     schema_version = payload["calendar_schema_version"]
-    if schema_version != CALENDAR_SCHEMA_VERSION:
+    if type(schema_version) is not int or schema_version != CALENDAR_SCHEMA_VERSION:
         raise _invalid(
             f"unsupported calendar_schema_version {schema_version!r}",
             expected=CALENDAR_SCHEMA_VERSION,
@@ -411,9 +457,11 @@ def load_calendar(path: Path) -> TradingCalendar:
     if status not in CALENDAR_STATUSES:
         raise _invalid("unknown verification_status", value=status)
     timezone_name = _as_text(payload["timezone"], "timezone")
+    if "\\" in timezone_name:
+        raise _invalid("timezone is not an IANA zone", timezone=timezone_name)
     try:
-        ZoneInfo(timezone_name)
-    except ZoneInfoNotFoundError as exc:
+        zone = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError, OSError, RecursionError) as exc:
         raise _invalid("timezone is not an IANA zone", timezone=timezone_name) from exc
     source_name = _as_text(payload["source_name"], "source_name")
     source_reference = _as_optional_text(
@@ -520,7 +568,7 @@ def load_calendar(path: Path) -> TradingCalendar:
             raise _invalid(f"{status} calendar requires effective_from")
         if effective_to is None:
             raise _invalid(f"{status} calendar requires effective_to")
-    return TradingCalendar(
+    calendar = TradingCalendar(
         calendar_schema_version=CALENDAR_SCHEMA_VERSION,
         source_name=source_name,
         source_reference=source_reference,
@@ -537,3 +585,5 @@ def load_calendar(path: Path) -> TradingCalendar:
         file_sha256=hashlib.sha256(raw_bytes).hexdigest(),
         raw=payload,
     )
+    _validate_holiday_sessions(calendar, zone)
+    return calendar

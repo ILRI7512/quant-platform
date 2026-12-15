@@ -816,10 +816,12 @@ def _empty_report(
     return _finalize(payload, issues)
 
 
-def _resolve_cross_targets(
-    paths: StorePaths,
+def resolve_cross_pairs(
+    timeframe: str,
     requested: Sequence[str] | None,
     auto_cross: bool,
+    *,
+    m1_available: bool,
 ) -> list[tuple[str, str]]:
     """Return (target_timeframe, reference_timeframe) pairs.
 
@@ -830,11 +832,10 @@ def _resolve_cross_targets(
     """
 
     order = {name: index for index, name in enumerate(TIMEFRAME_ORDER)}
-    requested_tf = paths.timeframe
-    if requested_tf not in order:
+    if timeframe not in order:
         raise DataError(
             DataErrorCode.INVALID_ARGUMENT,
-            f"unsupported timeframe: {requested_tf}",
+            f"unsupported timeframe: {timeframe}",
         )
 
     names: list[str] = []
@@ -842,7 +843,7 @@ def _resolve_cross_targets(
         names.extend(str(name).strip().upper() for name in requested if str(name).strip())
 
     pairs: list[tuple[str, str]] = []
-    if requested_tf == "M1":
+    if timeframe == "M1":
         for name in names:
             if name not in order:
                 raise DataError(DataErrorCode.INVALID_ARGUMENT, f"unsupported timeframe: {name}")
@@ -856,22 +857,29 @@ def _resolve_cross_targets(
         for name in names:
             if name not in order:
                 raise DataError(DataErrorCode.INVALID_ARGUMENT, f"unsupported timeframe: {name}")
-            if order[name] >= order[requested_tf]:
+            if order[name] >= order[timeframe]:
                 raise DataError(
                     DataErrorCode.INVALID_ARGUMENT,
                     "cross-timeframe reference must be lower than the requested timeframe",
                 )
-            pairs.append((requested_tf, name))
-        if auto_cross and not names:
-            m1 = StorePaths(
-                root=paths.root,
-                source=paths.source,
-                symbol=paths.symbol,
-                timeframe="M1",
-            )
-            if m1.manifest_path.is_file():
-                pairs.append((requested_tf, "M1"))
+            pairs.append((timeframe, name))
+        if auto_cross and not names and m1_available:
+            pairs.append((timeframe, "M1"))
     return pairs
+
+
+def _resolve_cross_targets(
+    paths: StorePaths,
+    requested: Sequence[str] | None,
+    auto_cross: bool,
+) -> list[tuple[str, str]]:
+    m1_available = (
+        paths.timeframe != "M1"
+        and auto_cross
+        and not any(str(name).strip() for name in requested or ())
+        and replace(paths, timeframe="M1").manifest_path.is_file()
+    )
+    return resolve_cross_pairs(paths.timeframe, requested, auto_cross, m1_available=m1_available)
 
 
 def _aggregate_reference(
