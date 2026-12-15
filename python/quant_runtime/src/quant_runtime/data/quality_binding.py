@@ -393,6 +393,11 @@ def check_quality_binding(
         dataset = record["quality_report"].get("dataset") or {}
         for key in _PRIMARY:
             before, after = recorded[key], observed[key]
+            if key == "months" and dataset.get("months") is not None:
+                # Month names remain independent evidence if either file list is absent.
+                if dataset["months"] != [item["month"] for item in after]:
+                    changed.append("months_changed")
+                    continue
             if key == "store_content_hash" and before is None:
                 # Independently recorded by the dataset even if inputs are partial.
                 if dataset.get(key) not in (None, after):

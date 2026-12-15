@@ -33,17 +33,25 @@ quant-data verify --root $root --timeframe M1 --quality --report-id $id --calend
 | 自引用、非法周期和深层时区 | 读取 Store 前检查跨周期方向。处理时区异常和跨平台分隔符 |
 | 旧命令缩写与只读保护 | 保持 `--r` 的原有含义，同时拦截 CLI 已导入的写入函数和定义模块入口 |
 
+## 首次 CI 后的独立复审与修复
+
+[首版提交](https://github.com/ILRI7512/quant-platform/commit/e7d4f258daf456d70d256d8e374d7f6327040a6b)的[推送检查](https://github.com/ILRI7512/quant-platform/actions/runs/49475442925)与[PR 检查](https://github.com/ILRI7512/quant-platform/actions/runs/49475459658)均通过。独立复审未发现 P0 或 P1，复现了两项 P2 和一项 P3。
+
+- 按生效区间内的时区偏移变化日检查普通周表，套用闭市或替换时段，并检查相邻日的跨午夜会话。纽约 2026-03-08 的合成样本中，02:30 顺延至 03:30，下一段从 03:00 开始时拒绝，恰好 03:30 开始时接受。无关的相邻闭市不再影响结论。另以努克 2026-03-28 的跨日跳时样本验证前日 23:30 收盘延至生效首日 00:30 时的重叠。
+- 即使历史记录没有可选 ISO 文字，也验证非空毫秒值能否表示 UTC 时间。对照实际存在的 `coverage.requested_*`，不混用推断区间。
+- 两份文件明细缺失时，仍用历史月份序列识别增减。结果保留证据不足和已知差异。
+
 ## 本地验证
 
 以下命令使用当前分支源码。Python 从 `python/quant_runtime` 运行，`PYTHONPATH` 指向该目录下的 `src` 和 `tests`。Rust 和集成脚本从根目录运行，Web 从 `web` 运行。
 
 | 检查 | 结果 |
 | --- | --- |
-| 日历、质量、历史报告、绑定、Store schema、校验与 CLI 共九个文件 | 329 项通过 |
-| `python -m pytest tests -q -rs` | 661 项通过，10 项等待引擎端点，均来自 `test_integration.py` |
+| 日历、质量、历史报告、绑定、Store schema、校验与 CLI 共九个文件 | 349 项通过 |
+| `python -m pytest tests -q -rs` | 681 项通过，10 项等待引擎端点，均来自 `test_integration.py` |
 | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo build --workspace --all-targets` | 均成功。Windows 构建日志有链接器创建库的输出提示 |
 | `npm run typecheck`、`npm run lint`、`npm run build`、`npm test` | 均成功。离线 256 项通过，依赖测试引擎及特定配置的 28 项在集成阶段分组验证 |
-| `pwsh -NoProfile -File scripts/integration.ps1` | 退出 0，输出 `All integration stages passed`。Rust 工作区 452 项通过，真实引擎下 Python 671 项通过 |
+| `pwsh -NoProfile -File scripts/integration.ps1` | 退出 0，输出 `All integration stages passed`。Rust 工作区 452 项通过，真实引擎下 Python 691 项通过 |
 | Web 实际传输、日志淘汰、崩溃恢复和鉴权 | 开放策略 277 项通过，日志专项 2 项通过，恢复后 21 项通过，强制鉴权 24 项通过。鉴权阶段另跑 Python 集成 10 项通过。各阶段存在重叠，不累加为独立用例数 |
 
 真实 CLI 子进程使用临时合成样本验证 M1、M5、M15、H1、H4 的匹配状态与原质量。M1 缺日历时两个命令分别返回 0 和 6，仅更改 manifest 排版时也分别返回 0 和 6，历史验证依然成功。Windows 独占报告文件或目录时两个命令均返回 6 和 `store_io`。

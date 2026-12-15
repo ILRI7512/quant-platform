@@ -386,6 +386,11 @@ Rules enforced by `load_calendar`:
   falls in a spring-forward gap is shifted forward by up to three hours; an
   ambiguous fall-back time uses `fold=0`; an unrepresentable time is rejected.
   The matching, explicit UTC alternative is to declare UTC sessions.
+- For calendars with both effective dates, the loader checks the UTC
+  projection of weekly sessions around offset changes throughout the
+  validity window. It applies holiday overrides before checking those
+  intervals and includes overnight sessions from the previous date.
+  A shifted close may touch the next opening but cannot cross it.
 - A bar is expected only when it lies **fully** inside a session and is aligned to
   the timeframe, so weekend/holiday closures never manufacture expected bars.
   Expected opens are enumerated for `[start, end)` UTC; boundaries are
@@ -714,6 +719,11 @@ its calendar and then without the file argument.
 ```json
 {"ok":false,"report_valid":true,"reported_quality_status":"PASS","quality_binding":{"state":"UNVERIFIABLE","reasons":["calendar_evidence_missing"]}}
 ```
+
+The report reader checks that every non-null requested millisecond value
+can be represented as a UTC timestamp. When present, the ISO strings and
+`coverage.requested_from` and `coverage.requested_to` must agree with those
+values. Inferred coverage bounds remain distinct from the requested range.
 
 Each timeframe uses a single manifest byte snapshot for parsing and SHA-256.
 The reader validates its identity and referenced Parquet and revision files.

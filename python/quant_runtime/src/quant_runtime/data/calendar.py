@@ -378,11 +378,30 @@ def _validate_no_overlap(sessions: Sequence[WeeklySession]) -> None:
                     raise _invalid("weekly sessions overlap")
 
 
-def _validate_holiday_sessions(calendar: TradingCalendar, zone: ZoneInfo) -> None:
-    # An override replaces the sessions starting that day. Overnight sessions
-    # can also overlap a session starting on the preceding or following date.
+def _validate_effective_sessions(calendar: TradingCalendar, zone: ZoneInfo) -> None:
+    # The weekly wall-clock table was checked above. Its projection can
+    # change on offset transitions, independently of any date overrides.
     holidays = {rule.day: rule for rule in calendar.holidays}
-    days = {day.toordinal() + offset for day in holidays for offset in (-1, 0, 1)}
+    special = {day.toordinal() for day in holidays}
+    first = (calendar.effective_from or date.min).toordinal()
+    last = (calendar.effective_to or date.max).toordinal()
+    if (
+        calendar.effective_from and calendar.effective_to
+        and calendar.weekly_sessions and zone.key != "UTC"
+    ):
+        # Compare consecutive local midnights. Only expand actual sessions
+        # near changes, even for a calendar covering many years.
+        scan_from = max(date.min.toordinal(), first - 1)
+        offset = zone.utcoffset(datetime.fromordinal(scan_from))
+        for ordinal in range(scan_from, min(last + 1, date.max.toordinal())):
+            following = zone.utcoffset(datetime.fromordinal(ordinal + 1))
+            if following != offset:
+                special.add(ordinal)
+            offset = following
+
+    # Include overnight sessions starting on a neighbouring date. Use the
+    # effective schedule so a closure can replace the entire weekly entry.
+    days = {day + delta for day in special for delta in (-1, 0, 1)}
     previous_end = 0
     previous_utc_end = None
     for ordinal in sorted(days):
@@ -392,15 +411,27 @@ def _validate_holiday_sessions(calendar: TradingCalendar, zone: ZoneInfo) -> Non
         midnight = ordinal * 24 * 60
         for start, end in sorted(calendar._sessions_for_day(day, holidays)):
             if midnight + start < previous_end:
-                raise _invalid("holiday schedule has overlapping sessions", date=day.isoformat())
+                raise _invalid("overlapping calendar sessions", date=day.isoformat())
             previous_end = midnight + end + (24 * 60 if end < start else 0)
+            if ordinal > last or ordinal < first - 1:
+                continue
             # A close in a DST gap can move past the next local opening.
             try:
+                if ordinal < first:
+                    # Only the close can affect the window. A late DST gap can
+                    # delay even a same-day close past the first midnight.
+                    end_day, minutes = divmod(previous_end, 24 * 60)
+                    close = _localize(date.fromordinal(end_day), minutes, zone)
+                    if close.date().toordinal() >= first:
+                        utc_end = int(close.timestamp() * 1000)
+                        if previous_utc_end is None or utc_end > previous_utc_end:
+                            previous_utc_end = utc_end
+                    continue
                 utc_start, utc_end = _session_bounds(day, start, end, zone)
             except (OverflowError, OSError, ValueError) as exc:
-                raise _invalid("holiday session outside supported dates", date=day.isoformat()) from exc
+                raise _invalid("session outside supported dates", date=day.isoformat()) from exc
             if previous_utc_end is not None and utc_start < previous_utc_end:
-                raise _invalid("holiday sessions overlap in UTC", date=day.isoformat())
+                raise _invalid("calendar sessions overlap in UTC", date=day.isoformat())
             previous_utc_end = utc_end
 
 
@@ -585,5 +616,5 @@ def load_calendar(path: Path) -> TradingCalendar:
         file_sha256=hashlib.sha256(raw_bytes).hexdigest(),
         raw=payload,
     )
-    _validate_holiday_sessions(calendar, zone)
+    _validate_effective_sessions(calendar, zone)
     return calendar

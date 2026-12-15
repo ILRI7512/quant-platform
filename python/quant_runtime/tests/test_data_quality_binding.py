@@ -17,7 +17,7 @@ from quant_runtime.data.quality_binding import check_quality_binding, read_evide
 from quant_runtime.data.quality_reports import persist_quality_report, quality_content_hash
 from quant_runtime.data.store_manifest import build_manifest, write_manifest_atomic
 
-from store_helpers import BASE, bar, bars, paths
+from store_helpers import BASE, MONTH_MS, bar, bars, paths
 from test_data_quality import directory_snapshot, snapshot
 from test_data_quality_reports import (
     base_store,
@@ -251,6 +251,24 @@ def test_incomplete_month_evidence_does_not_imply_a_file_change(tmp_path: Path) 
     assert "sha256" not in binding["recorded"]["months"][0]
 
 
+def test_dataset_months_retain_change_without_file_details(tmp_path: Path) -> None:
+    root, _ = base_store(tmp_path, count=5)
+    store = paths(root)
+    quality = build_quality_report(store)
+    del quality["inputs"]["months"]
+    del quality["dataset"]["files"]
+    report = persist_quality_report(store, quality)
+    first = check_quality_binding(store, report["report_id"])["quality_binding"]
+    assert first["reasons"] == ["primary_evidence_missing"]
+    import_bars(root, [bar(BASE + MONTH_MS)])
+    binding = check_quality_binding(store, report["report_id"])["quality_binding"]
+    assert binding["state"] == "UNVERIFIABLE"
+    assert "primary_evidence_missing" in binding["reasons"]
+    assert "months_changed" in binding["reasons"]
+    assert binding["recorded"]["months"] is None
+    assert binding["recorded"]["files"] is None
+
+
 def test_previously_missing_store_does_not_imply_a_file_change(tmp_path: Path) -> None:
     store = paths(tmp_path / "data")
     report = persist(store.root, None, bars(5))
@@ -291,6 +309,42 @@ def test_canonical_millisecond_range_round_trips(tmp_path: Path) -> None:
     assert result["requested_range"]["from"] == "2004-01-10T13:37:04.001Z"
     assert result["requested_range"]["from_ms"] == start
     assert result["quality_binding"]["state"] == "MATCH"
+
+
+@pytest.mark.parametrize("side", ["from", "to"])
+def test_requested_ms_must_be_representable_without_iso(tmp_path: Path, side: str) -> None:
+    root, _ = base_store(tmp_path, count=5)
+    store = paths(root)
+    quality = build_quality_report(store)
+    del quality["requested"]["from"], quality["requested"]["to"]
+    del quality["coverage"]["requested_from"], quality["coverage"]["requested_to"]
+    quality["requested"][side + "_ms"] = BASE * 1_000_000
+    with pytest.raises(DataError) as error:
+        persist_quality_report(store, quality)
+    assert error.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+
+@pytest.mark.parametrize("side", ["from", "to"])
+def test_explicit_coverage_request_agrees_when_iso_omitted(tmp_path: Path, side: str) -> None:
+    root, _ = base_store(tmp_path, count=5)
+    store = paths(root)
+    quality = build_quality_report(store, requested_from=BASE, requested_to=BASE + 60_000)
+    del quality["requested"][side]
+    quality["coverage"]["requested_" + side] = "2026-01-01T00:02:00.000Z"
+    with pytest.raises(DataError) as error:
+        persist_quality_report(store, quality)
+    assert error.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+
+def test_implicit_coverage_does_not_require_an_explicit_request(tmp_path: Path) -> None:
+    root, _ = base_store(tmp_path, count=5)
+    store = paths(root)
+    quality = build_quality_report(store, requested_from=BASE)
+    del quality["requested"]["from"], quality["requested"]["to"]
+    report = persist_quality_report(store, quality)
+    result = check_quality_binding(store, report["report_id"])
+    assert result["quality_binding"]["state"] == "MATCH"
+    assert result["requested_range"]["to_ms"] is None
 
 
 @pytest.mark.parametrize("missing", ["dataset", "inputs"])

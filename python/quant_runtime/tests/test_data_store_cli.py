@@ -351,6 +351,33 @@ def test_binding_rejects_malformed_calendar(tmp_path: Path, capsys, document: st
         assert payload["error"]["code"] == "calendar_invalid"
 
 
+@pytest.mark.parametrize("command", ["status", "verify"])
+@pytest.mark.parametrize("closed_day", [None, "2026-03-09", "2026-03-10"])
+def test_binding_rejects_weekly_dst_overlap(
+    tmp_path: Path, capsys, command: str, closed_day: str | None,
+) -> None:
+    report = binding_report(tmp_path)
+    # On March 8 the missing 02:30 shifts to 03:30, so the sessions overlap
+    # from 07:00 to 07:30 UTC regardless of an unrelated closure.
+    calendar = write_calendar(
+        tmp_path,
+        timezone="America/New_York",
+        weekly_sessions=[
+            {"weekday": 7, "start": "01:00", "end": "02:30"},
+            {"weekday": 7, "start": "03:00", "end": "04:00"},
+        ],
+        holidays=[{"date": closed_day, "closed": True}] if closed_day else [],
+    )
+    code, payload = run(
+        capsys, command, *base_args(tmp_path), "--quality",
+        "--report-id", report["report_id"], "--calendar", str(calendar),
+    )
+    assert code == 2
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "calendar_invalid"
+    assert "quality_binding" not in payload
+
+
 @pytest.mark.parametrize("method", ["read_bytes", "iterdir"])
 def test_binding_requires_readable_history(tmp_path: Path, capsys, monkeypatch, method) -> None:
     report = binding_report(tmp_path)

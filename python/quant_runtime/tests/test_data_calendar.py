@@ -89,6 +89,66 @@ def test_session_boundary_inside_dst_transition(
     assert starts == tuple(first + i * 60_000 for i in range(count))
 
 
+@pytest.mark.parametrize("overnight", [False, True])
+def test_weekly_dst_overlap_without_a_holiday(tmp_path: Path, overnight: bool) -> None:
+    first = {"weekday": 6, "start": "23:00"} if overnight else {"weekday": 7, "start": "01:00"}
+    path = write_calendar(
+        tmp_path, timezone="America/New_York",
+        effective_from="2026-03-08", effective_to="2026-03-08",
+        weekly_sessions=[
+            {**first, "end": "02:30"}, {"weekday": 7, "start": "03:00", "end": "04:00"},
+        ],
+    )
+    with pytest.raises(DataError) as error:
+        load_calendar(path)
+    assert error.value.code == DataErrorCode.CALENDAR_INVALID
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_dst_gap_delays_previous_close_into_first_day(tmp_path: Path, override: bool) -> None:
+    # Nuuk skips the final local hour of Saturday, delaying the close to Sunday.
+    saturday = {"start": "22:00", "end": "23:30"}
+    weekly = [{"weekday": 7, "start": "00:00", "end": "01:00"}]
+    holidays = []
+    if override:
+        holidays.append({"date": "2026-03-28", "closed": False, "sessions": [saturday]})
+    else:
+        weekly.append({"weekday": 6, **saturday})
+    path = write_calendar(
+        tmp_path, timezone="America/Nuuk",
+        effective_from="2026-03-29", effective_to="2026-03-29",
+        weekly_sessions=weekly, holidays=holidays,
+    )
+    with pytest.raises(DataError) as error:
+        load_calendar(path)
+    assert error.value.code == DataErrorCode.CALENDAR_INVALID
+
+
+@pytest.mark.parametrize("scenario", ["closed", "replacement", "outside", "touching"])
+def test_weekly_dst_checks_respect_effective_schedule(tmp_path: Path, scenario: str) -> None:
+    overrides = {
+        "closed": {"holidays": [{"date": "2026-03-08", "closed": True}]},
+        "replacement": {"holidays": [{
+            "date": "2026-03-08", "closed": False,
+            "sessions": [{"start": "04:00", "end": "06:00"}],
+        }]},
+        "outside": {
+            "effective_from": "2026-03-09", "holidays": [{"date": "2026-03-09", "closed": True}],
+        },
+        "touching": {},
+    }
+    second = "03:30" if scenario == "touching" else "03:00"
+    calendar = load_calendar(write_calendar(
+        tmp_path, timezone="America/New_York",
+        weekly_sessions=[
+            {"weekday": 7, "start": "01:00", "end": "02:30"},
+            {"weekday": 7, "start": second, "end": "04:00"},
+        ], **overrides[scenario],
+    ))
+    opens = calendar.expected_opens("M1", utc("2026-03-08T06:00:00Z"), utc("2026-03-08T08:00:00Z"))
+    assert len(opens) == (120 if scenario == "touching" else 0)
+
+
 def test_closed_holiday_has_no_expected_opens(tmp_path: Path) -> None:
     target = write_calendar(
         tmp_path,

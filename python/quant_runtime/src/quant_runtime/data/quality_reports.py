@@ -551,23 +551,27 @@ def build_report_record(
     return record
 
 
-def _validate_requested_range(value: object) -> dict[str, Any]:
+def _validate_requested_range(value: object, *, coverage: object = None) -> dict[str, Any]:
     requested = _as_mapping(value, "requested_range")
+    summary = {} if coverage is None else _as_mapping(coverage, "quality_report.coverage")
     for field in ("from_ms", "to_ms"):
         if field not in requested:
             raise _invalid("requested_range is missing required fields", missing=[field])
     start = _optional_ms(requested.get("from_ms"), "requested_range.from_ms")
     end = _optional_ms(requested.get("to_ms"), "requested_range.to_ms")
     for key, expected in (("from", start), ("to", end)):
-        if key in requested:
-            # Format the integer exactly as the engine does. Parsing back
-            # through floating-point seconds can truncate a millisecond.
-            try:
-                canonical = iso_utc(expected) if expected is not None else None
-            except (OverflowError, OSError, ValueError) as exc:
-                raise _invalid(f"requested_range.{key}_ms is out of range") from exc
-            if requested[key] != canonical:
-                raise _invalid(f"requested_range.{key} disagrees with {key}_ms")
+        # Milliseconds must be representable even when the ISO alias is absent.
+        # Formatting directly avoids floating-point truncation on parsing.
+        try:
+            canonical = iso_utc(expected) if expected is not None else None
+        except (OverflowError, OSError, ValueError) as exc:
+            raise _invalid(f"requested_range.{key}_ms is out of range") from exc
+        if key in requested and requested[key] != canonical:
+            raise _invalid(f"requested_range.{key} disagrees with {key}_ms")
+        # Only requested_* mirrors the request. Effective bounds may be inferred.
+        alias = f"requested_{key}"
+        if alias in summary and summary[alias] != canonical:
+            raise _invalid(f"coverage.{alias} disagrees with {key}_ms")
     if start is not None and end is not None and start >= end:
         raise _invalid("requested_range.from_ms must be earlier than to_ms")
     if requested.get("boundary") not in (None, "[from,to)"):
@@ -680,7 +684,9 @@ def _validate_record(
         raise _invalid("quality report identity does not match the record")
     if quality.get("timeframe") != timeframe:
         raise _invalid("quality report timeframe does not match the record")
-    quality_requested = _validate_requested_range(quality.get("requested"))
+    quality_requested = _validate_requested_range(
+        quality.get("requested"), coverage=quality.get("coverage")
+    )
     if quality_requested.get("from_ms") != requested.get("from_ms") or (
         quality_requested.get("to_ms") != requested.get("to_ms")
     ):
