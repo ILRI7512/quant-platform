@@ -20,7 +20,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from .calendar import CALENDAR_STATUSES
 from .contract import SUPPORTED_SYMBOL, SOURCE
@@ -28,7 +28,9 @@ from .errors import DataError, DataErrorCode
 from .quality import (
     QUALITY_RULE_VERSION,
     QUALITY_STATUSES,
+    _cross_options,
     build_quality_report,
+    resolve_cross_pairs,
 )
 from .quality_time import parse_quality_utc_ms, quality_iso_utc, validate_quality_ms
 from .store import StorePaths
@@ -941,13 +943,31 @@ def _publish_record(
                 pass
 
 
+def _validate_evaluated_pairs(timeframe: str, record: Mapping[str, Any]) -> None:
+    """Reject unusable pairs at publication and replay, preserving history verification."""
+    cross = record["quality_report"].get("cross_timeframe")
+    if cross is None:
+        return
+    for check in cross["reports"]:
+        target = check["target_timeframe"]
+        reference = check["reference_timeframe"]
+        if (
+            target not in TIMEFRAME_ORDER or reference not in TIMEFRAME_ORDER
+            or TIMEFRAME_ORDER.index(target) <= TIMEFRAME_ORDER.index(reference)
+            or (timeframe != "M1" and target != timeframe)
+        ):
+            raise _invalid("invalid cross pair")
+
+
 def persist_quality_report(
     paths: StorePaths | QualityReportPaths,
     report: Mapping[str, Any],
     *,
-    cross_timeframes: Sequence[str] = (),
+    cross_timeframes: Iterable[str] = (),
     auto_cross: bool = True,
 ) -> dict[str, Any]:
+    options = _cross_options(cross_timeframes)
+    resolve_cross_pairs(paths.timeframe, options, auto_cross, m1_available=False)
     report_paths = (
         paths
         if isinstance(paths, QualityReportPaths)
@@ -955,7 +975,7 @@ def persist_quality_report(
     )
     record = build_report_record(
         report,
-        cross_timeframes=cross_timeframes,
+        cross_timeframes=options,
         auto_cross=auto_cross,
     )
     identity = (record["source"], record["symbol"], record["timeframe"])
@@ -969,6 +989,7 @@ def persist_quality_report(
                 "destination": "/".join(destination),
             },
         )
+    _validate_evaluated_pairs(paths.timeframe, record)
     return _publish_record(report_paths, record)
 
 
@@ -978,17 +999,18 @@ def generate_and_persist_quality_report(
     *,
     requested_from: int | None = None,
     requested_to: int | None = None,
-    cross_timeframes: Sequence[str] | None = None,
+    cross_timeframes: Iterable[str] | None = None,
     auto_cross: bool = True,
     rule_version: str = QUALITY_RULE_VERSION,
     now_ms: int | None = None,
 ) -> dict[str, Any]:
+    options = _cross_options(cross_timeframes)
     report = build_quality_report(
         paths,
         calendar,
         requested_from=requested_from,
         requested_to=requested_to,
-        cross_timeframes=cross_timeframes,
+        cross_timeframes=options,
         auto_cross=auto_cross,
         rule_version=rule_version,
         now_ms=now_ms,
@@ -996,7 +1018,7 @@ def generate_and_persist_quality_report(
     result = persist_quality_report(
         paths,
         report,
-        cross_timeframes=tuple(cross_timeframes or ()),
+        cross_timeframes=options,
         auto_cross=auto_cross,
     )
     return {

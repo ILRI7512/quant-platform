@@ -25,6 +25,7 @@ from quant_runtime.data.store import (
 )
 from quant_runtime.data.store_manifest import (
     Manifest,
+    StoreValueError,
     now_iso,
     read_manifest,
     read_revision_file,
@@ -394,6 +395,9 @@ def inspect_store(paths: StorePaths, *, validate_unreferenced: bool = True) -> d
                     if validate_unreferenced:
                         try:
                             read_parquet_file(base / rel)
+                        except StoreValueError:
+                            # A conversion failure previously aborted the scan.
+                            raise
                         except DataError as exc:
                             kind = "corrupt_generation"
                             detail = exc.message
@@ -416,6 +420,9 @@ def inspect_store(paths: StorePaths, *, validate_unreferenced: bool = True) -> d
                                 symbol=paths.symbol,
                                 timeframe=paths.timeframe,
                             )
+                        except StoreValueError:
+                            # A stricter read must not newly authorize cleanup.
+                            raise
                         except DataError as exc:
                             kind = "corrupt_revision"
                             detail = exc.message
@@ -574,6 +581,12 @@ def _temp_manifest_candidates(paths: StorePaths) -> list[dict[str, Any]]:
             ):
                 continue
             validate_manifest_files(paths, candidate)
+        except StoreValueError as exc:
+            # Preserve the candidate exclusions below for wrapped host errors.
+            if isinstance(exc.__cause__, (OSError, ValueError)):
+                continue
+            # Dropping a previously viable temp could promote its competitor.
+            raise
         except (OSError, json.JSONDecodeError, DataError, ValueError, TypeError):
             continue
         found.append(

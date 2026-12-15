@@ -19,7 +19,12 @@ from .calendar import (
 from .contract import SOURCE, SUPPORTED_SYMBOL
 from .errors import DataError, DataErrorCode
 from .quality import QUALITY_RULE_VERSION, _dataset_payload, resolve_cross_pairs
-from .quality_reports import _CONTENT_HASH_RE, _cross_inputs, get_quality_report
+from .quality_reports import (
+    _CONTENT_HASH_RE,
+    _cross_inputs,
+    _validate_evaluated_pairs,
+    get_quality_report,
+)
 from .store import StorePaths, validate_manifest_files
 from .store_manifest import parse_manifest_bytes
 from .timeframes import TIMEFRAME_ORDER
@@ -242,17 +247,7 @@ def _validate_cross_inputs(paths: StorePaths, record: dict[str, Any]) -> None:
         )
     except DataError as exc:
         raise DataError(DataErrorCode.QUALITY_REPORT_INVALID, "invalid cross options") from exc
-    cross = record["quality_report"].get("cross_timeframe")
-    if cross is not None:
-        for check in cross["reports"]:
-            target = check["target_timeframe"]
-            reference = check["reference_timeframe"]
-            if (
-                target not in TIMEFRAME_ORDER or reference not in TIMEFRAME_ORDER
-                or TIMEFRAME_ORDER.index(target) <= TIMEFRAME_ORDER.index(reference)
-                or (paths.timeframe != "M1" and target != paths.timeframe)
-            ):
-                raise DataError(DataErrorCode.QUALITY_REPORT_INVALID, "invalid cross pair")
+    _validate_evaluated_pairs(paths.timeframe, record)
 
 
 def _current_cross_inputs(

@@ -20,12 +20,12 @@ from pathlib import Path
 from typing import Iterator, Mapping, Sequence
 
 from quant_runtime.data.contract import (
-    SCHEMA_VERSION,
     SOURCE,
     SUPPORTED_SYMBOL,
     Bar,
     bar_content_hash,
     dataset_content_hash,
+    is_bar_schema_version,
     merge_bars,
     strict_sorted_unique,
     validate_bar,
@@ -37,10 +37,12 @@ from quant_runtime.data.store_manifest import (
     Manifest,
     MonthEntry,
     RevisionRef,
+    StoreValueError,
     build_manifest,
     month_of,
     month_path,
     now_iso,
+    parse_store_metadata,
     read_manifest,
     read_revision_file,
     revision_payload,
@@ -398,7 +400,14 @@ def read_parquet_file(
             "parquet generation metadata does not match the manifest",
             details={"expected": expected_generation, "actual": generation},
         )
-    columns = [table.column(index).to_pylist() for index in range(table.num_columns)]
+    try:
+        columns = [table.column(index).to_pylist() for index in range(table.num_columns)]
+    except (OverflowError, ValueError) as exc:
+        # Arrow's millisecond range is wider than Python datetime's range.
+        raise StoreValueError(
+            DataErrorCode.FILE_INTEGRITY, "parquet column cannot be decoded",
+            details={"path": path.name},
+        ) from exc
     names = [field.name for field in expected_schema]
     bars: list[Bar] = []
     for index in range(table.num_rows):
@@ -480,7 +489,14 @@ def read_parquet_file(
     first = bars[0].timestamp
     last = bars[-1].timestamp
     if expected_month is not None:
-        if month_of(first) != expected_month or month_of(last) != expected_month:
+        try:
+            in_month = month_of(first) == expected_month and month_of(last) == expected_month
+        except (OSError, OverflowError, ValueError) as exc:
+            raise StoreValueError(
+                DataErrorCode.FILE_INTEGRITY, "parquet timestamp has no representable UTC month",
+                details={"month": expected_month},
+            ) from exc
+        if not in_month:
             raise DataError(
                 DataErrorCode.FILE_INTEGRITY,
                 "parquet rows cross the declared monthly partition",
@@ -670,7 +686,7 @@ def validate_manifest_files(paths: StorePaths, manifest: Manifest) -> ValidatedS
 def load_validated_store(
     paths: StorePaths, *, required: bool = True
 ) -> ValidatedStore | None:
-    manifest = read_manifest(paths.dataset_dir, required=required)
+    manifest = read_manifest(paths.dataset_dir, required=required, strict=True)
     if manifest is None:
         return None
     return validate_manifest_files(paths, manifest)
@@ -781,7 +797,7 @@ def scan_orphans(paths: StorePaths) -> list[dict[str, object]]:
     base = paths.dataset_dir
     if not base.is_dir():
         return []
-    manifest = read_manifest(base, required=False)
+    manifest = read_manifest(base, required=False, strict=True)
     referenced = {entry.path for entry in manifest.months} if manifest else set()
     revision_refs = {ref.path for ref in manifest.revision_files} if manifest else set()
     orphans: list[dict[str, object]] = []
@@ -1191,8 +1207,8 @@ def _commit_import(
 def _check_staging_header(inspection: StagingInspection, paths: StorePaths) -> None:
     try:
         first_line = inspection.path.read_text(encoding="utf-8").splitlines()[0]
-        header = json.loads(first_line)
-    except (OSError, IndexError, json.JSONDecodeError) as exc:
+        header = parse_store_metadata(first_line)
+    except (OSError, IndexError, ValueError, RecursionError) as exc:
         raise DataError(
             DataErrorCode.STAGING_INCOMPLETE, "staging header is not readable"
         ) from exc
@@ -1207,7 +1223,7 @@ def _check_staging_header(inspection: StagingInspection, paths: StorePaths) -> N
             DataErrorCode.INVALID_ARGUMENT,
             "staging header dataset does not match the requested dataset",
         )
-    if header.get("schema_version") != SCHEMA_VERSION:
+    if not is_bar_schema_version(header.get("schema_version")):
         raise DataError(
             DataErrorCode.SCHEMA_MISMATCH, "unsupported staging schema_version"
         )
@@ -1287,7 +1303,7 @@ def import_staging_file(
 
 
 def dataset_status(paths: StorePaths) -> dict[str, object]:
-    manifest = read_manifest(paths.dataset_dir, required=False)
+    manifest = read_manifest(paths.dataset_dir, required=False, strict=True)
     base: dict[str, object] = {
         "dataset": {
             "source": paths.source,
@@ -1354,7 +1370,7 @@ def dataset_status(paths: StorePaths) -> dict[str, object]:
 
 
 def verify_dataset(paths: StorePaths) -> dict[str, object]:
-    manifest = read_manifest(paths.dataset_dir, required=True)
+    manifest = read_manifest(paths.dataset_dir, required=True, strict=True)
     assert manifest is not None
     validated = validate_manifest_files(paths, manifest)
     return {

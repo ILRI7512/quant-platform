@@ -13,7 +13,13 @@ from quant_runtime.data import quality, quality_binding
 from quant_runtime.data.calendar import load_calendar
 from quant_runtime.data.errors import DataError, DataErrorCode
 from quant_runtime.data.quality_binding import check_quality_binding
-from quant_runtime.data.quality_reports import compute_report_fingerprint, persist_quality_report
+from quant_runtime.data.quality_reports import (
+    QualityReportPaths,
+    build_report_record,
+    compute_report_fingerprint,
+    persist_quality_report,
+    verify_quality_reports,
+)
 from quant_runtime.data.store import StorePaths
 
 from calendar_helpers import write_calendar
@@ -179,6 +185,19 @@ def test_broken_auto_m1_is_an_error(tmp_path: Path) -> None:
     assert error.value.exit_code == 6
 
 
+def _legacy_pair_record(store, report, requested):
+    # Old writers could publish unusable options. Materialize their v1 record
+    # without asking today's writer to accept the same request.
+    report["engine_version"] = "a2-3.1.2"
+    report["calendar"].pop("covers_effective_range", None)
+    record = build_report_record(report, cross_timeframes=requested)
+    path = QualityReportPaths.from_store(store).report_path(record["report_id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    assert verify_quality_reports(store.root, report_id=record["report_id"])["ok"]
+    return record
+
+
 @pytest.mark.parametrize("bad_option", [True, False])
 def test_invalid_report_timeframe_precedes_store_reads(
     tmp_path: Path, bad_option: bool, monkeypatch: pytest.MonkeyPatch
@@ -190,7 +209,7 @@ def test_invalid_report_timeframe_precedes_store_reads(
         check = report["cross_timeframe"]["reports"][0]
         check["target_timeframe"] = check["auxiliary_input"]["timeframe"] = "../M5"
     requested = ["../M5" if bad_option else "M5"]
-    result = persist_quality_report(store, report, cross_timeframes=requested)
+    result = _legacy_pair_record(store, report, requested)
     monkeypatch.setattr(quality_binding, "read_evidence", lambda _: pytest.fail("unexpected read"))
     with pytest.raises(DataError) as error:
         check_quality_binding(store, result["report_id"])
@@ -200,9 +219,7 @@ def test_invalid_report_timeframe_precedes_store_reads(
 def test_self_reference_rejected_before_store_reads(tmp_path: Path, monkeypatch) -> None:
     root, _ = base_store(tmp_path, count=5)
     store = paths(root)
-    result = persist_quality_report(
-        store, quality.build_quality_report(store), cross_timeframes=["M1"],
-    )
+    result = _legacy_pair_record(store, quality.build_quality_report(store), ["M1"])
     monkeypatch.setattr(quality_binding, "read_evidence", lambda _: pytest.fail("unexpected read"))
     with pytest.raises(DataError) as error:
         check_quality_binding(store, result["report_id"])

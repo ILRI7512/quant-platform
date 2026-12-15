@@ -19,6 +19,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from quant_runtime.data.contract import (
     Bar,
+    BarEncodingError,
     Revision,
     bar_content_hex,
     bar_from_json_dict,
@@ -679,9 +680,10 @@ def read_manifest_bytes(dataset_dir: Path, *, required: bool = False) -> bytes |
         raise _invalid("manifest.json is not readable JSON", path="manifest.json") from exc
 
 
-def parse_manifest_bytes(raw: bytes) -> Manifest:
+def _decode_manifest(raw: bytes, *, strict: bool) -> Manifest:
     try:
-        payload = json.loads(raw.decode("utf-8"))
+        text = raw.decode("utf-8")
+        payload = parse_store_metadata(text) if strict else json.loads(text)
     except (ValueError, RecursionError) as exc:
         raise _invalid("manifest.json is not readable JSON", path="manifest.json") from exc
     if not isinstance(payload, Mapping):
@@ -689,9 +691,25 @@ def parse_manifest_bytes(raw: bytes) -> Manifest:
     return Manifest.from_dict(payload)
 
 
-def read_manifest(dataset_dir: Path, *, required: bool = False) -> Manifest | None:
+def parse_manifest_bytes(raw: bytes) -> Manifest:
+    """Validate the exact snapshot used for quality and integrity checks."""
+    manifest = _decode_manifest(raw, strict=True)
+    if not manifest.months and manifest.revision_files:
+        raise _invalid("empty Store cannot have revisions")
+    return manifest
+
+
+def read_manifest(
+    dataset_dir: Path, *, required: bool = False, strict: bool = False
+) -> Manifest | None:
     raw = read_manifest_bytes(dataset_dir, required=required)
-    return None if raw is None else parse_manifest_bytes(raw)
+    if raw is None:
+        return None
+    if strict:
+        return parse_manifest_bytes(raw)
+    # Preserve the original import and maintenance decisions. Treating an
+    # existing manifest as corrupt here can make a temporary one promotable.
+    return _decode_manifest(raw, strict=False)
 
 
 def write_manifest_atomic(dataset_dir: Path, manifest: Manifest) -> Path:
@@ -825,6 +843,10 @@ def parse_store_metadata(text: str) -> Any:
     return json.loads(text, object_pairs_hook=unique_object, parse_constant=invalid_constant)
 
 
+class StoreValueError(DataError):
+    """A formerly coerced or unencodable value must not enable maintenance."""
+
+
 def _validate_revision_fields(entry: Mapping[str, Any]) -> None:
     changed = entry["changed_fields"]
     if not isinstance(changed, list) or not changed or any(
@@ -894,6 +916,10 @@ def read_revision_file(
         raise DataError(
             DataErrorCode.FILE_INTEGRITY, "unsupported revision_schema_version"
         )
+    if type(payload["revision_schema_version"]) is not int:
+        raise StoreValueError(
+            DataErrorCode.FILE_INTEGRITY, "revision_schema_version must be an integer"
+        )
     if payload["source"] != source or payload["symbol"] != symbol or payload["timeframe"] != timeframe:
         raise DataError(
             DataErrorCode.FILE_INTEGRITY, "revision dataset identity does not match manifest"
@@ -919,10 +945,18 @@ def read_revision_file(
         try:
             old_bar = bar_from_json_dict(entry["old_bar"])
             new_bar = bar_from_json_dict(entry["new_bar"])
+        except BarEncodingError as exc:
+            raise StoreValueError(
+                DataErrorCode.FILE_INTEGRITY, f"invalid revision bar: {exc.message}"
+            ) from exc
         except (DataError, TypeError, ValueError, KeyError) as exc:
             raise DataError(
                 DataErrorCode.FILE_INTEGRITY, "revision entry contains an invalid bar"
             ) from exc
+        if old_bar.synthetic or new_bar.synthetic:
+            raise StoreValueError(
+                DataErrorCode.FILE_INTEGRITY, "authoritative revisions reject synthetic bars"
+            )
         old_hash = _as_content_hash(entry["old_logical_hash"], "old_logical_hash")
         new_hash = _as_content_hash(entry["new_logical_hash"], "new_logical_hash")
         if bar_content_hex(old_bar) != old_hash or bar_content_hex(new_bar) != new_hash:

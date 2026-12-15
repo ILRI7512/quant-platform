@@ -31,6 +31,7 @@ from quant_runtime.data.quality import (
     QUALITY_RULE_VERSION,
     QUALITY_STATUSES,
     build_quality_report,
+    resolve_cross_pairs,
 )
 from quant_runtime.data.quality_reports import (
     compare_quality_reports,
@@ -252,7 +253,7 @@ def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
         "--cross-timeframe",
         dest="cross_timeframes",
         action="append",
-        choices=TIMEFRAME_ORDER,
+        metavar="{" + ",".join(TIMEFRAME_ORDER) + "}",
         default=[],
         help="explicit cross-timeframe check; repeatable",
     )
@@ -751,6 +752,13 @@ def _optional_utc(text: str | None) -> int | None:
 
 
 def _quality_report(args: argparse.Namespace) -> int:
+    # Preserve CLI spelling while routing value errors through the JSON handler.
+    for name in args.cross_timeframes:
+        if name not in TIMEFRAME_ORDER:
+            raise DataError(DataErrorCode.INVALID_ARGUMENT, f"unsupported timeframe: {name}")
+    resolve_cross_pairs(
+        args.timeframe, args.cross_timeframes, not args.no_auto_cross, m1_available=False,
+    )
     start = _optional_utc(args.from_text)
     end = _optional_utc(args.to_text)
     calendar = (

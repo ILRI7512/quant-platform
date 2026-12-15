@@ -24,11 +24,13 @@ from quant_runtime.data.contract import (
     Bar,
     bar_from_json_dict,
     dataset_content_hash,
+    is_bar_schema_version,
     iso_utc,
     parse_utc_ms,
     strict_sorted_unique,
 )
 from quant_runtime.data.errors import DataError, DataErrorCode
+from quant_runtime.data.store_manifest import parse_store_metadata
 
 WRITER = "quant-runtime/0.1.0 (M4-A1 staging)"
 
@@ -215,20 +217,31 @@ class StagingInspection:
     reason: str | None
 
 
+def _json_object(line: str) -> dict[str, object]:
+    """Every staging line must decode to an object, including the envelope."""
+    payload = parse_store_metadata(line)
+    if not isinstance(payload, dict):
+        raise ValueError("staging line must be a JSON object")
+    return payload
+
+
 def inspect_staging(path: Path) -> StagingInspection:
     """Reads and verifies a staging file without trusting its footer."""
     if not path.is_file():
         raise DataError(DataErrorCode.STAGING_INCOMPLETE, f"staging file is missing: {path}")
-    lines = path.read_text(encoding="utf-8").splitlines()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise DataError(DataErrorCode.STAGING_INCOMPLETE, "staging file is not UTF-8") from exc
     if not lines:
         return StagingInspection(path, False, (), None, None, "empty file")
     try:
-        header = json.loads(lines[0])
-    except json.JSONDecodeError as exc:
+        header = _json_object(lines[0])
+    except (ValueError, RecursionError) as exc:
         raise DataError(DataErrorCode.STAGING_INCOMPLETE, "staging header is not JSON") from exc
     if header.get("type") != "header":
         raise DataError(DataErrorCode.STAGING_INCOMPLETE, "staging first line is not a header")
-    if header.get("schema_version") != SCHEMA_VERSION:
+    if not is_bar_schema_version(header.get("schema_version")):
         raise DataError(
             DataErrorCode.SCHEMA_MISMATCH,
             f"staging schema_version {header.get('schema_version')!r} is not {SCHEMA_VERSION}",
@@ -236,15 +249,19 @@ def inspect_staging(path: Path) -> StagingInspection:
     if len(lines) < 2:
         return StagingInspection(path, False, (), None, header.get("bars"), "no footer")
     try:
-        footer = json.loads(lines[-1])
-    except json.JSONDecodeError:
+        footer = _json_object(lines[-1])
+    except (ValueError, RecursionError):
         return StagingInspection(path, False, (), None, header.get("bars"), "footer is not JSON")
     bars: list[Bar] = []
-    try:
-        for line in lines[1:-1]:
-            bars.append(bar_from_json_dict(json.loads(line)))
-    except (json.JSONDecodeError, DataError) as exc:
-        return StagingInspection(path, False, (), None, header.get("bars"), str(exc))
+    for line in lines[1:-1]:
+        try:
+            row = _json_object(line)
+        except (ValueError, RecursionError) as exc:
+            return StagingInspection(path, False, (), None, header.get("bars"), str(exc))
+        try:
+            bars.append(bar_from_json_dict(row))
+        except DataError as exc:
+            return StagingInspection(path, False, (), None, header.get("bars"), str(exc))
     content_hash = dataset_content_hash(bars)
     if footer.get("type") != "complete":
         return StagingInspection(
@@ -301,9 +318,9 @@ class StagingSelection:
 
 def _header_requested_to(path: Path) -> int | None:
     try:
-        header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+        header = _json_object(path.read_text(encoding="utf-8").splitlines()[0])
         return parse_utc_ms(str(header["requested_to"]))
-    except (OSError, IndexError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+    except (OSError, IndexError, ValueError, TypeError, KeyError, RecursionError):
         return None
 
 
