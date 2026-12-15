@@ -257,8 +257,13 @@ def _check_market_links(reports: Path) -> None:
         if not _is_link_or_reparse(info):
             continue
         try:
-            # A dangling link may become live when the report tree is created.
-            destination = node.resolve(strict=False)
+            # A missing target can become live during mkdir. On NTFS even its
+            # spelling may change when an 8.3 alias acquires a long name.
+            destination = node.resolve(strict=True)
+        except FileNotFoundError as exc:
+            raise DataError(
+                DataErrorCode.INVALID_ARGUMENT, "market link has no existing target"
+            ) from exc
         except (OSError, RuntimeError) as exc:
             raise DataError(
                 DataErrorCode.STORE_IO, "market link could not be resolved"
@@ -283,6 +288,18 @@ class QualityReportPaths:
         _safe_component(self.source, "source")
         _safe_component(self.symbol, "symbol")
         _safe_component(self.timeframe, "timeframe")
+        if os.name == "nt":
+            # A first writer must not reserve a case alias of a Store identity.
+            for actual, names in (
+                (self.source, (SOURCE,)),
+                (self.symbol, (SUPPORTED_SYMBOL,)),
+                (self.timeframe, TIMEFRAME_ORDER),
+            ):
+                if any(actual != name and Path(actual) == Path(name) for name in names):
+                    raise DataError(
+                        DataErrorCode.INVALID_ARGUMENT,
+                        "quality-report directory must match the Store identity spelling",
+                    )
 
     @classmethod
     def from_store(cls, paths: StorePaths) -> "QualityReportPaths":
@@ -1108,6 +1125,8 @@ def _scan_reports(
         try:
             record = load_quality_report(path, expected_id=path.stem)
         except DataError as exc:
+            if exc.code == DataErrorCode.STORE_IO:
+                raise _history_scan_error(base, path) from exc
             invalid.append(
                 {"path": _relative(path, base), "code": exc.code.value, "message": exc.message}
             )
@@ -1502,6 +1521,10 @@ def compare_quality_reports(
             item["timeframe"] in previous and item != previous[item["timeframe"]]
             for item in target_aux
         )
+    elif checks["changed"] and (not base["generation"] or not target["generation"]):
+        # A missing or invalid primary (None) or empty one (0) skips all checks.
+        # That report supplies no evidence about auxiliary availability.
+        auxiliary_changed = None
     else:
         # With identical options, M1 availability itself affects auto-cross.
         auxiliary_changed = base_aux != target_aux

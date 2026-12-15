@@ -489,14 +489,17 @@ The resolved data root anchors both publication and history lookup. The
 redirected report root is rejected even if it points back into the data root.
 The reverse direction is also checked. A link at `market`, its supported
 source, symbol or any of its five timeframe directories must not point into
-the report tree or to an ancestor of it. A separate external market directory
-is allowed. These checks cover Store identity directories without traversing
-the contents of the market datasets.
+the report tree or to an ancestor of it. Existing links must resolve before
+any directory is created. This also rejects dangling NTFS short names that
+might otherwise bind to a new report directory. A separate, reachable external
+market directory is allowed. These checks cover Store identity directories
+without traversing the contents of the market datasets.
 Publication checks each existing component, rechecks after directory creation
 and before linking, and rejects aliases such as a Windows drive specifier,
 reserved device, trailing dot or space, or an existing name with different
-case. An invalid path argument exits 2. The directory must be under operator
-control during publication. Path checks alone cannot prevent a privileged
+case. On Windows the first publication also enforces the spelling of supported
+Store identities. An invalid path argument exits 2. The operator must control
+the directory during publication. Path checks alone cannot prevent a privileged
 process from swapping directories during a system call.
 
 Report schema version 1 contains at least:
@@ -619,9 +622,9 @@ and fingerprint and exits 6 on failure. `show` returns 4 for a missing report
 and 6 for an invalid one.
 
 A missing report root at the start of a scan means empty history. If that
-path is a regular file, or a directory or file cannot be inspected during a
-scan, history commands return `store_io` and exit 6. They cannot certify a
-partial scan or report a hidden ID as missing. A publisher removing its own
+path is a regular file, or a directory or report file cannot be inspected or
+read during a scan, history commands return `store_io` and exit 6. They cannot
+certify a partial scan or report a hidden ID as missing. A publisher removing its own
 temporary file during the scan is expected and does not invalidate the scan.
 
 `compare` is only meaningful when both records describe the same store
@@ -645,9 +648,12 @@ Further reasons for `NOT_COMPARABLE` protect against incomplete evidence.
 The summary includes `effective_cross_checks_changed`, `auxiliary_data_changed`
 and `findings_total_changed`. When options differ, auxiliary data changes are
 assessed only for shared timeframes. With unchanged options, a change in
-automatic M1 availability counts as a data change. A revision to an auxiliary
-dataset can change the report ID and `data_changed` even when the aggregate
-and all findings are unchanged.
+automatic M1 availability counts as a data change when both primary datasets
+were evaluated. If the checks differ because a missing, invalid or empty
+primary dataset prevented evaluation, `auxiliary_data_changed` is null.
+A known change to the primary dataset still sets `data_changed` to true.
+A revision to an auxiliary dataset can change the report ID and `data_changed`
+even when the aggregate and all findings are unchanged.
 
 For comparable reports, the command compares findings as a multiset, counting
 added, resolved and persistent findings. New OHLC, volume and spread findings

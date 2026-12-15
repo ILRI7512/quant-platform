@@ -198,6 +198,32 @@ def test_dangling_market_link_cannot_become_report_root(tmp_path: Path) -> None:
     assert not reports.exists()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows short directory names")
+def test_dangling_market_link_cannot_bind_to_new_short_name(tmp_path: Path) -> None:
+    import ctypes
+
+    root, items = base_store(tmp_path, count=5)
+    reports = root / "quality-reports"
+    reports.mkdir()
+    buffer = ctypes.create_unicode_buffer(32768)
+    if not ctypes.windll.kernel32.GetShortPathNameW(str(reports), buffer, len(buffer)):
+        raise ctypes.WinError()
+    alias = Path(buffer.value).name
+    if alias.casefold() == reports.name.casefold():
+        pytest.skip("8.3 names disabled on this volume")
+    sibling = paths(root, "M5").dataset_dir
+    _link_directory(sibling, root / alias)
+    reports.rmdir()
+    assert not sibling.exists()
+    primary = paths(root).dataset_dir
+    before = tree_sha(primary), set(sibling.parent.iterdir())
+    with pytest.raises(DataError) as raised:
+        persist(root, verified_calendar(tmp_path), items)
+    assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+    assert not reports.exists() and not sibling.exists()
+    assert (tree_sha(primary), set(sibling.parent.iterdir())) == before
+
+
 def test_market_link_to_independent_storage_is_allowed(tmp_path: Path) -> None:
     root = tmp_path / "data"
     root.mkdir()
@@ -268,6 +294,19 @@ def test_windows_rejects_ambiguous_report_component(tmp_path: Path, component: s
     with pytest.raises(DataError) as raised:
         QualityReportPaths(tmp_path, source=component)
     assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows path aliases")
+@pytest.mark.parametrize("identity", [{"source": "EXNESS-MT5"}, {"symbol": "xauusdm"}])
+def test_windows_case_alias_cannot_claim_first_report_directory(
+    tmp_path: Path, identity: dict[str, str]
+) -> None:
+    root, items = base_store(tmp_path, count=5)
+    with pytest.raises(DataError) as raised:
+        generate_and_persist_quality_report(StorePaths(root, **identity))
+    assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+    assert not (root / "quality-reports").exists()
+    assert persist(root, verified_calendar(tmp_path), items)["written"]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows path aliases")
@@ -562,6 +601,34 @@ def test_incomplete_history_scan_fails_closed(
         result = json.loads(capsys.readouterr().out)
         assert not result["ok"]
         assert result["error"]["code"] == "store_io"
+
+
+@pytest.mark.parametrize("command", ["list", "verify"])
+def test_history_scan_fails_when_report_cannot_be_read(
+    tmp_path: Path,
+    command: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from quant_runtime.data.cli import main
+
+    root = tmp_path / "data"
+    generate_and_persist_quality_report(paths(root))
+    denied = Path(generate_and_persist_quality_report(paths(root, "M5"))["path"])
+    original = Path.read_bytes
+
+    def restricted(path: Path) -> bytes:
+        if path == denied:
+            raise PermissionError("cannot read report")
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", restricted)
+    assert main(["quality", command, "--root", str(root), "--json"]) == 6
+    result = json.loads(capsys.readouterr().out)
+    assert not result["ok"]
+    assert result["error"]["code"] == "store_io"
+    relative_path = denied.relative_to(root / "quality-reports").as_posix()
+    assert result["error"]["details"]["path"] == relative_path
 
 
 def test_history_allows_disappearing_publish_temp(
@@ -937,6 +1004,7 @@ def test_auto_cross_tracks_actual_checks_and_auxiliary_revisions(tmp_path: Path)
     assert changed["findings"] is None
     assert changed["change_summary"]["quality_result_changed"] is None
     assert changed["change_summary"]["quality_options_changed"] is False
+    assert changed["change_summary"]["auxiliary_data_changed"] is True
     assert changed["change_summary"]["data_changed"] is True
     assert changed["dimensions"]["effective_cross_checks"]["target"] == [
         {"target_timeframe": "M5", "reference_timeframe": "M1"}
@@ -977,6 +1045,37 @@ def test_explicit_cross_tracks_missing_and_available_target(tmp_path: Path) -> N
     assert result["dimensions"]["auxiliary_inputs"]["base"][0]["generation"] is None
     assert result["dimensions"]["auxiliary_inputs"]["target"][0]["timeframe"] == "M5"
     assert result["change_summary"]["data_changed"] is True
+
+
+@pytest.mark.parametrize("state", ["missing", "failed", "empty"])
+def test_skipped_cross_cannot_establish_auxiliary_change(tmp_path: Path, state: str) -> None:
+    from quant_runtime.data.store_manifest import build_manifest, write_manifest_atomic
+
+    root, items = base_store(tmp_path, count=5)
+    calendar = verified_calendar(tmp_path)
+    import_bars(root, bars(1, timeframe="M5"), timeframe="M5")
+    checked = persist(root, calendar, items, cross_timeframes=["M5"])
+    primary = paths(root)
+    if state == "missing":
+        primary.manifest_path.unlink()
+    elif state == "failed":
+        primary.manifest_path.write_bytes(b"{broken")
+    else:
+        empty = build_manifest(
+            source=primary.source, symbol=primary.symbol, timeframe=primary.timeframe,
+            months=(), revision_files=(), manifest_revision=2,
+            created_at=iso_utc(BASE), last_command="test", writer={},
+        )
+        write_manifest_atomic(primary.dataset_dir, empty)
+    skipped = persist(root, calendar, items, cross_timeframes=["M5"])
+    assert skipped["quality_report"]["checks"]["store_integrity"] == state
+    for a, b in [(checked, skipped), (skipped, checked)]:
+        result = compare_quality_reports(root, a["report_id"], b["report_id"])
+        assert result["reasons"] == ["effective_cross_checks_changed"]
+        summary = result["change_summary"]
+        assert summary["auxiliary_data_changed"] is None
+        assert summary["data_changed"] is True
+        assert summary["quality_result_changed"] is None
 
 
 def test_changed_options_do_not_hide_a_shared_auxiliary_revision(tmp_path: Path) -> None:
