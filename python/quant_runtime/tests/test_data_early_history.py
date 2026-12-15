@@ -534,6 +534,21 @@ def test_inconsistent_revision_fields_are_rejected(tmp_path: Path, name: str, va
     _assert_revision_rejected(tmp_path)
 
 
+@pytest.mark.parametrize(("alias", "name", "value"), [
+    ("previous", "schema_version", True), ("new", "synthetic", 0),
+])
+def test_revision_bar_copies_preserve_json_types(
+    tmp_path: Path, alias: str, name: str, value: Any,
+) -> None:
+    with _edited_revision(tmp_path) as revision:
+        data = json.loads(revision.read_bytes())
+        copy = data["entries"][0][alias]
+        assert copy[name] == value and type(copy[name]) is not type(value)
+        copy[name] = value
+        revision.write_bytes(json.dumps(data).encode())
+    _assert_revision_rejected(tmp_path)
+
+
 def test_revision_compatibility_fields_remain_optional(tmp_path: Path) -> None:
     with _edited_revision(tmp_path) as revision:
         data = json.loads(revision.read_bytes())

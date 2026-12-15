@@ -228,8 +228,9 @@ def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
     early.add_argument("--root", required=True, help="explicit Store root")
     early.add_argument("--source", choices=[SOURCE], default=SOURCE)
     early.add_argument("--symbol", choices=[SUPPORTED_SYMBOL], default=SUPPORTED_SYMBOL)
-    early.add_argument("--from", dest="from_text", help="annotate opens from UTC start (whole ms)")
-    early.add_argument("--to", dest="to_text", help="annotate opens before UTC end (whole ms)")
+    bound_format = "YYYY-MM-DDTHH:MM:SS[.sss] with Z or ±HH:MM, whole milliseconds"
+    early.add_argument("--from", dest="from_text", help=f"inclusive start, {bound_format}")
+    early.add_argument("--to", dest="to_text", help=f"exclusive end, {bound_format}")
     early.add_argument("--json", action="store_true", help="emit JSON including syntax errors")
 
     quality_report = quality_sub.add_parser(
@@ -857,15 +858,19 @@ def _early_history_bound(text: str | None) -> int | None:
     """Require exact millisecond bounds for the half-open diagnostic window."""
     if text is None:
         return None
-    # Check the original fraction before fromisoformat drops digits past microseconds.
-    if re.search(r"[.,][0-9]{3}0*[1-9]", text):
-        raise DataError(DataErrorCode.INVALID_ARGUMENT, "bound must use whole milliseconds")
+    # fromisoformat accepts excess precision and normalizes out-of-range
+    # offset minutes. Validate the original text before either can happen.
+    text = text.strip()
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:[.,][0-9]{1,3}0*)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+        text,
+    ):
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "invalid UTC millisecond bound")
     try:
-        parsed = datetime.fromisoformat(text.strip())
+        parsed = datetime.fromisoformat(text)
     except ValueError:
         raise DataError(DataErrorCode.INVALID_ARGUMENT, "invalid UTC bound") from None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise DataError(DataErrorCode.INVALID_ARGUMENT, "bound requires an explicit UTC offset")
     elapsed = parsed - datetime(1970, 1, 1, tzinfo=UTC)
     return elapsed // timedelta(milliseconds=1)
 

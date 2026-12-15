@@ -39,6 +39,10 @@ def command(root: Path) -> list[str]:
     ["--all-timeframes", "--from", "2004-06-01T00:00:00.000001Z"],
     ["--all-timeframes", "--to", "2004-06-01T08:00:00,0001+08:00"],
     ["--all-timeframes", "--to", "2004-06-01T00:00:00.000000001Z"],
+    ["--all-timeframes", "--from", "2004-06-01T00:00:00.001+00:00:00.001"],
+    ["--all-timeframes", "--to", "2004-06-01T00:00:00-00:00:00.001"],
+    ["--all-timeframes", "--from", "2004-06-01T03:05:00+02:65"],
+    ["--all-timeframes", "--to", "2004-06-01T00:00:00-00:60"],
     ["--all-timeframes", "--from", iso_utc(BASE), "--to", iso_utc(BASE)],
 ])
 def test_diagnostic_requires_explicit_selection_and_valid_options(
@@ -113,6 +117,8 @@ def test_diagnostic_is_read_only_and_distinct_from_quality(
     ("00:00:00.000Z", "00:00:00.001Z", 0, 1, True),
     ("00:00:00.001Z", "00:00:01.000Z", 1, 1000, False),
     ("08:00:00.001+08:00", "08:00:01.000+08:00", 1, 1000, False),
+    ("05:45:00.001+05:45", "05:45:01+05:45", 1, 1000, False),
+    ("00:00:00.000-00:00", "00:00:00.001Z", 0, 1, True),
     ("00:00:00.001000000Z", "00:00:01.000000Z", 1, 1000, False),
 ])
 def test_diagnostic_preserves_millisecond_bounds(

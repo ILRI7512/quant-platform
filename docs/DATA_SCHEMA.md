@@ -499,8 +499,10 @@ and H4. Obtain permission for that scope first. It never publishes a report,
 calls MT5, acquires a write lock or changes the Store. It has no `--persist`,
 `--calendar` or single-timeframe option. Optional UTC bounds only annotate
 whether a sampled open falls in `[from,to)`. They do not restrict file access
-or move the sample away from the earliest bars. Each bound requires an
-explicit UTC offset. This command converts the offset-aware time to epoch
+or move the sample away from the earliest bars. Use `YYYY-MM-DDTHH:MM:SS`,
+an optional decimal fraction (point or comma), then `Z` or `±HH:MM`.
+Offsets require hours 00–23 and minutes 00–59, with no seconds.
+This command converts the offset-aware time to epoch
 milliseconds using integer arithmetic. A nonzero fraction below one
 millisecond exits 2 before the Store is read. Trailing zeros are allowed.
 
@@ -510,7 +512,10 @@ must agree even when the file digest and the two bar hashes are valid.
 Revision JSON must have unique keys at every nesting level. The
 `changed_fields` array must contain nonblank field names. Compatibility
 copies of the timestamp, field list, hashes, bars and ingest times may be
-absent. If present, they must agree with the required entry fields.
+absent. If present, they must agree with the required entry fields,
+including the JSON types inside each bar. Object key order is immaterial.
+This checks the supplied field list and its copy. It does not recompute
+the list of differences between the bars.
 
 For each timeframe, search the first 20 observations for consecutive windows
 of five bars whose open times are exactly 86,400,000 milliseconds apart.

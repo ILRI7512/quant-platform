@@ -844,9 +844,18 @@ def _validate_revision_fields(entry: Mapping[str, Any]) -> None:
         "previous_ingest_time": entry["old_bar"]["ingest_time"],
         "new_ingest_time": entry["new_bar"]["ingest_time"],
     }
-    for name, expected in aliases.items():
-        if name in entry and (type(entry[name]) is not type(expected) or entry[name] != expected):
-            raise DataError(DataErrorCode.FILE_INTEGRITY, "inconsistent revision fields")
+    # Compare JSON representations so true and 1 cannot pass as equal even
+    # inside a nested Bar. Object member order carries no meaning.
+    copies = {name: entry[name] for name in aliases if name in entry}
+    expected = {name: aliases[name] for name in copies}
+    try:
+        consistent = json.dumps(copies, sort_keys=True, allow_nan=False) == json.dumps(
+            expected, sort_keys=True, allow_nan=False
+        )
+    except (ValueError, RecursionError):
+        consistent = False
+    if not consistent:
+        raise DataError(DataErrorCode.FILE_INTEGRITY, "inconsistent revision fields")
 
 
 def read_revision_file(
