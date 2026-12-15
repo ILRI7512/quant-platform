@@ -456,9 +456,14 @@ D-46 保持 mitigated；D-52、D-53、D-54、D-55、D-56 原状保留。
 | D-64 | 比较以“完整 finding 对象的 canonical hash”为身份，没有稳定 finding id。同一 `code` 下仅 message 措辞改变会被计为 resolved+added，而不是 changed；这是可解释的精确比较，但不是语义比较 | S3 | P3 | open | 质量规则引入稳定 finding id 时 | 为 finding 增加稳定 id/版本，再按 id 比较并单独报告 message 变化；在此之前报告必须把 added/resolved 解释为对象级差异 |
 | D-65 | `report_hash` 只证明内容自洽和未被意外修改；没有签名或密钥，能写该目录的人可以重算 hash。它不提供对抗性篡改证明 | S3 | P3 | open | 需要审计可信度时 | 引入外部签名/只追加日志或受控目录权限；在此之前不得把 hash 当作对抗内部写者的证明 |
 | D-66 | 报告目录位于 `data/` 下，但不在 Store manifest、`cleanup` 或备份一致性检查内；备份/恢复工具若只处理 `market/` 会漏掉审计报告 | S3 | P3 | open | 备份/运维文档 | 在备份与恢复文档中显式包含 `quality-reports`，并区分“权威数据恢复”和“审计历史恢复” |
+| D-67 | 硬链接发布后仅尽力同步目录。若系统不支持打开目录或目录 `fsync` 失败，`written=true` 仍表示报告已发布，断电后目录项可能丢失 | S3 | P2 | open | 审计存储 | 需要断电持久性时，为各支持平台定义并验证目录同步策略，区分已发布和已持久化两种结果 |
+| D-68 | v1 的内容哈希包含绝对路径 `dataset_dir`，输入指纹保留 `cross_timeframes` 的顺序和重复项。迁移数据目录或调整选项顺序可能改变 `report_id` | S4 | P3 | open | 报告指纹版本升级 | 明确跨目录复现和跨周期检查顺序的语义，升级时保留 v1 报告的读取与校验能力 |
 
-验证证据：`tests/test_data_quality_reports.py`（24）。全量 Python
+首次交付的验证证据见 `tests/test_data_quality_reports.py`（24）。全量 Python
 432 passed / 10 skipped（2026-12-13，Python 3.13.5、pyarrow 26.0.1、
 tzdata 2025.3）；Rust/Web/CI 结果以交付报告为准。只读性由测试执行前后
 Parquet/manifest/revision/calendar SHA 与目录快照断言；报告写入失败、硬链接
 竞态、fsync 失败、临时文件残留和 hash 篡改均有覆盖。
+
+2026-12-15 审查补充 D-67 和 D-68。专项测试已增至 40 项，包含双进程发布、
+目录同步失败和损坏报告的诊断。复测结果见[交付报告](M4-A2-3-2_DELIVERY_REPORT.md)。

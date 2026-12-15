@@ -5,10 +5,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import multiprocessing
 import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -18,7 +20,12 @@ import quant_runtime.data.quality_reports as reports_module
 from quant_runtime.data.calendar import load_calendar, unavailable_calendar
 from quant_runtime.data.contract import iso_utc
 from quant_runtime.data.errors import DataError, DataErrorCode
-from quant_runtime.data.quality import STATUS_INCOMPLETE, STATUS_PASS, STATUS_UNKNOWN
+from quant_runtime.data.quality import (
+    STATUS_INCOMPLETE,
+    STATUS_PASS,
+    STATUS_UNKNOWN,
+    build_quality_report,
+)
 from quant_runtime.data.quality_reports import (
     REPORT_FIELDS,
     REPORT_SCHEMA_VERSION,
@@ -36,7 +43,7 @@ from quant_runtime.data.store import import_staging_file
 from quant_runtime.data.timeframes import timeframe_ms
 
 from calendar_helpers import write_calendar
-from store_helpers import BASE, bars, paths, stage
+from store_helpers import BASE, bar, bars, paths, stage
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -58,6 +65,8 @@ def persist(
     now_ms: int = BASE + 10**8,
     rule_version: str = "a2-3.1.0",
     timeframe: str = "M1",
+    auto_cross: bool = True,
+    cross_timeframes: Sequence[str] = (),
 ):
     return generate_and_persist_quality_report(
         paths(root, timeframe),
@@ -70,6 +79,8 @@ def persist(
         ),
         rule_version=rule_version,
         now_ms=now_ms,
+        auto_cross=auto_cross,
+        cross_timeframes=cross_timeframes,
     )
 
 
@@ -253,11 +264,66 @@ def test_corrupt_and_duplicate_reports_are_reported(tmp_path: Path) -> None:
     shutil.copyfile(path, duplicate)
     listing = list_quality_reports(root)
     assert listing["ok"] is False
-    assert any(
-        item["code"] == "duplicate_report_id" for item in listing["invalid_reports"]
-    )
+    assert listing["total"] == 0
+    assert [item["code"] for item in listing["invalid_reports"]] == [
+        "duplicate_report_id",
+        "duplicate_report_id",
+    ]
     with pytest.raises(DataError):
         get_quality_report(root, result["report_id"])
+
+
+@pytest.mark.parametrize(
+    "filters", [{"source": "other"}, {"symbol": "OTHER"}, {"timeframe": "M5"}]
+)
+def test_misplaced_report_is_invalid(tmp_path: Path, filters: dict[str, str]) -> None:
+    root, items = base_store(tmp_path)
+    result = persist(root, verified_calendar(tmp_path), items)
+    report_id = result["report_id"]
+    moved = QualityReportPaths(root=root, **filters).report_path(report_id)
+    moved.parent.mkdir(parents=True)
+    Path(result["path"]).rename(moved)
+
+    listing = list_quality_reports(root, **filters)
+    assert listing["total"] == 0
+    assert listing["invalid_reports"][0]["code"] == "quality_report_invalid"
+    for identifier in (None, report_id):
+        check = verify_quality_reports(root, report_id=identifier, **filters)
+        assert check["checked"] == 1
+        assert check["valid"] == []
+        assert check["invalid"][0]["code"] == "quality_report_invalid"
+    with pytest.raises(DataError) as raised:
+        get_quality_report(root, report_id)
+    assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+    with pytest.raises(DataError) as raised:
+        compare_quality_reports(root, report_id, report_id, **filters)
+    assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+
+def test_report_lookup_ignores_links_outside_root(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path)
+    result = persist(root, verified_calendar(tmp_path), items)
+    path = Path(result["path"])
+    outside = tmp_path / "outside"
+    if sys.platform == "win32":
+        # Junctions can be traversed by rglob without symlink privileges.
+        import _winapi
+
+        path.parent.rename(outside)
+        _winapi.CreateJunction(str(outside), str(path.parent))
+    else:
+        path.rename(outside)
+        path.symlink_to(outside)
+
+    assert list_quality_reports(root)["total"] == 0
+    with pytest.raises(DataError) as raised:
+        get_quality_report(root, result["report_id"])
+    assert raised.value.code is DataErrorCode.QUALITY_REPORT_NOT_FOUND
+    check = verify_quality_reports(root, report_id=result["report_id"])
+    assert check["invalid"][0]["code"] == "quality_report_not_found"
+    with pytest.raises(DataError) as raised:
+        QualityReportPaths(root).report_path(result["report_id"])
+    assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
 
 
 def test_missing_report_and_orphan_temp_files(tmp_path: Path) -> None:
@@ -314,6 +380,39 @@ def test_fsync_failure_does_not_publish_and_keeps_old_report(
     assert sha256_file(Path(first["path"])) == old_sha
     monkeypatch.setattr(reports_module.os, "fsync", original_fsync)
     assert load_quality_report(Path(first["path"]))["report_id"] == first["report_id"]
+
+
+def test_directory_fsync_failure_keeps_published_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, items = base_store(tmp_path)
+    directory = QualityReportPaths(root).dataset_dir
+    real_open, real_fsync = os.open, os.fsync
+    directory_fd = None
+    failed = False
+
+    def open_for_sync(path: Path, *args: Any, **kwargs: Any) -> int:
+        nonlocal directory_fd
+        if path == directory:
+            # Windows cannot open a directory via os.open. Supply a closable fd.
+            directory_fd = real_open(os.devnull, os.O_RDONLY)
+            return directory_fd
+        return real_open(path, *args, **kwargs)
+
+    def fail_directory_sync(fd: int) -> None:
+        nonlocal failed
+        if fd == directory_fd:
+            failed = True
+            raise OSError("directory fsync unsupported")
+        real_fsync(fd)
+
+    monkeypatch.setattr(reports_module.os, "open", open_for_sync)
+    monkeypatch.setattr(reports_module.os, "fsync", fail_directory_sync)
+    result = persist(root, verified_calendar(tmp_path), items)
+    assert failed
+    assert result["written"] is True
+    assert load_quality_report(Path(result["path"])) == result["record"]
+    assert not list(directory.glob("*.tmp"))
 
 
 def test_list_filters_sorting_and_pagination(tmp_path: Path) -> None:
@@ -407,6 +506,7 @@ def test_compare_same_report_and_data_change(tmp_path: Path) -> None:
 
     same = compare_quality_reports(root, base["report_id"], base["report_id"])
     assert same["status"] == "COMPARABLE"
+    assert same["change_summary"]["quality_options_changed"] is False
     assert same["quality_status_change"]["changed"] is False
     assert same["findings"]["counts"]["added"] == 0
     assert same["findings"]["counts"]["resolved"] == 0
@@ -420,6 +520,45 @@ def test_compare_same_report_and_data_change(tmp_path: Path) -> None:
     assert changed["quality_status_change"]["from"] == STATUS_INCOMPLETE
     assert changed["quality_status_change"]["to"] == STATUS_PASS
     assert changed["findings"]["counts"]["resolved"] > 0
+
+
+@pytest.mark.parametrize(
+    ("auto_cross", "cross_timeframes", "expected_status"),
+    [(False, ["M5"], STATUS_INCOMPLETE), (True, [], STATUS_PASS)],
+)
+def test_compare_different_quality_options_is_not_comparable(
+    tmp_path: Path, auto_cross: bool, cross_timeframes: list[str], expected_status: str
+) -> None:
+    root, items = base_store(tmp_path, count=5)
+    import_bars(root, [bar(BASE, timeframe="M5", close=2100.0)], timeframe="M5")
+    calendar = verified_calendar(tmp_path)
+
+    base = persist(root, calendar, items, auto_cross=False)
+    target = persist(
+        root, calendar, items, auto_cross=auto_cross, cross_timeframes=cross_timeframes
+    )
+    assert base["record"]["quality_status"] == STATUS_PASS
+    assert target["record"]["quality_status"] == expected_status
+
+    result = compare_quality_reports(root, base["report_id"], target["report_id"])
+    assert result["status"] == "NOT_COMPARABLE"
+    assert result["comparable"] is False
+    assert result["reasons"] == ["quality_options_changed"]
+    assert result["base"]["quality_options"] == {"auto_cross": False, "cross_timeframes": []}
+    assert result["target"]["quality_options"] == {
+        "auto_cross": auto_cross,
+        "cross_timeframes": cross_timeframes,
+    }
+    assert result["dimensions"]["quality_options"] == {
+        "base": result["base"]["quality_options"],
+        "target": result["target"]["quality_options"],
+        "changed": True,
+    }
+    assert result["change_summary"]["quality_options_changed"] is True
+    assert result["change_summary"]["data_changed"] is False
+    assert result["findings"] is None
+    assert result["change_summary"]["findings_changed"] is None
+    assert result["change_summary"]["quality_result_changed"] is None
 
 
 def test_compare_calendar_and_engine_changes(tmp_path: Path) -> None:
@@ -531,6 +670,48 @@ def test_concurrent_publish_race_is_idempotent(
     assert len(list((root / "quality-reports").rglob("*.json"))) == 1
 
 
+def _synchronize_publishers(barrier: Any) -> None:
+    """Make both workers finish their temp files before either can publish."""
+    real_link = os.link
+
+    def synchronized_link(source: Path, target: Path) -> None:
+        barrier.wait(timeout=30)
+        real_link(source, target)
+
+    reports_module.os.link = synchronized_link
+
+
+def _publish_in_worker(root: Path, report: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return persist_quality_report(paths(root), report)
+    except DataError as exc:
+        # DataError cannot round-trip through the process pool's pickle protocol.
+        raise RuntimeError(str(exc)) from exc
+
+
+def test_two_processes_publish_one_report(tmp_path: Path) -> None:
+    root, _ = base_store(tmp_path)
+    store = paths(root)
+    report = build_quality_report(store, verified_calendar(tmp_path), now_ms=BASE + 10**8)
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=2,
+        mp_context=context,
+        initializer=_synchronize_publishers,
+        initargs=(context.Barrier(2),),
+    ) as pool:
+        futures = [pool.submit(_publish_in_worker, root, report) for _ in range(2)]
+        results = [future.result() for future in futures]
+
+    assert sorted((r["written"], r["idempotent"]) for r in results) == [
+        (False, True),
+        (True, False),
+    ]
+    target = Path(results[0]["path"])
+    assert results[0]["record"] == results[1]["record"] == load_quality_report(target)
+    assert list(target.parent.iterdir()) == [target]
+
+
 def test_temp_creation_failure_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -547,13 +728,83 @@ def test_temp_creation_failure_is_reported(
     assert not list((root / "quality-reports").rglob("*.json"))
 
 
-def test_verify_all_marks_invalid_reports(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e9999"])
+def test_nonfinite_number_invalidates_only_its_report(tmp_path: Path, token: str) -> None:
+    root, items = base_store(tmp_path)
+    calendar = verified_calendar(tmp_path)
+    good = persist(root, calendar, items)
+    bad = persist(root, calendar, items, requested_to=items[60].timestamp)
+    path = Path(bad["path"])
+    bad["record"]["quality_report"]["counts"]["errors"] = "bad-number"
+    path.write_text(
+        json.dumps(bad["record"]).replace('"bad-number"', token), encoding="utf-8"
+    )
+
+    with pytest.raises(DataError) as raised:
+        load_quality_report(path)
+    assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+    assert raised.value.details["path"] == path.name
+    with pytest.raises(DataError) as raised:
+        get_quality_report(root, bad["report_id"])
+    assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+    listing = list_quality_reports(root)
+    assert listing["ok"] is False
+    assert [entry["report_id"] for entry in listing["reports"]] == [good["report_id"]]
+    assert listing["invalid_reports"][0]["code"] == "quality_report_invalid"
+    verification = verify_quality_reports(root)
+    assert verification["checked"] == 2
+    assert [entry["report_id"] for entry in verification["valid"]] == [good["report_id"]]
+    assert verification["invalid"] == listing["invalid_reports"]
+
+
+def test_cli_verify_nonfinite_report_returns_structured_error(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path)
+    bad = persist(root, verified_calendar(tmp_path), items)
+    bad["record"]["quality_report"]["counts"]["errors"] = float("nan")
+    Path(bad["path"]).write_text(json.dumps(bad["record"]), encoding="utf-8")
+
+    common = [sys.executable, "-m", "quant_runtime.data.cli"]
+    verified = subprocess.run(
+        common + ["quality", "verify", "--root", str(root), "--json"],
+        cwd=SRC.parent,
+        env={**os.environ, "PYTHONPATH": str(SRC)},
+        capture_output=True,
+        text=True,
+    )
+    assert verified.returncode == 6, verified.stderr
+    payload = json.loads(verified.stdout)
+    assert payload["ok"] is False
+    assert payload["invalid"][0]["code"] == "quality_report_invalid"
+    assert "Traceback" not in verified.stderr
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("report_id", "BAD"), ("created_at", "0001-01-01T00:00:00+14:00")],
+)
+def test_corrupt_metadata_is_a_report_error(tmp_path: Path, field: str, value: str) -> None:
+    root, items = base_store(tmp_path)
+    result = persist(root, verified_calendar(tmp_path), items)
+    result["record"][field] = value
+    Path(result["path"]).write_text(json.dumps(result["record"]), encoding="utf-8")
+
+    with pytest.raises(DataError) as raised:
+        get_quality_report(root, result["report_id"])
+    assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+    with pytest.raises(DataError) as raised:
+        get_quality_report(root, "BAD")
+    assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+
+
+@pytest.mark.parametrize(
+    "content", ["{broken", "[" * 10000 + "]" * 10000], ids=["malformed", "too-deep"]
+)
+def test_verify_all_marks_invalid_reports(tmp_path: Path, content: str) -> None:
     root, items = base_store(tmp_path)
     result = persist(root, verified_calendar(tmp_path), items)
     path = Path(result["path"])
-    path.write_text("{broken", encoding="utf-8")
+    path.write_text(content, encoding="utf-8")
     verification = verify_quality_reports(root)
     assert verification["ok"] is False
     assert verification["checked"] == 1

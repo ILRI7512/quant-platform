@@ -1,6 +1,6 @@
 M4-A2-3.2 READY FOR REVIEW
 
-PR CI: PASSED on validation head b8f43ef; final docs-only commit reruns CI
+PR CI passed on `b8f43ef`. The local review fixes below require a new CI run.
 
 # M4-A2-3.2 质量报告持久化与历史追踪交付报告
 
@@ -10,6 +10,36 @@ PR CI: PASSED on validation head b8f43ef; final docs-only commit reruns CI
 代码提交：`103998c991d2ecfb6de4f70d9e7214f35b15327a`
 Pull Request：#17（OPEN，未合并）
 基线：`74a9e11fe810193873b681227319010959027838`
+
+## 2026-12-15 审查修复
+
+本次在 `20b673a` 上复现并修复了两项 P1。第 1–17 节中的原始提交、测试计数和
+CI 记录保留为首次交付证据。以下变更尚无远端 CI 结果。
+
+- 比较时逐项核对 `fingerprint.input.quality_options`。变更 `auto_cross` 或
+  `cross_timeframes` 会返回 `NOT_COMPARABLE` 和原因 `quality_options_changed`。
+  两侧摘要和 `dimensions.quality_options` 展示选项，`change_summary` 标明变化。
+  两份报告保留各自的状态，`findings`、`findings_changed` 和
+  `quality_result_changed` 为 `null`。
+- 解析时拒绝 `NaN`、正负无穷和浮点数溢出。过深的 JSON、文件内非法 ID 和
+  无法表示的时间戳也按 `quality_report_invalid` 处理。批量扫描继续校验其他报告。
+- 按 ID 读取和扫描共用路径检查，忽略指向报告根目录外的链接。来源、品种或周期
+  与目录不符的报告标为无效。同 ID 的两个完整副本仍同时标记为重复。
+- 补充真实双进程竞争发布和目录 `fsync` 失败测试。保留 v1 指纹和发布语义，
+  断电持久性与报告 ID 可移植性限制见 [D-67、D-68](TECHNICAL_DEBT.md)。
+- 在 Windows 上复现了首次并发创建目录时的路径误判。若解析结果与根目录
+  不匹配，重新解析一次，并对同一根目录执行包含关系检查。真实 NTFS 目录
+  联接指向根外时，写入路径仍被拒绝。
+
+本地验证使用 Windows 和 Python 3.13.5。质量报告专项共 40 项通过，较原版新增
+16 项。未启动引擎时，Python 全量 448 项通过，10 项集成测试跳过。另用两组
+独立进程对新目录进行 500 和 1,500 轮竞争发布，每轮均有一次写入和一次幂等
+采纳，合计 2,000 份 JSON，无临时文件残留。
+
+`pwsh -NoProfile -File scripts/integration.ps1` 退出码为 0。连接真实本地引擎后，
+Python 458 项全部通过。Rust 工作区测试、Web 传输、日志淘汰、进程崩溃恢复和
+鉴权阶段均通过。CLI 实测同目录混有非有限数值报告时，`list` 返回 0 并标记
+无效报告，`show` 读取该报告和 `verify` 批量校验均返回 6。
 
 ## 1. 摘要
 
@@ -124,14 +154,15 @@ MT5 下载、自动修复、自动删除报告、质量规则重设计。所有�
 3. 写入 canonical JSON、`fsync` 文件。
 4. 回读临时文件并做完整记录校验。
 5. 使用 `os.link(temp, target)` 原子发布；目标已存在则不会覆盖。
-6. 删除临时文件；目录 `fsync` 失败被忽略（文件级持久化已完成）。
+6. 尝试同步目录，最后清理临时文件。目录 `fsync` 失败不影响 `written=true`，
+   断电后目录项可能丢失。
 
 若目标已存在，`_adopt_existing`（`:608`）要求已存在记录的指纹与内容哈希都一致，
 否则报冲突。因此并发发布只有一个赢家，其他进程只会幂等采纳或明确失败。
 
-失败注入测试覆盖：`mkstemp` 失败、写入/fsync 失败、`os.link` 失败、回读校验失败、
-进程在发布前中断。所有场景均不留下目标文件或临时文件，已有报告保持可读；错误以
-`STORE_IO` 返回，不影响 Store。
+对 `mkstemp`、文件 `fsync` 和 `os.link` 注入失败时，命令返回 `STORE_IO`，
+测试确认不留新目标文件或临时文件，已有报告保持可读。进程被强制中断时，
+临时文件可能残留，`list` 和 `verify` 会将其列在 `orphaned_temp_files` 中。
 
 ## 7. 历史查询与校验
 
@@ -240,7 +271,8 @@ PYTHONPATH="src;tests" python -m pytest -q
 ```
 
 A2-3.1 基线为 408 passed / 10 skipped；本轮新增 24，A2-2/A2-3.1 无回归。
-10 个 skip 为既有无 MT5/终端环境用例，与本轮无关。
+10 个 skip 来自 `tests/test_integration.py`，需要设置 `QUANT_GRPC_ENDPOINT`
+并启动本地引擎。
 
 ## 12. 本地工程门禁
 

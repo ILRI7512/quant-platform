@@ -489,7 +489,7 @@ Report schema version 1 contains at least:
 | Field | Meaning |
 | --- | --- |
 | `report_schema_version` | Version of this report envelope (currently 1) |
-| `report_id` | 64-hex SHA-256 of the canonical input fingerprint |
+| `report_id` | 64 lowercase hex digits of SHA-256 over the complete canonical `fingerprint` |
 | `created_at` | UTC creation time, ISO 8601 |
 | `source`, `symbol`, `timeframe` | Store identity the report evaluated |
 | `requested_range` | Requested `[from_ms, to_ms)`, with the boundary recorded |
@@ -499,7 +499,7 @@ Report schema version 1 contains at least:
 | `quality_status` | One of `PASS`, `PASS_WITH_WARNINGS`, `INCOMPLETE`, `INVALID`, `UNKNOWN` |
 | `findings` | The engine's issues, copied verbatim |
 | `quality_report` | The complete read-only A2-3.1 report payload |
-| `fingerprint` | Structured input fingerprint |
+| `fingerprint` | `fingerprint_schema_version`, `input` and `quality_content_hash` |
 | `report_hash` | SHA-256 over the record without `report_hash` |
 
 A production example is intentionally not included: the quality status depends
@@ -508,20 +508,23 @@ status semantics.
 
 #### Fingerprint and idempotency
 
-The report id is content-addressed, never timestamp-only. The **input
-fingerprint** includes:
+The **input fingerprint** records the inputs used to evaluate the dataset.
 
-- `report_schema_version`, `quality_engine_version`, and the quality options
-  (`cross_timeframes`, `auto_cross`);
-- `source`, `symbol`, `timeframe`;
-- `generation`, `manifest_hash`, `store_content_hash`;
-- requested `from_ms`/`to_ms`;
-- calendar version, status and file SHA-256.
+- `input_schema_version`, `report_schema_version` and `quality_engine_version`
+- Quality options (`cross_timeframes`, `auto_cross`)
+- `store`, `source`, `symbol` and `timeframe`
+- `generation`, `manifest_hash` and `store_content_hash`
+- Requested `from_ms` and `to_ms`
+- Calendar version, status and file SHA-256
 
 The **quality content hash** is the SHA-256 of the canonical engine report with
-`generated_at` removed. `report_id` is the SHA-256 of the canonical input
-fingerprint; the two are stored separately so a repeated evaluation with a new
-timestamp still maps to the same id.
+`generated_at` removed. To reproduce `report_id`, hash the entire `fingerprint`
+object, including its schema version, `input` and `quality_content_hash`. Use
+UTF-8 JSON with sorted keys, ASCII escapes and no formatting whitespace.
+Only changing the evaluation timestamp leaves the id unchanged. In version 1,
+the content hash includes `dataset.dataset_dir` when present, and the input
+preserves the order and repetitions of `cross_timeframes`. Relocating the store
+or reordering those options can therefore change the id.
 
 Rules:
 
@@ -534,7 +537,9 @@ Rules:
 4. A report is published with a temporary file, `fsync`, a read-back
    validation, then an atomic no-overwrite hard link. A crash or failed write
    leaves any existing report intact and leaves at most a temporary file that
-   the next list/verify reports as `orphaned_temp_files`.
+   the next list/verify reports as `orphaned_temp_files`. Directory `fsync` is
+   best effort. `written=true` confirms publication but cannot guarantee that
+   the directory entry will survive a power loss.
 
 This is deliberately fail-safe rather than automatic cleanup: A2-3.2 does not
 delete reports, including corrupt ones.
@@ -557,20 +562,29 @@ quant-data quality compare --base <id> --target <id> [--json]
 `--persist` it writes the immutable report and prints `written`, `idempotent`,
 `report_id` and `quality_report`. `list` filters requested-range overlap using
 half-open intervals; `created-from`/`created-to` filter creation time.
-`verify` recomputes the record hash and fingerprint and checks every referenced
-report; a failure exits 6. `show` verifies one report and returns 4 when it is
-missing.
+History commands ignore links that resolve outside the report root. The
+`source`, `symbol` and `timeframe` in a record must match its path. A misplaced
+report or a non-finite JSON number makes that report invalid. Both `list` and
+`verify` continue scanning other reports. `verify` recomputes the record hash
+and fingerprint and exits 6 on failure. `show` returns 4 for a missing report
+and 6 for an invalid one.
 
 `compare` is only meaningful when both records describe the same store
-identity, requested range, report schema and engine version. If those differ,
-the result is `NOT_COMPARABLE` with explicit reasons, and `findings` /
-`quality_result_changed` are `null`; the command never presents a version or
-range change as quality improvement. For comparable reports it reports the
-`generation`, `manifest_hash`, `store_content_hash`, calendar, engine and
-schema dimensions, then added/resolved/persistent findings as a multiset. It
-separately flags `data_changed`, `calendar_changed`,
-`quality_engine_changed`, `report_schema_changed`, `quality_status_changed`
-and `quality_result_changed`.
+identity, requested range, report schema, engine version and quality options.
+It compares `fingerprint.input.quality_options` exactly, including `auto_cross`
+and the ordered `cross_timeframes` list. A difference adds the reason
+`quality_options_changed`. The summaries and `dimensions.quality_options` show
+the recorded options for both reports. Any incompatibility returns
+`NOT_COMPARABLE` with `findings`, `change_summary.findings_changed` and
+`change_summary.quality_result_changed` set to `null`. The recorded statuses
+alone cannot establish an improvement or regression.
+
+For comparable reports, the command compares findings as a multiset, counting
+added, resolved and persistent findings. The dimensions include `generation`,
+`manifest_hash`, `store_content_hash`, calendar, engine, options, schema and
+quality status. The summary flags `data_changed`, `calendar_changed`,
+`quality_engine_changed`, `quality_options_changed`, `report_schema_changed`,
+`quality_status_changed`, `findings_changed` and `quality_result_changed`.
 
 ### 3.2 Ticks
 

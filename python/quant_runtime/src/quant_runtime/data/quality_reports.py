@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -148,9 +149,10 @@ def _time_ms(value: object, field: str) -> int:
         raise _invalid(f"{field} must be an ISO 8601 UTC timestamp")
     try:
         parsed = parse_utc_ms(value)
-    except DataError as exc:
+        canonical = iso_utc(parsed)
+    except (DataError, ValueError, OverflowError, OSError) as exc:
         raise _invalid(f"{field} is not an ISO 8601 UTC timestamp") from exc
-    if iso_utc(parsed) != value:
+    if canonical != value:
         raise _invalid(f"{field} is not a canonical millisecond UTC timestamp")
     return parsed
 
@@ -192,7 +194,11 @@ def _resolve_child(base: Path, *parts: str) -> Path:
     resolved_base = base.resolve()
     candidate = resolved_base.joinpath(*parts)
     resolved = candidate.resolve()
-    if resolved != resolved_base and resolved_base not in resolved.parents:
+    if os.name == "nt" and not resolved.is_relative_to(resolved_base):
+        # A concurrent mkdir can leave the extended path prefix on a missing
+        # child only. Resolve again against the same root, never strip a prefix.
+        resolved = candidate.resolve()
+    if not resolved.is_relative_to(resolved_base):
         raise DataError(
             DataErrorCode.INVALID_ARGUMENT,
             "quality-report path escapes the quality-report root",
@@ -429,7 +435,7 @@ def _validate_record(
         raise _invalid("unsupported report_schema_version")
     if record.get("store") != STORE_NAME:
         raise _invalid("unexpected store identity")
-    record_id = _report_id(record.get("report_id"))
+    record_id = _as_sha(record.get("report_id"), "report_id")
     if expected_id is not None and record_id != expected_id:
         raise _invalid("report_id does not match the report filename")
 
@@ -548,6 +554,14 @@ def _validate_record(
     return dict(record)
 
 
+def _finite_float(token: str) -> float:
+    # Reject both nonstandard JSON constants and exponents that overflow float.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite number in quality report")
+    return value
+
+
 def load_quality_report(path: Path, *, expected_id: str | None = None) -> dict[str, Any]:
     try:
         size = path.stat().st_size
@@ -564,11 +578,14 @@ def load_quality_report(path: Path, *, expected_id: str | None = None) -> dict[s
             details={"path": path.name},
         ) from exc
     try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise _invalid("quality report is not valid UTF-8 JSON", path=path.name) from exc
-    try:
+        payload = json.loads(
+            raw.decode("utf-8"), parse_constant=_finite_float, parse_float=_finite_float
+        )
         return _validate_record(payload, expected_id=expected_id)
+    except RecursionError as exc:
+        raise _invalid("quality report is nested too deeply", path=path.name) from exc
+    except ValueError as exc:
+        raise _invalid("quality report is not valid UTF-8 JSON", path=path.name) from exc
     except DataError as exc:
         if exc.code == DataErrorCode.QUALITY_REPORT_INVALID:
             details = dict(exc.details)
@@ -788,6 +805,7 @@ def _summary(record: Mapping[str, Any], path: Path | None, base: Path) -> dict[s
         "calendar_version": record["calendar_version"],
         "calendar_status": record["calendar_status"],
         "quality_engine_version": record["quality_engine_version"],
+        "quality_options": record["fingerprint"]["input"]["quality_options"],
         "quality_status": record["quality_status"],
         "counts": record["counts"],
         "path": _relative(path, base) if path is not None else None,
@@ -796,6 +814,46 @@ def _summary(record: Mapping[str, Any], path: Path | None, base: Path) -> dict[s
 
 def _report_root(root: Path) -> Path:
     return (root / REPORTS_DIRNAME).resolve()
+
+
+def _matching_report_paths(
+    base: Path,
+    pattern: str,
+    *,
+    source: str | None,
+    symbol: str | None,
+    timeframe: str | None,
+) -> list[Path]:
+    if not base.is_dir():
+        return []
+    found: list[Path] = []
+    for path in base.rglob(pattern):
+        parts = path.relative_to(base).parts
+        if len(parts) != 4 or path.name.startswith("."):
+            continue
+        if source is not None and parts[0] != source:
+            continue
+        if symbol is not None and parts[1] != symbol:
+            continue
+        if timeframe is not None and parts[2] != timeframe:
+            continue
+        try:
+            if base in path.resolve(strict=True).parents and path.is_file():
+                found.append(path)
+        except (OSError, RuntimeError):
+            # Broken links and symlink loops are not report candidates.
+            continue
+    return found
+
+
+def _validate_report_location(base: Path, path: Path, record: Mapping[str, Any]) -> None:
+    identity = (record["source"], record["symbol"], record["timeframe"])
+    if identity != path.parent.relative_to(base).parts:
+        raise _invalid(
+            "quality report identity does not match its directory",
+            path=_relative(path, base),
+            report_id=record["report_id"],
+        )
 
 
 def _scan_reports(
@@ -815,61 +873,42 @@ def _scan_reports(
         for path in base.rglob(needle):
             if path.is_file():
                 orphans.append(_relative(path, base))
-    candidates: list[tuple[Path, tuple[str, ...]]] = []
-    for path in base.rglob("*.json"):
-        if path.name.startswith(".") or not path.is_file():
-            continue
-        try:
-            relative = path.relative_to(base)
-        except ValueError:
-            continue
-        if len(relative.parts) != 4:
-            continue
-        parts = relative.parts
-        if source is not None and parts[0] != source:
-            continue
-        if symbol is not None and parts[1] != symbol:
-            continue
-        if timeframe is not None and parts[2] != timeframe:
-            continue
-        try:
-            if base not in path.resolve().parents:
-                continue
-        except OSError:
-            continue
-        candidates.append((path, parts))
-    seen: dict[str, list[Path]] = {}
-    for path, _parts in candidates:
+    loaded: list[tuple[Path, dict[str, Any]]] = []
+    seen: Counter[str] = Counter()
+    for path in _matching_report_paths(
+        base, "*.json", source=source, symbol=symbol, timeframe=timeframe
+    ):
         try:
             record = load_quality_report(path, expected_id=path.stem)
         except DataError as exc:
             invalid.append(
+                {"path": _relative(path, base), "code": exc.code.value, "message": exc.message}
+            )
+            continue
+        seen[record["report_id"]] += 1
+        loaded.append((path, record))
+
+    # Check duplicates first so a misplaced copy still invalidates both files.
+    for path, record in loaded:
+        report_id = record["report_id"]
+        if seen[report_id] > 1:
+            invalid.append(
                 {
                     "path": _relative(path, base),
-                    "code": exc.code.value,
-                    "message": exc.message,
+                    "code": "duplicate_report_id",
+                    "message": "the same report_id exists in more than one file",
+                    "report_id": report_id,
                 }
             )
             continue
-        seen.setdefault(record["report_id"], []).append(path)
+        try:
+            _validate_report_location(base, path, record)
+        except DataError as exc:
+            invalid.append(
+                {"path": _relative(path, base), "code": exc.code.value, "message": exc.message}
+            )
+            continue
         valid.append({"path": path, "record": record})
-    duplicates = {key for key, items in seen.items() if len(items) > 1}
-    if duplicates:
-        kept: list[dict[str, Any]] = []
-        for item in valid:
-            report_id = item["record"]["report_id"]
-            if report_id in duplicates:
-                invalid.append(
-                    {
-                        "path": _relative(item["path"], base),
-                        "code": "duplicate_report_id",
-                        "message": "the same report_id exists in more than one file",
-                        "report_id": report_id,
-                    }
-                )
-            else:
-                kept.append(item)
-        valid = kept
     return base, valid, invalid, sorted(set(orphans))
 
 
@@ -976,25 +1015,9 @@ def _find_report_paths(
     if timeframe is not None:
         _safe_component(timeframe, "timeframe")
     base = _report_root(root)
-    if not base.is_dir():
-        return base, []
-    found: list[Path] = []
-    for path in base.rglob(f"{identifier}.json"):
-        if not path.is_file():
-            continue
-        try:
-            parts = path.relative_to(base).parts
-        except ValueError:
-            continue
-        if len(parts) != 4:
-            continue
-        if source is not None and parts[0] != source:
-            continue
-        if symbol is not None and parts[1] != symbol:
-            continue
-        if timeframe is not None and parts[2] != timeframe:
-            continue
-        found.append(path)
+    found = _matching_report_paths(
+        base, f"{identifier}.json", source=source, symbol=symbol, timeframe=timeframe
+    )
     return base, sorted(found)
 
 
@@ -1022,7 +1045,9 @@ def get_quality_report(
             report_id=identifier,
             paths=[_relative(path, base) for path in found],
         )
-    return load_quality_report(found[0], expected_id=identifier)
+    record = load_quality_report(found[0], expected_id=identifier)
+    _validate_report_location(base, found[0], record)
+    return record
 
 
 def verify_quality_reports(
@@ -1068,6 +1093,7 @@ def verify_quality_reports(
             }
         try:
             record = load_quality_report(found[0], expected_id=identifier)
+            _validate_report_location(base, found[0], record)
         except DataError as exc:
             return {
                 "ok": False,
@@ -1185,6 +1211,12 @@ def compare_quality_reports(
         reasons.append("requested_range_changed")
     if base["quality_engine_version"] != target["quality_engine_version"]:
         reasons.append("quality_engine_version_changed")
+    options = _dimension(
+        base["fingerprint"]["input"]["quality_options"],
+        target["fingerprint"]["input"]["quality_options"],
+    )
+    if options["changed"]:
+        reasons.append("quality_options_changed")
     comparable = not reasons
 
     dimensions = {
@@ -1206,6 +1238,7 @@ def compare_quality_reports(
         "quality_engine_version": _dimension(
             base["quality_engine_version"], target["quality_engine_version"]
         ),
+        "quality_options": options,
         "report_schema_version": _dimension(
             base["report_schema_version"], target["report_schema_version"]
         ),
@@ -1221,9 +1254,15 @@ def compare_quality_reports(
         dimensions[key]["changed"]
         for key in ("calendar_version", "calendar_status", "calendar_sha256")
     )
-    engine_changed = dimensions["quality_engine_version"]["changed"]
-    schema_changed = dimensions["report_schema_version"]["changed"]
     status_changed = dimensions["quality_status"]["changed"]
+    summary = {
+        "data_changed": data_changed,
+        "calendar_changed": calendar_changed,
+        "quality_engine_changed": dimensions["quality_engine_version"]["changed"],
+        "quality_options_changed": options["changed"],
+        "report_schema_changed": dimensions["report_schema_version"]["changed"],
+        "quality_status_changed": status_changed,
+    }
 
     result: dict[str, Any] = {
         "ok": True,
@@ -1243,11 +1282,7 @@ def compare_quality_reports(
         findings = _findings(base, target)
         result["findings"] = findings
         result["change_summary"] = {
-            "data_changed": data_changed,
-            "calendar_changed": calendar_changed,
-            "quality_engine_changed": engine_changed,
-            "report_schema_changed": schema_changed,
-            "quality_status_changed": status_changed,
+            **summary,
             "findings_changed": bool(
                 findings["counts"]["added"] or findings["counts"]["resolved"]
             ),
@@ -1260,11 +1295,7 @@ def compare_quality_reports(
     else:
         result["findings"] = None
         result["change_summary"] = {
-            "data_changed": data_changed,
-            "calendar_changed": calendar_changed,
-            "quality_engine_changed": engine_changed,
-            "report_schema_changed": schema_changed,
-            "quality_status_changed": status_changed,
+            **summary,
             "findings_changed": None,
             "quality_result_changed": None,
             "note": "quality results are not compared because the reports are NOT_COMPARABLE",
