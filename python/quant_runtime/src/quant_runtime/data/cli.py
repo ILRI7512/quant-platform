@@ -92,15 +92,15 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     )
 
 
-class _BindingParser(argparse.ArgumentParser):
-    """Route binding syntax errors through the same JSON contract as Store errors."""
+class _DataArgumentParser(argparse.ArgumentParser):
+    """Route syntax errors through the same handler as other Store errors."""
 
     def error(self, message: str) -> NoReturn:
         raise DataError(DataErrorCode.INVALID_ARGUMENT, message)
 
 
-def _parser(*, binding_json: bool = False) -> argparse.ArgumentParser:
-    parser_type = _BindingParser if binding_json else argparse.ArgumentParser
+def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
+    parser_type = _DataArgumentParser if data_errors else argparse.ArgumentParser
     parser = parser_type(
         prog="quant-data",
         description=(
@@ -214,6 +214,22 @@ def _parser(*, binding_json: bool = False) -> argparse.ArgumentParser:
         "quality", help="data quality report; only --persist writes a report file"
     )
     quality_sub = quality.add_subparsers(dest="quality_command", required=True)
+    early = quality_sub.add_parser(
+        "early-history",
+        help="diagnose the first 20 bars of each timeframe without writing a report",
+        allow_abbrev=False,
+    )
+    early.add_argument(
+        "--all-timeframes", action="store_true", required=True,
+        help="read all committed months and revisions for M1, M5, M15, H1 and H4",
+    )
+    early.add_argument("--root", required=True, help="explicit Store root")
+    early.add_argument("--source", choices=[SOURCE], default=SOURCE)
+    early.add_argument("--symbol", choices=[SUPPORTED_SYMBOL], default=SUPPORTED_SYMBOL)
+    early.add_argument("--from", dest="from_text", help="annotate sample opens from UTC start")
+    early.add_argument("--to", dest="to_text", help="annotate sample opens before UTC end")
+    early.add_argument("--json", action="store_true", help="emit JSON including syntax errors")
+
     quality_report = quality_sub.add_parser(
         "report", help="evaluate one UTC range; --persist writes an immutable report"
     )
@@ -243,7 +259,8 @@ def _parser(*, binding_json: bool = False) -> argparse.ArgumentParser:
         help="do not add the default M1 cross-check for a higher timeframe",
     )
     quality_report.add_argument(
-        "--rule-version", default=QUALITY_RULE_VERSION, help="quality rule version label"
+        "--rule-version", default=QUALITY_RULE_VERSION,
+        help="v1 rule label only; does not switch the running engine",
     )
     quality_report.add_argument(
         "--persist",
@@ -835,6 +852,18 @@ def _quality_compare(args: argparse.Namespace) -> int:
 
 
 def _quality(args: argparse.Namespace) -> int:
+    if args.quality_command == "early-history":
+        from quant_runtime.data.early_history import build_early_history_diagnostic
+
+        if not args.root.strip():
+            raise DataError(DataErrorCode.INVALID_ARGUMENT, "missing Store root")
+        result = build_early_history_diagnostic(
+            StorePaths(root=Path(args.root), source=args.source, symbol=args.symbol),
+            requested_from=_optional_utc(args.from_text),
+            requested_to=_optional_utc(args.to_text),
+        )
+        _print_payload(result, args.json)
+        return 0
     if args.quality_command == "list":
         return _quality_list(args)
     if args.quality_command == "show":
@@ -860,12 +889,16 @@ def _verify(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = None
+    early = argv[:2] == ["quality", "early-history"]
     binding_json = (
-        bool(argv) and argv[0] in ("status", "verify") and "--json" in argv
-        and any(arg.partition("=")[0] in ("--quality", "--report-id", "--calendar") for arg in argv)
+        "--json" in argv and argv[0] in ("status", "verify")
+        and any(
+            arg.partition("=")[0] in ("--quality", "--report-id", "--calendar")
+            for arg in argv
+        )
     )
     try:
-        args = _parser(binding_json=binding_json).parse_args(argv)
+        args = _parser(data_errors=early or binding_json).parse_args(argv)
         if args.command == "doctor":
             return _doctor(args)
         if args.command == "ranges":
@@ -892,7 +925,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _recover(args)
         return _update(args)
     except DataError as error:
-        if binding_json or getattr(args, "json", False):
+        if early and error.code == DataErrorCode.INVALID_ARGUMENT:
+            # argparse and timestamp parsing may include raw input in messages.
+            error = DataError(
+                DataErrorCode.INVALID_ARGUMENT,
+                "quality early-history requires --root <dir> --all-timeframes and "
+                "valid options (optional UTC --from must precede --to); see --help",
+            )
+        if binding_json or (early and "--json" in argv) or getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": error.as_dict()}, indent=2))
         else:
             print(f"quant-data: {error}", file=sys.stderr)

@@ -424,8 +424,9 @@ Priority is fixed: `INVALID > INCOMPLETE > UNKNOWN > PASS_WITH_WARNINGS > PASS`.
 An absent calendar never turns into `PASS`; missing history is not reported as
 `INVALID`; a single valid bar does not certify the whole range.
 
-The JSON report carries `report_schema_version`, `rule_version` (currently
-`a2-3.1.0`), `generated_at`, `read_only`, dataset identity, `requested` range,
+The JSON report carries `report_schema_version`, `engine_version` (currently
+`a2-3.1.1`), `rule_version` (caller label, defaults to the engine version),
+`generated_at`, `read_only`, dataset identity, `requested` range,
 `status`/`status_semantic`/`status_priority`, `reason`, `bars`, `coverage`,
 `checks`, `calendar`, `gaps`, `unexpected_bars`, `cross_timeframe`,
 `early_history`, `inputs` (manifest/month/revision SHA-256 plus calendar SHA),
@@ -451,17 +452,30 @@ Checks and limits:
   insufficient, the result is `UNKNOWN` — never a forced pass. OHLC mismatches
   above 1% are `INCOMPLETE`; volume/spread differences are warnings. The
   aggregation is verification-only and is never written as authoritative
-  high-timeframe data.
+  high-timeframe data. Each ordered pair uses the requested range of target
+  opens, even across months. Each distinct pair is evaluated once. Repetitions
+  replay the same result and findings in their original order.
+- `mismatch_ratio` is `mismatched / compared` rounded to six places for display.
+  Zero comparisons give JSON `null`. Partial coverage keeps the ratio for
+  compared bars and the pair stays `UNKNOWN`. When a selected reference is
+  missing or invalid, all known primary targets count as insufficient. If the
+  auxiliary target itself is unavailable the engine cannot count those targets.
+  With full coverage, compare OHLC exactly and test the unrounded ratio.
+  For 100 comparisons, one difference gives `PASS_WITH_WARNINGS` and two give
+  `INCOMPLETE` for that pair. Tick-volume differences and spread differences
+  over one point are diagnostic. Real volume is outside this comparison.
 - Early history: the A1-D09 / D-50 pattern (a run of early bars spaced 23–25h
   apart) is labelled `early_history_daily_like` and
-  `minute_completeness=UNKNOWN`; it is never inferred to be complete.
+  `minute_completeness=UNKNOWN`. The single-timeframe rule still requires at
+  least ten bars on M1, M5 or M15. Range `PASS` can coexist with unknown
+  early minute completeness. No implicit five-timeframe check runs here.
 
 CLI (read-only; findings are in the payload, not the exit code):
 
 ```
 quant-data quality report --timeframe M1 [--from <UTC>] [--to <UTC>] \\
   [--calendar <calendar.json>] [--cross-timeframe M5] [--no-auto-cross] \\
-  [--source exness-mt5] [--symbol XAUUSDm] [--json] [--root <dir>]
+  [--source exness-mt5] [--symbol XAUUSDm] [--json] [--root <dir>] [--rule-version <label>]
 ```
 
 Exit 0 means a report was produced, whatever the quality status;
@@ -472,6 +486,49 @@ quarantine or audit file, and does not alter staging. A2-3.2 adds an optional
 report artefact under `quality-reports/` only; see §3.1.4. Before/after SHA snapshots
 of every manifest, Parquet, revision and staging file are asserted by the tests
 in `tests/test_data_quality.py`.
+
+#### Explicit A1-D09 joint diagnostic
+
+```powershell
+quant-data quality early-history --root $root --all-timeframes --from $fromUtc --to $toUtc --json
+```
+
+Both a nonblank root and the full `--all-timeframes` flag are required.
+The command validates all committed months and revisions in M1, M5, M15, H1
+and H4. Obtain permission for that scope first. It never publishes a report,
+calls MT5, acquires a write lock or changes the Store. It has no `--persist`,
+`--calendar` or single-timeframe option. Optional UTC bounds only annotate
+whether a sampled open falls in `[from,to)`. They do not restrict file access
+or move the sample away from the earliest bars.
+
+For each timeframe, search the first 20 observations for consecutive windows
+of five bars whose open times are exactly 86,400,000 milliseconds apart.
+Members of one group have first observations at most one day apart. The same
+five UTC opens must match on OHLC and tick volume across members. Prices may
+vary between days. Overlapping subgroups cannot establish a five-way match.
+
+| Field | Meaning |
+| --- | --- |
+| `joint_result` | `MATCH` for one five-way window, `NO_MATCH` when all have at least five bars and none has a candidate, otherwise `UNKNOWN` |
+| `early_history_daily_like` | At the top level a five-way match. In per-timeframe evidence, membership in a matching group of at least three |
+| `partial_early_history_daily_like` | At least one daily candidate without a five-way match. Check `insufficient_timeframes` for missing or short inputs |
+| `candidate_timeframes` / `matched_timeframes` | Timeframes with daily spacing / union of matching groups of at least two. Neither list alone proves co-occurrence |
+| `groups` / `cooccurrence` | Exact matching windows with members, open bounds, count, intervals and request intersection / at least one group of three or more |
+| `common_open_count` / `fields_match` | All opens common to the five samples / equality at every such open, or `null` when none coincide. One mismatched earlier open can make this false even with a later matching window |
+| `evidence` | Per-timeframe availability, full row count and bounds, SHA-256 values for manifest, monthly and revision files, sample count, intervals and candidate windows |
+
+Exit 0 means the diagnostic completed. `MATCH` here flags a daily-like pattern,
+independent of historical report binding. Every result retains
+`minute_completeness=UNKNOWN`. The diagnostic never upgrades a quality grade.
+Invalid arguments exit 2. Structural and read failures exit 6. An absent
+manifest is insufficient evidence. A malformed path component, a symbolic
+link or reparse point at or below the root, a hard-linked input file or
+duplicate metadata keys in a manifest fail validation. Only use a trusted
+root and stable directory tree. Path checks cannot prevent a concurrent
+directory substitution between inspection and opening a file.
+The reader rechecks manifest digests and absence after sampling. Detected
+changes return `store_io` with `retryable=true`. This check cannot guarantee a transaction across
+timeframes or detect a change restored byte for byte between reads.
 
 ### 3.1.4 Persisted quality reports and comparison (M4-A2-3.2, implemented)
 
@@ -520,7 +577,7 @@ Report schema version 1 contains at least:
 | `requested_range` | Requested `[from_ms, to_ms)`, with the boundary recorded |
 | `generation`, `manifest_hash` | Store state the report evaluated |
 | `calendar_version`, `calendar_status`, `calendar_sha256` | Calendar input |
-| `quality_engine_version` | Rule/engine version used |
+| `quality_engine_version` | v1 label copied from `quality_report.rule_version`. See `quality_report.engine_version` for the implementation |
 | `quality_status` | One of `PASS`, `PASS_WITH_WARNINGS`, `INCOMPLETE`, `INVALID`, `UNKNOWN` |
 | `findings` | The engine's issues, copied verbatim |
 | `counts` | Exact copy of the engine counts. Severity counts cover retained findings. `total` includes `issues_omitted`. |
@@ -563,11 +620,26 @@ two ordered lists with one entry per check, preserving duplicate requests.
   A missing or inapplicable input retains the timeframe with null identity
   fields. An invalid dataset retains the manifest SHA-256 if bytes were read.
 
-Reports without cross-checks retain their version 1 inputs and IDs. Existing
-version 1 cross-check reports remain readable and verifiable using their
-original fingerprints. The reader never reconstructs historical inputs from
-the current Store. A repeated evaluation of an old cross-check creates a new
-ID with the extra evidence.
+Reports without cross-checks retain their version 1 input structure. All
+historical v1 records retain their original IDs and fingerprints. Historical
+verification never reconstructs old inputs from the current Store. Fresh
+evaluation includes the actual engine marker in the quality content hash,
+so even a report without cross-checks receives a new ID after this upgrade.
+
+`--rule-version` accepts a nonblank label. It cannot select an older algorithm.
+The independently recorded `quality_report.engine_version` is fixed by code.
+Older records lack this marker and remain readable without rewriting them.
+An explicit malformed marker is rejected. A change to the label **or** the
+marker gives `quality_engine_version_changed` and `NOT_COMPARABLE`. Inspect
+`dimensions.quality_engine_version` and `dimensions.engine_version` respectively.
+The combined flag `quality_engine_changed` covers either change. Two historical
+records with no marker still use their original comparison semantics.
+
+Use an upgraded reader for any comparison or binding involving a new record.
+Older readers validate the v1 envelope but only check the caller label.
+With the old label on a new report they can incorrectly return `MATCH` or
+`COMPARABLE`. Keep new records separate from old consumers on rollback.
+Changing the label never restores the old algorithm.
 
 The **quality content hash** is the SHA-256 of the canonical engine report with
 `generated_at` removed. To reproduce `report_id`, hash the entire `fingerprint`
@@ -577,6 +649,10 @@ Only changing the evaluation timestamp leaves the id unchanged. In version 1,
 the content hash includes `dataset.dataset_dir` when present, and the input
 preserves the order and repetitions of `cross_timeframes`. Relocating the store
 or reordering those options can therefore change the id.
+Test determinism by constructing records independently at two clocks before
+publication. Their content hashes and IDs agree. The envelope `report_hash`
+also covers creation time and can differ. It checks file consistency and
+provides no signature or proof of authorship.
 
 Rules:
 
@@ -747,7 +823,13 @@ A missing required auxiliary or a v1 cross-check without historical evidence
 prevents verification. Missing or empty primary data also prevents verification.
 The calendar comparison includes raw file SHA-256, version, verification
 status, instrument and effective dates. An absent calendar on both sides can
-match. The rule version is checked independently.
+match. Binding checks both the v1 label and the independent engine marker
+against the running version. An older record without a marker is stale even
+when its label happens to match the current engine. A custom label differing
+from the default also stays stale. This conservative check leaves the old
+quality result and file intact. A missing marker is shown as `null` in the
+binding evidence. Missing required Store or calendar evidence still takes
+precedence over a known engine change.
 
 Errors take precedence. Missing evidence takes precedence over known changes
 and the reasons retain both, ordered by primary, check selection, auxiliary,
@@ -755,6 +837,15 @@ calendar and rule version. A match does not regrade the historical result,
 certify the calendar or establish quality outside the requested range.
 For example, `UNKNOWN` and `INCOMPLETE` can both match. See the
 [operator acceptance checklist](M4-A2-3-3_CALENDAR_ACCEPTANCE.md).
+
+For automation, check command errors and file integrity first, then binding
+state, the reported grade and the independent evidence required by the use
+case. For example, `quality report` can exit 0 with `INVALID`. Plain `verify`
+returns 6 for a malformed manifest but can return 4 for an invalid committed
+price. `verify --quality` treats that bad row as an integrity failure (6).
+For `quality verify --report-id`, a well-formed absent ID and a damaged report
+both give 6. Inspect `invalid[0].code` to distinguish them. The binding commands
+return 4 for an absent ID. None of these commands certifies a live venue.
 
 ### 3.2 Ticks
 

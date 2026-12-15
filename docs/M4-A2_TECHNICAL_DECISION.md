@@ -1,6 +1,8 @@
 # M4-A2 技术决策与实施任务书
 
-状态：**A2-1 已合并；A2-2 已实施，READY FOR REVIEW**（2026-12-13）。本文主体仍是设计决策记录（设计阶段 P0=0、P1=0）；A2-1 的实际交付、测试与已知边界见 [附录 D](#附录-da2-1-实施记录)，A2-2 见 [附录 E](#附录-ea2-2-实施记录2026-12-13)。A2-3～A2-4 **尚未开始**，不得据本文宣称已完成。
+**2026-12-15 状态更新**　A2-1、A2-2 及 A2-3.1 至 3.3 已合入 main。A2-3 分期工程结论已接受，整体验收仍保留。已批准第一批只读规则对齐及确定性口径修订。A2-4 尚未启动。
+
+本文保留原始设计基线及未获修订的目标。已批准的确定性口径见 §8.6、§11 与 §12 第 9 项。其他设计差异见[阶段验收报告](M4-A2-3_ACCEPTANCE_REPORT.md)。第一批实际边界见[只读规则对齐报告](M4-A2-3_READONLY_ALIGNMENT_REPORT.md)和[数据契约](DATA_SCHEMA.md)。A2-1 和 A2-2 的交付记录仍见附录 D、E。
 
 仓库：`ILRI7512/quant-platform`  
 本地工作区：`D:/A-lianghua/quant-platform-post-migration-verify`  
@@ -690,10 +692,14 @@ A2 的处理：
 
 ### 8.6 质量报告确定性
 
-- `report` 输出 JSON，字段固定排序；`generated_at` 不参与 `report_hash`。
-- `report_hash` = 对 checks、gaps、cross_tf、early_history、summary 的规范 JSON 做 SHA256；同一数据两次运行必须相同。
-- `--output` 写派生报告文件；报告不是权威数据，不进入 manifest 引用。
-- `report` 默认退出 0（PASS/PASS_WITH_WARNINGS/INCOMPLETE），`--fail-on-incomplete` 时 INCOMPLETE 退出 4；INVALID 始终 4。
+**2026-12-15 已批准修订。** 验收时先在相同数据、目录、区间、主辅快照、日历、引擎与有序参数下，用不同生成时间独立构造两份记录，再另测重复发布。
+
+- `quality_content_hash` 是移除 `generated_at` 后整个质量结果的规范 JSON SHA-256。独立生成必须相同。
+- `report_id` 是完整指纹的规范 JSON SHA-256，包含输入、指纹版本和质量内容哈希。相同条件下 ID 稳定，重复发布复用已有记录。目录迁移、选项顺序、引擎版本或清单字节变化均可能改变 ID。
+- `report_hash` 对移除该字段后的整份外层记录求哈希，包含创建时间。按文件逐份校验，不要求跨时钟相等。历史 v1 保留原 ID 和字节。
+- 方案 A 保持只读绑定。报告为独立派生文件，权威清单不引用报告，不回写月摘要。仅 `quality report --persist` 显式发布。
+
+原设计的 `--output`、`--fail-on-incomplete` 及 `INVALID` 退出 4 仍待单独裁定。当前 `quality report` 生成成功即退出 0，脚本必须检查 JSON 中的质量结论。
 
 ---
 
@@ -854,14 +860,14 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 - weekend/daily/calendar/unexplained 分类；启发式标记。
 - 跨周期完整/不足/mismatch/volume informational。
 - A1-D09 正/负/部分。
-- report 两次运行 `report_hash` 相同。
+- 按 §8.6 独立构造两份报告，核对内容哈希和 ID，分别校验文件哈希，再验证幂等发布。
 - 价格跳变 warning、synthetic warning。
 
 **验收**
 
 - 所有状态都有 fixture；没有“所有间隔都是缺失”的误报。
 - A1-D09 真实早期窗口（A2-4）可标记；本阶段用 fixture 验收。
-- `verify` 对结构错误退出 6；`report` 对 INVALID 退出 4。
+- 原 CLI 退出策略仍待单独裁定。现行命令按[数据契约](DATA_SCHEMA.md)分别验证参数、文件完整性、绑定和质量五态。
 
 **停止条件**
 
@@ -910,7 +916,7 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 | 6 | Manifest 不指向未完成文件 | 崩溃矩阵 §6.5；manifest 最后写；旧 manifest 始终可读 | A2-2 |
 | 7 | 写入中断可恢复 | 在 generation/revision/manifest 各点杀进程；recover 报告/隔离；旧 store 可读 | A2-2 |
 | 8 | 多周期可独立读取 | 五个 manifest/目录独立；`inspect` 单 TF 不依赖其他 TF | A2-2 |
-| 9 | 质量报告可重复生成 | 同一数据两次 `report` 的 `report_hash` 相同 | A2-3 |
+| 9 | 质量报告可重复生成 | 按 §8.6 在固定输入下独立构造，`quality_content_hash` 与 `report_id` 相同，每份 `report_hash` 可重算，重复发布不改旧文件 | A2-3 |
 | 10 | 可疑早期历史识别并保留证据 | A1-D09 fixture + 真实早期窗口；标记/证据；不删/不补 | A2-3/4 |
 | 11 | Rust 后续可直接读取 | dev-only parquet crate 读取 fixture；schema 映射通过 | A2-4 |
 | 12 | 不启动实时/预测/交易即可完成 A2 | 代码边界/依赖审计；无新服务；无交易 API | A2-4 |
