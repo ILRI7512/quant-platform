@@ -26,7 +26,18 @@ from quant_runtime.data.contract import (
     revision_to_dict,
 )
 from quant_runtime.data.errors import DataError, DataErrorCode
-from quant_runtime.data.quality import QUALITY_RULE_VERSION, build_quality_report
+from quant_runtime.data.quality import (
+    QUALITY_RULE_VERSION,
+    QUALITY_STATUSES,
+    build_quality_report,
+)
+from quant_runtime.data.quality_reports import (
+    compare_quality_reports,
+    generate_and_persist_quality_report,
+    get_quality_report,
+    list_quality_reports,
+    verify_quality_reports,
+)
 from quant_runtime.data.staging import (
     StagingSelection,
     default_data_root,
@@ -173,11 +184,11 @@ def _parser() -> argparse.ArgumentParser:
     )
 
     quality = sub.add_parser(
-        "quality", help="read-only data quality report from the authoritative store"
+        "quality", help="data quality report; only --persist writes a report file"
     )
     quality_sub = quality.add_subparsers(dest="quality_command", required=True)
     quality_report = quality_sub.add_parser(
-        "report", help="evaluate one UTC range without writing anything"
+        "report", help="evaluate one UTC range; --persist writes an immutable report"
     )
     _add_common(quality_report)
     quality_report.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
@@ -207,6 +218,62 @@ def _parser() -> argparse.ArgumentParser:
     quality_report.add_argument(
         "--rule-version", default=QUALITY_RULE_VERSION, help="quality rule version label"
     )
+    quality_report.add_argument(
+        "--persist",
+        action="store_true",
+        help="write an immutable report under <root>/quality-reports (default: read-only)",
+    )
+
+    quality_list = quality_sub.add_parser(
+        "list", help="list persisted quality reports with optional filters"
+    )
+    _add_common(quality_list)
+    quality_list.add_argument("--source", default=None)
+    quality_list.add_argument("--symbol", default=None)
+    quality_list.add_argument("--timeframe", default=None, choices=TIMEFRAME_ORDER)
+    quality_list.add_argument(
+        "--from", dest="from_text", default=None, help="filter by requested UTC range start"
+    )
+    quality_list.add_argument(
+        "--to", dest="to_text", default=None, help="filter by requested UTC range end"
+    )
+    quality_list.add_argument(
+        "--created-from", default=None, help="filter by report creation time (UTC ISO)"
+    )
+    quality_list.add_argument(
+        "--created-to", default=None, help="filter by report creation time (UTC ISO)"
+    )
+    quality_list.add_argument(
+        "--status", dest="quality_status", default=None, choices=QUALITY_STATUSES
+    )
+    quality_list.add_argument("--limit", type=int, default=100)
+    quality_list.add_argument("--offset", type=int, default=0)
+
+    quality_show = quality_sub.add_parser("show", help="show and verify one report")
+    _add_common(quality_show)
+    quality_show.add_argument("--report-id", required=True)
+    quality_show.add_argument("--source", default=None)
+    quality_show.add_argument("--symbol", default=None)
+    quality_show.add_argument("--timeframe", default=None, choices=TIMEFRAME_ORDER)
+
+    quality_verify = quality_sub.add_parser(
+        "verify", help="verify one report or every persisted report"
+    )
+    _add_common(quality_verify)
+    quality_verify.add_argument("--report-id", default=None)
+    quality_verify.add_argument("--source", default=None)
+    quality_verify.add_argument("--symbol", default=None)
+    quality_verify.add_argument("--timeframe", default=None, choices=TIMEFRAME_ORDER)
+
+    quality_compare = quality_sub.add_parser(
+        "compare", help="compare two reports; incompatible reports are NOT_COMPARABLE"
+    )
+    _add_common(quality_compare)
+    quality_compare.add_argument("--base", dest="base_id", required=True)
+    quality_compare.add_argument("--target", dest="target_id", required=True)
+    quality_compare.add_argument("--source", default=None)
+    quality_compare.add_argument("--symbol", default=None)
+    quality_compare.add_argument("--timeframe", default=None, choices=TIMEFRAME_ORDER)
 
     lock = sub.add_parser("lock", help="inspect or explicitly recover the write lock")
     lock_sub = lock.add_subparsers(dest="lock_command", required=True)
@@ -614,21 +681,48 @@ def _recover(args: argparse.Namespace) -> int:
     return 0
 
 
-def _quality(args: argparse.Namespace) -> int:
-    start = parse_utc_ms(args.from_text) if args.from_text is not None else None
-    end = parse_utc_ms(args.to_text) if args.to_text is not None else None
+def _optional_utc(text: str | None) -> int | None:
+    return parse_utc_ms(text) if text is not None else None
+
+
+def _quality_report(args: argparse.Namespace) -> int:
+    start = _optional_utc(args.from_text)
+    end = _optional_utc(args.to_text)
     calendar = (
         load_calendar(args.calendar)
         if args.calendar is not None
         else unavailable_calendar(instrument=args.symbol)
     )
+    store_paths = StorePaths(
+        root=args.root,
+        source=args.source,
+        symbol=args.symbol,
+        timeframe=args.timeframe,
+    )
+    if args.persist:
+        result = generate_and_persist_quality_report(
+            store_paths,
+            calendar,
+            requested_from=start,
+            requested_to=end,
+            cross_timeframes=args.cross_timeframes,
+            auto_cross=not args.no_auto_cross,
+            rule_version=args.rule_version,
+        )
+        _print_payload(
+            {
+                "ok": True,
+                "report_id": result["report_id"],
+                "path": result["path"],
+                "written": result["written"],
+                "idempotent": result["idempotent"],
+                "quality_report": result["quality_report"],
+            },
+            args.json,
+        )
+        return 0
     payload = build_quality_report(
-        StorePaths(
-            root=args.root,
-            source=args.source,
-            symbol=args.symbol,
-            timeframe=args.timeframe,
-        ),
+        store_paths,
         calendar,
         requested_from=start,
         requested_to=end,
@@ -638,6 +732,73 @@ def _quality(args: argparse.Namespace) -> int:
     )
     _print_payload(payload, args.json)
     return 0
+
+
+def _quality_list(args: argparse.Namespace) -> int:
+    payload = list_quality_reports(
+        args.root,
+        source=args.source,
+        symbol=args.symbol,
+        timeframe=args.timeframe,
+        requested_from=_optional_utc(args.from_text),
+        requested_to=_optional_utc(args.to_text),
+        created_from=_optional_utc(args.created_from),
+        created_to=_optional_utc(args.created_to),
+        quality_status=args.quality_status,
+        limit=args.limit,
+        offset=args.offset,
+    )
+    _print_payload(payload, args.json)
+    return 0
+
+
+def _quality_show(args: argparse.Namespace) -> int:
+    record = get_quality_report(
+        args.root,
+        args.report_id,
+        source=args.source,
+        symbol=args.symbol,
+        timeframe=args.timeframe,
+    )
+    _print_payload({"ok": True, "verified": True, "report": record}, args.json)
+    return 0
+
+
+def _quality_verify(args: argparse.Namespace) -> int:
+    payload = verify_quality_reports(
+        args.root,
+        report_id=args.report_id,
+        source=args.source,
+        symbol=args.symbol,
+        timeframe=args.timeframe,
+    )
+    _print_payload(payload, args.json)
+    return 0 if payload.get("ok") else 6
+
+
+def _quality_compare(args: argparse.Namespace) -> int:
+    payload = compare_quality_reports(
+        args.root,
+        args.base_id,
+        args.target_id,
+        source=args.source,
+        symbol=args.symbol,
+        timeframe=args.timeframe,
+    )
+    _print_payload(payload, args.json)
+    return 0
+
+
+def _quality(args: argparse.Namespace) -> int:
+    if args.quality_command == "list":
+        return _quality_list(args)
+    if args.quality_command == "show":
+        return _quality_show(args)
+    if args.quality_command == "verify":
+        return _quality_verify(args)
+    if args.quality_command == "compare":
+        return _quality_compare(args)
+    return _quality_report(args)
 
 
 def _verify(args: argparse.Namespace) -> int:

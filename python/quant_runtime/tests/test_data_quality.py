@@ -13,6 +13,7 @@ from typing import Sequence
 
 import pytest
 
+import quant_runtime.data.store as store_module
 from quant_runtime.data.calendar import load_calendar
 from quant_runtime.data.contract import (
     SOURCE,
@@ -252,6 +253,62 @@ def test_missing_manifest_is_incomplete(tmp_path: Path) -> None:
     assert report["status"] == STATUS_INCOMPLETE
     assert report["checks"]["store_integrity"] == "missing"
     assert report["dataset"] is None
+    assert report["inputs"]["manifest_sha256"] is None
+
+
+@pytest.mark.parametrize("timeframe", ["M1", "M15"])
+def test_empty_manifest_keeps_its_identity(tmp_path: Path, timeframe: str) -> None:
+    from quant_runtime.data.store_manifest import build_manifest, write_manifest_atomic
+
+    dataset = paths(tmp_path / "data")
+    empty = build_manifest(
+        source=dataset.source,
+        symbol=dataset.symbol,
+        timeframe=timeframe,
+        months=(),
+        revision_files=(),
+        manifest_revision=1,
+        created_at="2026-01-01T00:00:00.000Z",
+        last_command="test",
+        writer={},
+    )
+    manifest = write_manifest_atomic(dataset.dataset_dir, empty)
+    report = build_quality_report(dataset)
+    assert report["inputs"]["manifest_sha256"] == hashlib.sha256(
+        manifest.read_bytes()
+    ).hexdigest()
+    if timeframe != dataset.timeframe:
+        assert report["status"] == STATUS_INVALID
+        assert report["checks"]["store_integrity"] == "failed"
+        assert report["dataset"] is None
+    else:
+        assert report["status"] == STATUS_INCOMPLETE
+        assert report["checks"]["store_integrity"] == "empty"
+        assert report["dataset"]["generation"] == 0
+
+
+@pytest.mark.parametrize("raw", [b"{broken", b"\xff"])
+def test_unparseable_manifest_keeps_its_digest(tmp_path: Path, raw: bytes) -> None:
+    dataset = paths(tmp_path / "data")
+    dataset.dataset_dir.mkdir(parents=True)
+    dataset.manifest_path.write_bytes(raw)
+    report = build_quality_report(dataset)
+    assert report["status"] == STATUS_INVALID
+    assert report["inputs"]["manifest_sha256"] == hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize("field", ["months", "revision_files"])
+def test_invalid_manifest_entry_keeps_its_digest(tmp_path: Path, field: str) -> None:
+    root = tmp_path / "data"
+    import_bars(root, bars(3))
+    target = paths(root).manifest_path
+    manifest = json.loads(target.read_bytes())
+    manifest[field] = [None]
+    raw = json.dumps(manifest).encode("utf-8")
+    target.write_bytes(raw)
+    report = build_quality_report(paths(root))
+    assert report["status"] == STATUS_INVALID
+    assert report["inputs"]["manifest_sha256"] == hashlib.sha256(raw).hexdigest()
 
 
 def test_corrupt_parquet_is_invalid(tmp_path: Path) -> None:
@@ -307,6 +364,50 @@ def test_quality_report_inputs_are_auditable_and_json_serializable(tmp_path: Pat
     ).hexdigest()
     assert report["inputs"]["store_content_hash"] == report["dataset"]["store_content_hash"]
     assert report["requested"]["boundary"] == "[from,to)"
+
+
+@pytest.mark.parametrize("updated", ["M1", "M5"])
+def test_quality_manifest_snapshot_survives_concurrent_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, updated: str
+) -> None:
+    root = tmp_path / "data"
+    items = bars(10)
+    import_bars(root, items)
+    import_bars(root, m1_to_m5(items), "M5")
+    primary = paths(root)
+    auxiliary = paths(root, "M5")
+    before = primary.manifest_path.read_bytes()
+    aux_before = auxiliary.manifest_path.read_bytes()
+    changing = paths(root, updated)
+    read = store_module.read_parquet_file
+    committed = False
+
+    def read_and_commit(path: Path, **kwargs):
+        nonlocal committed
+        result = read(path, **kwargs)
+        if not committed and changing.dataset_dir in path.parents:
+            committed = True
+            # Publish a real next generation after this reader chose its file.
+            import_bars(root, bars(1, timeframe=updated, start=BASE + 600_000), updated)
+        return result
+
+    monkeypatch.setattr(store_module, "read_parquet_file", read_and_commit)
+    report = build_quality_report(primary, cross_timeframes=["M5", "M5"])
+    assert committed
+    assert json.loads(changing.manifest_path.read_bytes())["generation"] == 2
+    assert report["dataset"]["generation"] == 1
+    assert report["inputs"]["manifest_sha256"] == hashlib.sha256(before).hexdigest()
+    assert report["inputs"]["store_content_hash"] == json.loads(before)["content_hash"]
+    checks = report["cross_timeframe"]["reports"]
+    assert len(checks) == 2
+    for check in checks:
+        assert check["status"] == STATUS_PASS
+        assert check["auxiliary_input"] == {
+            "timeframe": "M5",
+            "generation": 1,
+            "manifest_hash": hashlib.sha256(aux_before).hexdigest(),
+            "store_content_hash": json.loads(aux_before)["content_hash"],
+        }
 
 
 def test_quality_report_does_not_write_or_lock(tmp_path: Path) -> None:
@@ -437,6 +538,36 @@ def test_cross_timeframe_is_unknown_when_target_store_is_missing(tmp_path: Path)
     assert cross is not None
     assert cross["reports"][0]["status"] == STATUS_UNKNOWN
     assert "missing" in cross["reports"][0]["reason"]
+    assert cross["reports"][0]["auxiliary_input"] == {
+        "timeframe": "M5",
+        "generation": None,
+        "manifest_hash": None,
+        "store_content_hash": None,
+    }
+
+
+@pytest.mark.parametrize("corrupt", ["manifest", "parquet"])
+def test_invalid_auxiliary_retains_only_the_manifest_digest(
+    tmp_path: Path, corrupt: str
+) -> None:
+    root = tmp_path / "data"
+    items = bars(10)
+    import_bars(root, items)
+    import_bars(root, m1_to_m5(items), "M5")
+    aux = paths(root)
+    if corrupt == "manifest":
+        aux.manifest_path.write_bytes(b"not JSON")
+    else:
+        next(aux.dataset_dir.rglob("*.parquet")).write_bytes(b"corrupt")
+    report = build_quality_report(paths(root, "M5"))
+    check = report["cross_timeframe"]["reports"][0]
+    assert check["status"] == STATUS_UNKNOWN
+    assert check["auxiliary_input"] == {
+        "timeframe": "M1",
+        "manifest_hash": hashlib.sha256(aux.manifest_path.read_bytes()).hexdigest(),
+        "generation": None,
+        "store_content_hash": None,
+    }
 
 
 def test_high_timeframe_auto_crosses_to_m1(tmp_path: Path) -> None:
@@ -450,6 +581,13 @@ def test_high_timeframe_auto_crosses_to_m1(tmp_path: Path) -> None:
     assert cross["reports"][0]["target_timeframe"] == "M5"
     assert cross["reports"][0]["reference_timeframe"] == "M1"
     assert cross["reports"][0]["status"] == STATUS_PASS
+    raw = paths(root).manifest_path.read_bytes()
+    assert cross["reports"][0]["auxiliary_input"] == {
+        "timeframe": "M1",
+        "generation": 1,
+        "manifest_hash": hashlib.sha256(raw).hexdigest(),
+        "store_content_hash": json.loads(raw)["content_hash"],
+    }
 
 
 def test_m1_cannot_be_used_as_a_cross_timeframe_target(tmp_path: Path) -> None:

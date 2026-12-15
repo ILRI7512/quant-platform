@@ -81,6 +81,8 @@ def _invalid(message: str, **details: object) -> DataError:
 
 
 def _require(mapping: Mapping[str, Any], keys: Iterable[str], where: str) -> None:
+    if not isinstance(mapping, Mapping):
+        raise _invalid(f"{where} must be an object")
     missing = [key for key in keys if key not in mapping]
     if missing:
         raise _invalid(f"{where} is missing required fields: {', '.join(missing)}")
@@ -664,19 +666,32 @@ def build_manifest(
     return manifest
 
 
-def read_manifest(dataset_dir: Path, *, required: bool = False) -> Manifest | None:
+def read_manifest_bytes(dataset_dir: Path, *, required: bool = False) -> bytes | None:
+    """Read one committed manifest, preserving its exact bytes for audit hashes."""
     path = dataset_dir / "manifest.json"
     if not path.is_file():
         if required:
             raise _invalid("manifest.json is absent")
         return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        return path.read_bytes()
+    except OSError as exc:
+        raise _invalid("manifest.json is not readable JSON", path="manifest.json") from exc
+
+
+def parse_manifest_bytes(raw: bytes) -> Manifest:
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
         raise _invalid("manifest.json is not readable JSON", path="manifest.json") from exc
     if not isinstance(payload, Mapping):
         raise _invalid("manifest.json root must be an object")
     return Manifest.from_dict(payload)
+
+
+def read_manifest(dataset_dir: Path, *, required: bool = False) -> Manifest | None:
+    raw = read_manifest_bytes(dataset_dir, required=required)
+    return None if raw is None else parse_manifest_bytes(raw)
 
 
 def write_manifest_atomic(dataset_dir: Path, manifest: Manifest) -> Path:
