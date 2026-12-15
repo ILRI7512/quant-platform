@@ -46,17 +46,19 @@ quant-data verify --root $root --timeframe M1 --quality --report-id $id --calend
 - 如果会话跨夜后收盘因跳时再次越过午夜，检查实际落入首日的完整 UTC 起止。拒绝起止倒置或重叠。按 UTC 排序后，时段仅改变顺序且仍各自独立时允许加载。
 - 对仍存在的月份名称、文件列表和行数等证据分别核对。矛盾时返回报告损坏，避免误报 Store 变化。即使整个历史数据集摘要缺失，非空月份或修订明细仍可证明确有变化，最终状态维持 `UNVERIFIABLE`。
 
+[第三版提交](https://github.com/ILRI7512/quant-platform/commit/a61df384f9e963928b35ed1abfd39c6815bab1de)的[推送检查](https://github.com/ILRI7512/quant-platform/actions/runs/49480355528)与[PR 检查](https://github.com/ILRI7512/quant-platform/actions/runs/49480362461)通过后，独立复审用部分字段缺失的历史报告复现两项 P2。修复后，每个已提交月份最少一行，主代次不得小于任一已知月代次。已知的下限与汇总矛盾时返回 6。主周期代次缺失时保留已执行的跨周期检查，仍可报告辅助变化。证据不全的结果不会升级为匹配。
+
 ## 本地验证
 
 以下命令使用当前分支源码。Python 从 `python/quant_runtime` 运行，`PYTHONPATH` 指向该目录下的 `src` 和 `tests`。Rust 和集成脚本从根目录运行，Web 从 `web` 运行。
 
 | 检查 | 结果 |
 | --- | --- |
-| 日历、质量、历史报告、绑定、Store schema、校验与 CLI 共九个文件 | 366 项通过 |
-| `python -m pytest tests -q -rs` | 698 项通过，10 项等待引擎端点，均来自 `test_integration.py` |
+| 日历、质量、历史报告、绑定、Store schema、校验与 CLI 共九个文件 | 372 项通过 |
+| `python -m pytest tests -q -rs` | 704 项通过，10 项等待引擎端点，均来自 `test_integration.py` |
 | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo build --workspace --all-targets` | 均成功。Windows 构建日志有链接器创建库的输出提示 |
 | `npm run typecheck`、`npm run lint`、`npm run build`、`npm test` | 均成功。离线 256 项通过，依赖测试引擎及特定配置的 28 项在集成阶段分组验证 |
-| `pwsh -NoProfile -File scripts/integration.ps1` | 退出 0，输出 `All integration stages passed`。Rust 工作区 452 项通过，真实引擎下 Python 708 项通过 |
+| `pwsh -NoProfile -File scripts/integration.ps1` | 退出 0，输出 `All integration stages passed`。Rust 工作区 452 项通过，真实引擎下 Python 714 项通过 |
 | Web 实际传输、日志淘汰、崩溃恢复和鉴权 | 开放策略 277 项通过，日志专项 2 项通过，恢复后 21 项通过，强制鉴权 24 项通过。鉴权阶段另跑 Python 集成 10 项通过。各阶段存在重叠，不累加为独立用例数 |
 
 真实 CLI 子进程使用临时合成样本验证 M1、M5、M15、H1、H4 的匹配状态与原质量。M1 缺日历时两个命令分别返回 0 和 6，仅更改 manifest 排版时也分别返回 0 和 6，历史验证依然成功。Windows 独占报告文件或目录时两个命令均返回 6 和 `store_io`。
@@ -67,4 +69,5 @@ quant-data verify --root $root --timeframe M1 --quality --report-id $id --calend
 
 - GitHub Actions 与最新 HEAD 独立复审以对应 PR 的实际记录为准。由人工决定是否合并。
 - 单个周期可复核，多个周期没有全局事务。读取及校验有全量扫描成本。目录需受控，报告哈希不提供签名认证。详见[遗留边界](TECHNICAL_DEBT.md#2026-12-15-m4-a2-33-只读核对的适用范围)。
+- 复审保留两个基线限制。现有日历引擎枚举前后两天时，完全落在有效期外的跳时时段也可能导致请求返回 `UNKNOWN`，并被归为 `calendar_range_too_large`。极远期 UTC 毫秒格式化也有浮点精度限制，已在 2514 年的合成样本中观察到 1 毫秒差异。本阶段沿用引擎的枚举与时间格式，未修改报告的质量判定规则。
 - 要撤回新入口，可回退本次代码提交。没有数据迁移、质量写入或新增报告格式需要回滚。不接入真实 MT5，不启动 A2-4，D-49、D-50、D-53、D-59 均保留。

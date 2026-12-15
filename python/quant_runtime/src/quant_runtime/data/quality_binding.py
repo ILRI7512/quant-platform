@@ -106,7 +106,9 @@ def _complete_references(entries: Any, fields: tuple[str, ...]) -> bool:
             expected = int if field in ("bytes", "rows", "generation", "entries") else str
             if item.get(field) is None:
                 complete = False
-            elif type(item[field]) is not expected:
+            elif type(item[field]) is not expected or (
+                field in ("rows", "generation") and item[field] < 1
+            ):
                 raise DataError(
                     DataErrorCode.QUALITY_REPORT_INVALID, f"invalid file evidence {field}"
                 )
@@ -147,21 +149,29 @@ def _check_monthly_evidence(
         rows.append(known.get("rows"))
     if not rows:
         return
-    totals = {}
-    if None not in rows:
-        totals["rows_total"] = sum(rows)
     files = recorded["files"]
-    if files:
-        totals["first_timestamp"] = files[0].get("first_open_time")
-        totals["last_timestamp"] = files[-1].get("last_open_time")
-        if all(item.get("generation") is not None for item in files):
-            totals["generation"] = max(item["generation"] for item in files)
-    for key, expected in totals.items():
+    generations = [item.get("generation") for item in files] if files else [None]
+    # Every committed month has at least one row and generation >= 1.
+    # Partial lists establish lower bounds without inventing recorded values.
+    for key, values, aggregate in (
+        ("rows_total", rows, sum), ("generation", generations, max),
+    ):
+        total = dataset.get(key)
+        if total is None:
+            incomplete.add(f"dataset.{key}")
+            continue
+        minimum = aggregate(1 if value is None else value for value in values)
+        if type(total) is not int or total < minimum or (None not in values and total != minimum):
+            raise DataError(DataErrorCode.QUALITY_REPORT_INVALID, f"inconsistent dataset {key}")
+    if not files:
+        return
+    for key, expected in (
+        ("first_timestamp", files[0].get("first_open_time")),
+        ("last_timestamp", files[-1].get("last_open_time")),
+    ):
         if dataset.get(key) is None:
             incomplete.add(f"dataset.{key}")
-        elif expected is not None and (
-            type(dataset[key]) is not type(expected) or dataset[key] != expected
-        ):
+        elif expected is not None and dataset[key] != expected:
             raise DataError(DataErrorCode.QUALITY_REPORT_INVALID, f"inconsistent dataset {key}")
 
 
@@ -298,8 +308,9 @@ def _compare_cross_inputs(
     checks, previous = _cross_inputs(record["quality_report"])
     recorded["effective_cross_checks"] = checks
     recorded["auxiliary_inputs"] = previous
-    if not recorded["generation"] or not observed["generation"]:
-        # A skipped check says nothing about auxiliary data availability.
+    if not observed["generation"] or (not recorded["generation"] and not checks):
+        # Do not infer checks for an absent primary. Previously executed
+        # checks remain evidence even if the historical generation is missing.
         observed["effective_cross_checks"] = None
         observed["auxiliary_inputs"] = None
         return

@@ -335,6 +335,52 @@ def test_missing_dataset_keeps_nonempty_file_evidence(tmp_path: Path, partial: b
     assert {"months_changed", "revision_files_changed"} <= set(binding["reasons"])
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "possible"),
+    [("rows", 1, False), ("rows", 5, False), ("rows", 6, True),
+     ("generation", 9, False), ("generation", 1, True)],
+)
+def test_partial_months_constrain_totals(
+    tmp_path: Path, field: str, value: int, possible: bool,
+) -> None:
+    root, _ = base_store(tmp_path, count=5)
+    store = paths(root)
+    import_bars(root, [bar(BASE + MONTH_MS)])
+    quality = build_quality_report(store)
+    dataset = quality["dataset"]
+    del dataset["files"][1][field]
+    if field == "rows":
+        del quality["inputs"]["months"][1]["rows"]
+        dataset["rows_total"] = value
+    else:
+        dataset["files"][0]["generation"] = value
+    report = persist_quality_report(store, quality)
+    if possible:
+        binding = check_quality_binding(store, report["report_id"])["quality_binding"]
+        assert binding["state"] == "UNVERIFIABLE"
+        assert "primary_evidence_missing" in binding["reasons"]
+    else:
+        with pytest.raises(DataError) as error:
+            check_quality_binding(store, report["report_id"])
+        assert error.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+        assert error.value.exit_code == 6
+
+
+def test_missing_primary_generation_retains_auxiliary_change(tmp_path: Path) -> None:
+    root, _ = base_store(tmp_path, count=5)
+    store = paths(root)
+    import_bars(root, bars(1, timeframe="M5"), "M5")
+    quality = build_quality_report(store, cross_timeframes=["M5"])
+    del quality["dataset"]["generation"]
+    report = persist_quality_report(store, quality, cross_timeframes=["M5"])
+    import_bars(root, bars(2, timeframe="M5"), "M5")
+    binding = check_quality_binding(store, report["report_id"])["quality_binding"]
+    assert binding["state"] == "UNVERIFIABLE"
+    assert {"auxiliary_inputs_changed", "primary_evidence_missing"} <= set(binding["reasons"])
+    observed = binding["observed"]["auxiliary_inputs"]
+    assert [(item["timeframe"], item["generation"]) for item in observed] == [("M5", 2)]
+
+
 def test_previously_missing_store_does_not_imply_a_file_change(tmp_path: Path) -> None:
     store = paths(tmp_path / "data")
     report = persist(store.root, None, bars(5))
