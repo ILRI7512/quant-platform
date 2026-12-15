@@ -20,6 +20,7 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -403,7 +404,7 @@ def _validate_effective_sessions(calendar: TradingCalendar, zone: ZoneInfo) -> N
     # effective schedule so a closure can replace the entire weekly entry.
     days = {day + delta for day in special for delta in (-1, 0, 1)}
     previous_end = 0
-    previous_utc_end = None
+    utc_sessions: list[tuple[int, int, date]] = []
     for ordinal in sorted(days):
         if not date.min.toordinal() <= ordinal <= date.max.toordinal():
             continue
@@ -413,26 +414,31 @@ def _validate_effective_sessions(calendar: TradingCalendar, zone: ZoneInfo) -> N
             if midnight + start < previous_end:
                 raise _invalid("overlapping calendar sessions", date=day.isoformat())
             previous_end = midnight + end + (24 * 60 if end < start else 0)
-            if ordinal > last or ordinal < first - 1:
+            if ordinal > last:
                 continue
-            # A close in a DST gap can move past the next local opening.
+            closes_at_boundary = False
             try:
                 if ordinal < first:
-                    # Only the close can affect the window. A late DST gap can
-                    # delay even a same-day close past the first midnight.
+                    # A session can cross midnight, then a gap on its closing
+                    # date can move the close across a second midnight.
                     end_day, minutes = divmod(previous_end, 24 * 60)
+                    if end_day < first - 1:
+                        continue
                     close = _localize(date.fromordinal(end_day), minutes, zone)
-                    if close.date().toordinal() >= first:
-                        utc_end = int(close.timestamp() * 1000)
-                        if previous_utc_end is None or utc_end > previous_utc_end:
-                            previous_utc_end = utc_end
-                    continue
+                    if close.date().toordinal() < first:
+                        continue
+                    closes_at_boundary = close.date().toordinal() == first and close.time() == time.min
                 utc_start, utc_end = _session_bounds(day, start, end, zone)
             except (OverflowError, OSError, ValueError) as exc:
                 raise _invalid("session outside supported dates", date=day.isoformat()) from exc
-            if previous_utc_end is not None and utc_start < previous_utc_end:
-                raise _invalid("calendar sessions overlap in UTC", date=day.isoformat())
-            previous_utc_end = utc_end
+            if not closes_at_boundary:
+                utc_sessions.append((utc_start, utc_end, day))
+
+    # A gap can change the order of two otherwise disjoint sessions.
+    utc_sessions.sort()
+    for prior, current in pairwise(utc_sessions):
+        if current[0] < prior[1]:
+            raise _invalid("calendar sessions overlap in UTC", date=current[2].isoformat())
 
 
 def _finite_float(token: str) -> float:

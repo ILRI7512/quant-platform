@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import struct
 from collections import defaultdict, deque
 from dataclasses import replace
@@ -112,6 +113,58 @@ def _complete_references(entries: Any, fields: tuple[str, ...]) -> bool:
     return complete
 
 
+def _check_monthly_evidence(
+    dataset: dict[str, Any], recorded: dict[str, Any], incomplete: set[str],
+) -> None:
+    """Cross-check available fields without filling gaps in the returned evidence."""
+    names = dataset.get("months")
+    if names is None:
+        incomplete.add("dataset.months")
+    elif not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise DataError(DataErrorCode.QUALITY_REPORT_INVALID, "invalid dataset months")
+
+    # Each list describes the same ordered months. An absent list is unknown.
+    lists = [value for value in (recorded["months"], recorded["files"]) if value is not None]
+    if names is not None:
+        lists.append([{"month": name} for name in names])
+    if not lists:
+        return
+    if len({len(items) for items in lists}) != 1:
+        raise DataError(DataErrorCode.QUALITY_REPORT_INVALID, "inconsistent month counts")
+    rows = []
+    last_month = ""
+    for entries in zip(*lists, strict=True):
+        known = {}
+        for entry in entries:
+            if _known_change(known, entry, _MONTH_FIELDS):
+                raise DataError(DataErrorCode.QUALITY_REPORT_INVALID, "inconsistent monthly file")
+            known.update({key: entry[key] for key in _MONTH_FIELDS if entry.get(key) is not None})
+        month = known.get("month")
+        if month is not None:
+            if not re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", month) or month <= last_month:
+                raise DataError(DataErrorCode.QUALITY_REPORT_INVALID, "invalid dataset month")
+            last_month = month
+        rows.append(known.get("rows"))
+    if not rows:
+        return
+    totals = {}
+    if None not in rows:
+        totals["rows_total"] = sum(rows)
+    files = recorded["files"]
+    if files:
+        totals["first_timestamp"] = files[0].get("first_open_time")
+        totals["last_timestamp"] = files[-1].get("last_open_time")
+        if all(item.get("generation") is not None for item in files):
+            totals["generation"] = max(item["generation"] for item in files)
+    for key, expected in totals.items():
+        if dataset.get(key) is None:
+            incomplete.add(f"dataset.{key}")
+        elif expected is not None and (
+            type(dataset[key]) is not type(expected) or dataset[key] != expected
+        ):
+            raise DataError(DataErrorCode.QUALITY_REPORT_INVALID, f"inconsistent dataset {key}")
+
+
 def _recorded_primary(record: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
     # get_quality_report has verified the fingerprint against the report.
     # The dataset file list and manifest revision are outside that input hash.
@@ -136,12 +189,6 @@ def _recorded_primary(record: dict[str, Any]) -> tuple[dict[str, Any], set[str]]
             not isinstance(digest, str) or not _CONTENT_HASH_RE.fullmatch(digest)
         ):
             raise DataError(DataErrorCode.QUALITY_REPORT_INVALID, "invalid store_content_hash")
-    if not dataset:
-        # A missing or invalid Store produces placeholder lists. Even an
-        # available manifest digest does not turn those into actual evidence.
-        incomplete.update(("months", "files", "revision_files"))
-        return recorded, incomplete
-
     for key in (*_IDENTITY, "store_content_hash"):
         if dataset.get(key) is None:
             incomplete.add(f"dataset.{key}")
@@ -160,34 +207,9 @@ def _recorded_primary(record: dict[str, Any]) -> tuple[dict[str, Any], set[str]]
         entries = recorded[key]
         if entries is None or not _complete_references(entries, fields):
             incomplete.add(key)
-        elif not entries and key != "revision_files":
+        elif not entries and (key != "revision_files" or not dataset):
             incomplete.add(key)
-    if dataset.get("months") is None:
-        incomplete.add("months")
-    files = recorded["files"]
-    if "files" not in incomplete:
-        totals = {
-            "rows_total": sum(item["rows"] for item in files),
-            "first_timestamp": files[0]["first_open_time"],
-            "last_timestamp": files[-1]["last_open_time"],
-        }
-        for key, expected in totals.items():
-            if dataset.get(key) is None:
-                incomplete.add(f"dataset.{key}")
-            elif type(dataset[key]) is not type(expected) or dataset[key] != expected:
-                raise DataError(
-                    DataErrorCode.QUALITY_REPORT_INVALID, f"inconsistent dataset {key}"
-                )
-    if not incomplete.intersection(("months", "files", "generation")):
-        months = recorded["months"]
-        if (
-            dataset["months"] != [month["month"] for month in months]
-            or months != [{key: item[key] for key in _MONTH_FIELDS} for item in files]
-            or recorded["generation"] != max(item["generation"] for item in files)
-        ):
-            raise DataError(
-                DataErrorCode.QUALITY_REPORT_INVALID, "inconsistent monthly file evidence"
-            )
+    _check_monthly_evidence(dataset, recorded, incomplete)
     return recorded, incomplete
 
 
@@ -405,8 +427,8 @@ def check_quality_binding(
                 continue
             if key in incomplete:
                 # A partial list retains its order, length and all known fields.
-                # A report without a dataset has only placeholder lists.
-                if not isinstance(before, list) or not dataset:
+                # Only empty lists without a dataset are placeholders.
+                if not isinstance(before, list) or (not before and not dataset):
                     continue
                 if len(before) == len(after) and not any(
                     _known_change(old, new, tuple(new)) for old, new in zip(before, after)

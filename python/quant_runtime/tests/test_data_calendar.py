@@ -124,6 +124,49 @@ def test_dst_gap_delays_previous_close_into_first_day(tmp_path: Path, override: 
     assert error.value.code == DataErrorCode.CALENDAR_INVALID
 
 
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize("invalid", ["two_days", "inverted"])
+def test_carry_in_session_checks_both_utc_bounds(
+    tmp_path: Path, override: bool, invalid: str,
+) -> None:
+    if invalid == "two_days":
+        # Friday's overnight close shifts from Saturday 23:30 to Sunday 00:30.
+        day, weekday = "2026-03-27", 5
+        session = {"start": "23:45", "end": "23:30"}
+        weekly = [{"weekday": 7, "start": "00:00", "end": "01:00"}]
+    else:
+        # Saturday's opening shifts to Sunday 00:30, after the 00:15 close.
+        day, weekday = "2026-03-28", 6
+        session = {"start": "23:30", "end": "00:15"}
+        weekly = [{"weekday": 1, "start": "12:00", "end": "13:00"}]
+    holidays = []
+    if override:
+        holidays.append({"date": day, "closed": False, "sessions": [session]})
+    else:
+        weekly.append({"weekday": weekday, **session})
+    path = write_calendar(
+        tmp_path, timezone="America/Nuuk", effective_from="2026-03-29",
+        effective_to="2026-03-29", weekly_sessions=weekly, holidays=holidays,
+    )
+    with pytest.raises(DataError) as error:
+        load_calendar(path)
+    assert error.value.code == DataErrorCode.CALENDAR_INVALID
+
+
+def test_disjoint_sessions_can_change_order_during_a_gap(tmp_path: Path) -> None:
+    path = write_calendar(
+        tmp_path, timezone="America/New_York",
+        weekly_sessions=[
+            {"weekday": 7, "start": "02:30", "end": "02:45"},
+            {"weekday": 7, "start": "03:00", "end": "03:15"},
+        ],
+    )
+    calendar = load_calendar(path)
+    assert len(calendar.expected_opens(
+        "M1", utc("2026-03-08T07:00:00Z"), utc("2026-03-08T08:00:00Z"),
+    )) == 30
+
+
 @pytest.mark.parametrize("scenario", ["closed", "replacement", "outside", "touching"])
 def test_weekly_dst_checks_respect_effective_schedule(tmp_path: Path, scenario: str) -> None:
     overrides = {

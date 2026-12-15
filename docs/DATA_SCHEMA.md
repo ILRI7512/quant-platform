@@ -389,8 +389,10 @@ Rules enforced by `load_calendar`:
 - For calendars with both effective dates, the loader checks the UTC
   projection of weekly sessions around offset changes throughout the
   validity window. It applies holiday overrides before checking those
-  intervals and includes overnight sessions from the previous date.
-  A shifted close may touch the next opening but cannot cross it.
+  intervals. An overnight close shifted across a second midnight can
+  still affect the first covered day. Sessions must have positive length
+  and be disjoint in UTC. A close may touch the next opening. A shift
+  can reorder disjoint intervals without making them overlap.
 - A bar is expected only when it lies **fully** inside a session and is aligned to
   the timeframe, so weekend/holiday closures never manufacture expected bars.
   Expected opens are enumerated for `[start, end)` UTC; boundaries are
@@ -732,6 +734,11 @@ to the manifest can produce `manifest_hash_changed`. Relocating identical
 inputs to another root preserves the comparison. A concurrent commit may
 supersede a snapshot before the command returns. There is no global
 transaction across timeframes.
+
+When a historical file list is incomplete, the reader cross-checks the
+remaining month names and any available file metadata. Contradictory
+historical lists are invalid. Nonempty month and revision evidence can
+still show changes even if the dataset summary itself is missing.
 
 The reader checks the effective ordered pairs, including repeated checks and
 automatic M1 selection. It reuses a snapshot for each distinct auxiliary.

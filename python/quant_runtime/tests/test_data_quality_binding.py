@@ -269,6 +269,72 @@ def test_dataset_months_retain_change_without_file_details(tmp_path: Path) -> No
     assert binding["recorded"]["files"] is None
 
 
+@pytest.mark.parametrize(
+    ("remaining", "names"),
+    [
+        ("files", ["2026-02"]), ("inputs", ["2026-02"]),
+        ("files", "2026-01"), ("neither", ["2026-13"]), ("neither", [False]),
+        ("neither", ["2026-01", "2026-01"]),
+    ],
+)
+def test_month_names_are_checked_independently(
+    tmp_path: Path, remaining: str, names: object,
+) -> None:
+    root, _ = base_store(tmp_path, count=5)
+    store = paths(root)
+    quality = build_quality_report(store)
+    if remaining != "files":
+        del quality["dataset"]["files"]
+    if remaining != "inputs":
+        del quality["inputs"]["months"]
+    quality["dataset"]["months"] = names
+    report = persist_quality_report(store, quality)
+    with pytest.raises(DataError) as error:
+        check_quality_binding(store, report["report_id"])
+    assert error.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+
+@pytest.mark.parametrize("conflict", ["path", "generation", "rows_total", "length"])
+def test_partial_file_evidence_cannot_hide_conflicts(tmp_path: Path, conflict: str) -> None:
+    root, _ = base_store(tmp_path, count=5)
+    store = paths(root)
+    quality = build_quality_report(store)
+    dataset = quality["dataset"]
+    del dataset["months"], dataset["files"][0]["sha256"]
+    del quality["inputs"]["months"][0]["bytes"]
+    if conflict == "length":
+        dataset["files"].append(dict(dataset["files"][0], month="2026-02"))
+    elif conflict == "rows_total":
+        dataset["rows_total"] += 1
+    elif conflict == "generation":
+        dataset["files"][0]["generation"] += 1
+    else:
+        dataset["files"][0]["path"] = "other.parquet"
+    report = persist_quality_report(store, quality)
+    with pytest.raises(DataError) as error:
+        check_quality_binding(store, report["report_id"])
+    assert error.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_missing_dataset_keeps_nonempty_file_evidence(tmp_path: Path, partial: bool) -> None:
+    root, _ = base_store(tmp_path, count=5)
+    store = paths(root)
+    import_bars(root, [bar(BASE, close=2010)])
+    quality = build_quality_report(store)
+    del quality["dataset"]
+    if partial:
+        del quality["inputs"]["months"][0]["sha256"]
+        del quality["inputs"]["revision_files"][0]["sha256"]
+    report = persist_quality_report(store, quality)
+    before = check_quality_binding(store, report["report_id"])["quality_binding"]
+    assert before["reasons"] == ["primary_evidence_missing"]
+    import_bars(root, [bar(BASE, close=2011), bar(BASE + MONTH_MS)])
+    binding = check_quality_binding(store, report["report_id"])["quality_binding"]
+    assert binding["state"] == "UNVERIFIABLE"
+    assert {"months_changed", "revision_files_changed"} <= set(binding["reasons"])
+
+
 def test_previously_missing_store_does_not_imply_a_file_change(tmp_path: Path) -> None:
     store = paths(tmp_path / "data")
     report = persist(store.root, None, bars(5))

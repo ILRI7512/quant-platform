@@ -41,17 +41,22 @@ quant-data verify --root $root --timeframe M1 --quality --report-id $id --calend
 - 即使历史记录没有可选 ISO 文字，也验证非空毫秒值能否表示 UTC 时间。对照实际存在的 `coverage.requested_*`，不混用推断区间。
 - 两份文件明细缺失时，仍用历史月份序列识别增减。结果保留证据不足和已知差异。
 
+在[第二版提交](https://github.com/ILRI7512/quant-platform/commit/6c11126499cdf2506abb874238984599293fe830)的[推送检查](https://github.com/ILRI7512/quant-platform/actions/runs/49478030505)与[PR 检查](https://github.com/ILRI7512/quant-platform/actions/runs/49478038342)通过后，复审又确认两组 P2 和一项 P3。已补充以下回归。
+
+- 如果会话跨夜后收盘因跳时再次越过午夜，检查实际落入首日的完整 UTC 起止。拒绝起止倒置或重叠。按 UTC 排序后，时段仅改变顺序且仍各自独立时允许加载。
+- 对仍存在的月份名称、文件列表和行数等证据分别核对。矛盾时返回报告损坏，避免误报 Store 变化。即使整个历史数据集摘要缺失，非空月份或修订明细仍可证明确有变化，最终状态维持 `UNVERIFIABLE`。
+
 ## 本地验证
 
 以下命令使用当前分支源码。Python 从 `python/quant_runtime` 运行，`PYTHONPATH` 指向该目录下的 `src` 和 `tests`。Rust 和集成脚本从根目录运行，Web 从 `web` 运行。
 
 | 检查 | 结果 |
 | --- | --- |
-| 日历、质量、历史报告、绑定、Store schema、校验与 CLI 共九个文件 | 349 项通过 |
-| `python -m pytest tests -q -rs` | 681 项通过，10 项等待引擎端点，均来自 `test_integration.py` |
+| 日历、质量、历史报告、绑定、Store schema、校验与 CLI 共九个文件 | 366 项通过 |
+| `python -m pytest tests -q -rs` | 698 项通过，10 项等待引擎端点，均来自 `test_integration.py` |
 | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo build --workspace --all-targets` | 均成功。Windows 构建日志有链接器创建库的输出提示 |
 | `npm run typecheck`、`npm run lint`、`npm run build`、`npm test` | 均成功。离线 256 项通过，依赖测试引擎及特定配置的 28 项在集成阶段分组验证 |
-| `pwsh -NoProfile -File scripts/integration.ps1` | 退出 0，输出 `All integration stages passed`。Rust 工作区 452 项通过，真实引擎下 Python 691 项通过 |
+| `pwsh -NoProfile -File scripts/integration.ps1` | 退出 0，输出 `All integration stages passed`。Rust 工作区 452 项通过，真实引擎下 Python 708 项通过 |
 | Web 实际传输、日志淘汰、崩溃恢复和鉴权 | 开放策略 277 项通过，日志专项 2 项通过，恢复后 21 项通过，强制鉴权 24 项通过。鉴权阶段另跑 Python 集成 10 项通过。各阶段存在重叠，不累加为独立用例数 |
 
 真实 CLI 子进程使用临时合成样本验证 M1、M5、M15、H1、H4 的匹配状态与原质量。M1 缺日历时两个命令分别返回 0 和 6，仅更改 manifest 排版时也分别返回 0 和 6，历史验证依然成功。Windows 独占报告文件或目录时两个命令均返回 6 和 `store_io`。
