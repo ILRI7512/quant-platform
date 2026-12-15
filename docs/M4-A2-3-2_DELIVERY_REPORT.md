@@ -1,7 +1,3 @@
-M4-A2-3.2 READY FOR REVIEW
-
-PR CI passed on `b8f43ef`. The local review fixes below require a new CI run.
-
 # M4-A2-3.2 质量报告持久化与历史追踪交付报告
 
 日期：2026-12-13（UTC）
@@ -11,10 +7,46 @@ PR CI passed on `b8f43ef`. The local review fixes below require a new CI run.
 Pull Request：#17（OPEN，未合并）
 基线：`74a9e11fe810193873b681227319010959027838`
 
-## 2026-12-15 审查修复
+## 2026-12-15 第二轮审查修复
+
+本轮基于 `f9e46cd` 修复 5 项 P1 和 3 项 P2。原提交的
+[Push #87](https://github.com/ILRI7512/quant-platform/actions/runs/49459636156)
+与 [PR #88](https://github.com/ILRI7512/quant-platform/actions/runs/49459641486)
+均成功。新提交的结果以 [PR #17 的 Checks](https://github.com/ILRI7512/quant-platform/pull/17/checks)
+为准。下方第一轮记录和第 1–17 节保留历史交付时的版本、行号和验证数据。
+
+| 问题 | 修复及回归验证 |
+| --- | --- |
+| P1-1 报告根目录重定向 | 从解析后的数据根逐段检查，拒绝指向 `market` 的报告根联接。对真实目录联接验证 Store 的文件哈希、目录集合均未变化。 |
+| P1-2 Windows 目录别名 | 拒绝盘符、设备名、尾点和尾空格，检查磁盘上已有目录的大小写。创建目录后和发布前均重新校验。 |
+| P1-3 自动检查及辅助数据版本 | 记录实际检查组合及各辅助周期的 generation、manifest SHA 和内容哈希。自动启用 M1 导致检查范围改变时不可比。即使聚合不变，辅助版本变更也会产生新 ID。 |
+| P1-4 并发提交 | 解析和哈希共享同一份 manifest 字节。测试在读文件期间对主周期、辅助周期分别导入新一代，确认原快照的代次和 SHA 仍一致。 |
+| P1-5 明细截断 | 501 条降到 500 条时，报告保留两侧总数并指出总数发生变化。任一侧截断即返回 `NOT_COMPARABLE` 和 `findings_truncated`，明细差异及质量变化推断为 `null`。 |
+| P2-1 目录层级错位 | 报告位于根目录、少一级或多一级均计入无效项，可按 ID 诊断。 |
+| P2-2 临时文件越界 | JSON 与临时文件共用遍历逻辑，不进入链接目录，过滤解析到根外的文件。 |
+| P2-3 计数一致性 | 摘要与内嵌计数、明细严重度及遗漏数必须一致，重新计算整份文件的哈希也无法掩盖两组计数矛盾。 |
+
+报告封装版本保持 1。新跨周期报告使用第 2 版输入指纹，未执行跨周期检查的报告沿用
+第 1 版。旧跨周期报告可以读取并验证，但缺少辅助身份时不能推断数据未变化。
+各周期独立取快照。未新增写锁、Store 写入、清理逻辑或跨周期事务。
+字段与兼容性规则见 [DATA_SCHEMA.md §3.1.4](DATA_SCHEMA.md#314-persisted-quality-reports-and-comparison-m4-a2-32-implemented)。
+
+### 第二轮本地验证
+
+Windows、Python 3.13.5。全部行情用例使用隔离的合成数据。
+
+| 命令或阶段 | 结果 |
+| --- | --- |
+| `python -m pytest tests/test_data_quality_reports.py tests/test_data_quality.py -q` | 107 项通过，含 68 项报告测试、39 项质量引擎测试 |
+| `python -m pytest tests -q` | 485 项通过，10 项等待本地引擎 |
+| Rust 格式、Clippy 和工作区全目标构建 | 均通过 |
+| Web 类型检查、lint、构建与单元测试 | 均通过，256 项通过，28 项跳过 |
+| `pwsh -NoProfile -File scripts/integration.ps1` | 退出 0。Rust 工作区测试通过，Python 连接真实引擎后 495 项全部通过，Web 传输 277 项通过、7 项跳过。日志淘汰、进程崩溃恢复和鉴权阶段均通过。 |
+
+## 2026-12-15 第一轮审查修复
 
 本次在 `20b673a` 上复现并修复了两项 P1。第 1–17 节中的原始提交、测试计数和
-CI 记录保留为首次交付证据。以下变更尚无远端 CI 结果。
+CI 记录保留为首次交付证据。第一轮提交为 `f9e46cd`。
 
 - 比较时逐项核对 `fingerprint.input.quality_options`。变更 `auto_cross` 或
   `cross_timeframes` 会返回 `NOT_COMPARABLE` 和原因 `quality_options_changed`。

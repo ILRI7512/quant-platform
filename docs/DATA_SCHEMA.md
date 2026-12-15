@@ -484,6 +484,16 @@ audit file. Writing a report never modifies `data/market` and never takes the
 store write lock. Deleting the whole `quality-reports` directory loses audit
 history only; it does not corrupt the store.
 
+The resolved data root anchors both publication and history lookup. The
+`quality-reports` directory itself must be a real child of that root. A
+redirected report root is rejected even if it points back into the data root.
+Publication checks each existing component, rechecks after directory creation
+and before linking, and rejects aliases such as a Windows drive specifier,
+reserved device, trailing dot or space, or an existing name with different
+case. An invalid path argument exits 2. The directory must be under operator
+control during publication. Path checks alone cannot prevent a privileged
+process from swapping directories during a system call.
+
 Report schema version 1 contains at least:
 
 | Field | Meaning |
@@ -498,6 +508,7 @@ Report schema version 1 contains at least:
 | `quality_engine_version` | Rule/engine version used |
 | `quality_status` | One of `PASS`, `PASS_WITH_WARNINGS`, `INCOMPLETE`, `INVALID`, `UNKNOWN` |
 | `findings` | The engine's issues, copied verbatim |
+| `counts` | Exact copy of the engine counts. Severity counts cover retained findings. `total` includes `issues_omitted`. |
 | `quality_report` | The complete read-only A2-3.1 report payload |
 | `fingerprint` | `fingerprint_schema_version`, `input` and `quality_content_hash` |
 | `report_hash` | SHA-256 over the record without `report_hash` |
@@ -516,6 +527,29 @@ The **input fingerprint** records the inputs used to evaluate the dataset.
 - `generation`, `manifest_hash` and `store_content_hash`
 - Requested `from_ms` and `to_ms`
 - Calendar version, status and file SHA-256
+
+Each evaluated timeframe uses one manifest snapshot. The reader hashes the
+same bytes it parses, then validates the files named by that manifest. If a
+writer commits again during evaluation, the recorded generation and hash
+still refer to the same snapshot. Independent timeframes have independent
+commit points. No Store write lock or global transaction is involved.
+
+New reports with cross-timeframe checks use `input_schema_version=2`. The
+report envelope and outer fingerprint stay at version 1. The input includes
+two ordered lists with one entry per check, preserving duplicate requests.
+
+- `effective_cross_checks` contains the actual target and reference timeframes,
+  including automatic M1 checks.
+- `auxiliary_inputs` mirrors each check's `auxiliary_input`. It records the
+  other timeframe, generation, manifest SHA-256 and Store content hash.
+  A missing or inapplicable input retains the timeframe with null identity
+  fields. An invalid dataset retains the manifest SHA-256 if bytes were read.
+
+Reports without cross-checks retain their version 1 inputs and IDs. Existing
+version 1 cross-check reports remain readable and verifiable using their
+original fingerprints. The reader never reconstructs historical inputs from
+the current Store. A repeated evaluation of an old cross-check creates a new
+ID with the extra evidence.
 
 The **quality content hash** is the SHA-256 of the canonical engine report with
 `generated_at` removed. To reproduce `report_id`, hash the entire `fingerprint`
@@ -562,9 +596,12 @@ quant-data quality compare --base <id> --target <id> [--json]
 `--persist` it writes the immutable report and prints `written`, `idempotent`,
 `report_id` and `quality_report`. `list` filters requested-range overlap using
 half-open intervals; `created-from`/`created-to` filter creation time.
-History commands ignore links that resolve outside the report root. The
-`source`, `symbol` and `timeframe` in a record must match its path. A misplaced
-report or a non-finite JSON number makes that report invalid. Both `list` and
+History scans skip linked subdirectories and exclude files outside the report
+root, including orphan temporary files. A report must have exactly three
+parent components under that root, matching `source`, `symbol` and `timeframe`.
+A misplaced report, non-finite number, or mismatched count makes that report
+invalid. Counts must be non-negative integers and agree with the retained
+findings and omitted count even if the file hash is recomputed. Both `list` and
 `verify` continue scanning other reports. `verify` recomputes the record hash
 and fingerprint and exits 6 on failure. `show` returns 4 for a missing report
 and 6 for an invalid one.
@@ -578,6 +615,21 @@ the recorded options for both reports. Any incompatibility returns
 `NOT_COMPARABLE` with `findings`, `change_summary.findings_changed` and
 `change_summary.quality_result_changed` set to `null`. The recorded statuses
 alone cannot establish an improvement or regression.
+
+Further reasons for `NOT_COMPARABLE` protect against incomplete evidence.
+
+| Reason | Meaning |
+| --- | --- |
+| `effective_cross_checks_changed` | The requested options stayed the same but the actual check pairs changed, e.g. when M1 became available. |
+| `auxiliary_inputs_unavailable` | A historical cross-check lacks auxiliary snapshots. Auxiliary changes are unknown. `data_changed` is null unless a primary change is known. |
+| `findings_truncated` | At least one report omitted issues. The total and omitted counts are still shown in `dimensions.findings_total` and `dimensions.issues_omitted`. |
+
+The summary includes `effective_cross_checks_changed`, `auxiliary_data_changed`
+and `findings_total_changed`. When options differ, auxiliary data changes are
+assessed only for shared timeframes. With unchanged options, a change in
+automatic M1 availability counts as a data change. A revision to an auxiliary
+dataset can change the report ID and `data_changed` even when the aggregate
+and all findings are unchanged.
 
 For comparable reports, the command compares findings as a multiset, counting
 added, resolved and persistent findings. The dimensions include `generation`,

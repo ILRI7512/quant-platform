@@ -14,11 +14,12 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from .calendar import CALENDAR_STATUSES
 from .contract import SUPPORTED_SYMBOL, SOURCE, iso_utc, parse_utc_ms
@@ -165,6 +166,14 @@ def _optional_ms(value: object, field: str) -> int | None:
     return value
 
 
+def _windows_alias(value: str) -> bool:
+    if ":" in value or value.endswith((" ", ".")):
+        return True
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(value)
+    return Path(value).is_reserved()  # Python 3.11 and 3.12
+
+
 def _safe_component(value: str, field: str) -> str:
     if (
         not isinstance(value, str)
@@ -173,6 +182,7 @@ def _safe_component(value: str, field: str) -> str:
         or "/" in value
         or "\\" in value
         or "\x00" in value
+        or (os.name == "nt" and _windows_alias(value))
     ):
         raise DataError(
             DataErrorCode.INVALID_ARGUMENT,
@@ -190,19 +200,37 @@ def _report_id(value: object) -> str:
     return value
 
 
+def _is_link_or_reparse(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def _resolve_child(base: Path, *parts: str) -> Path:
-    resolved_base = base.resolve()
-    candidate = resolved_base.joinpath(*parts)
-    resolved = candidate.resolve()
-    if os.name == "nt" and not resolved.is_relative_to(resolved_base):
-        # A concurrent mkdir can leave the extended path prefix on a missing
-        # child only. Resolve again against the same root, never strip a prefix.
-        resolved = candidate.resolve()
-    if not resolved.is_relative_to(resolved_base):
-        raise DataError(
-            DataErrorCode.INVALID_ARGUMENT,
-            "quality-report path escapes the quality-report root",
-        )
+    # The caller anchors the path at the resolved data root. Never treat a
+    # redirected child (including quality-reports itself) as a new trust root.
+    candidate = base
+    for part in parts:
+        candidate = candidate / part
+        try:
+            try:
+                info = candidate.lstat()
+            except FileNotFoundError:
+                # Missing components are checked again after mkdir. Resolving
+                # a missing Windows path concurrently with mkdir is unreliable.
+                continue
+            # Path equality on Windows folds case. The stored identity must
+            # instead match the spelling returned by the directory scan.
+            if _is_link_or_reparse(info) or candidate.resolve(strict=True).parts != candidate.parts:
+                raise DataError(
+                    DataErrorCode.INVALID_ARGUMENT,
+                    "quality-report path is redirected or has a different spelling",
+                )
+        except (OSError, RuntimeError) as exc:
+            raise DataError(
+                DataErrorCode.STORE_IO,
+                "quality-report path could not be verified",
+            ) from exc
     return candidate
 
 
@@ -231,7 +259,7 @@ class QualityReportPaths:
 
     @property
     def reports_root(self) -> Path:
-        return self.root / REPORTS_DIRNAME
+        return _report_root(self.root)
 
     @property
     def dataset_dir(self) -> Path:
@@ -252,6 +280,53 @@ def quality_content_hash(report: Mapping[str, Any]) -> str:
     return _sha256_value(normalized)
 
 
+def _cross_inputs(
+    report: Mapping[str, Any],
+) -> tuple[list[dict[str, str]], list[dict[str, Any]] | None]:
+    """Return ordered evaluated pairs and their snapshots, or None for legacy pairs."""
+    cross = report.get("cross_timeframe")
+    if cross is None:
+        return [], []
+    entries = _as_mapping(cross, "cross_timeframe").get("reports")
+    if not isinstance(entries, list) or not entries:
+        raise _invalid("cross_timeframe.reports must be a non-empty list")
+    checks: list[dict[str, str]] = []
+    snapshots: list[dict[str, Any]] = []
+    for entry in entries:
+        item = _as_mapping(entry, "cross_timeframe report")
+        target = _as_text(item.get("target_timeframe"), "target_timeframe")
+        reference = _as_text(item.get("reference_timeframe"), "reference_timeframe")
+        if target == reference or report.get("timeframe") not in (target, reference):
+            raise _invalid("cross-timeframe pair does not match the primary dataset")
+        checks.append({"target_timeframe": target, "reference_timeframe": reference})
+        if "auxiliary_input" not in item:
+            continue  # v1 reports recorded the pair but no auxiliary identity.
+        snapshot = _as_mapping(item["auxiliary_input"], "auxiliary_input")
+        _require(
+            snapshot,
+            ("timeframe", "generation", "manifest_hash", "store_content_hash"),
+            "auxiliary_input",
+        )
+        other = reference if target == report["timeframe"] else target
+        if snapshot["timeframe"] != other:
+            raise _invalid("auxiliary_input does not match the cross-timeframe pair")
+        generation = _as_int_or_none(snapshot["generation"], "auxiliary_input.generation")
+        manifest = _as_sha_or_none(snapshot["manifest_hash"], "auxiliary_input.manifest_hash")
+        content = snapshot["store_content_hash"]
+        if content is not None and (
+            not isinstance(content, str) or not _CONTENT_HASH_RE.fullmatch(content)
+        ):
+            raise _invalid("invalid auxiliary_input.store_content_hash")
+        if (generation is None) != (content is None) or (
+            generation is not None and manifest is None
+        ):
+            raise _invalid("incomplete auxiliary dataset identity")
+        snapshots.append(snapshot)
+    if snapshots and len(snapshots) != len(checks):
+        raise _invalid("only some cross-timeframe checks have auxiliary inputs")
+    return checks, snapshots or None
+
+
 def compute_report_input_fingerprint(
     report: Mapping[str, Any],
     *,
@@ -266,7 +341,7 @@ def compute_report_input_fingerprint(
     inputs = _as_mapping(report.get("inputs"), "quality_report.inputs")
     dataset = report.get("dataset")
     dataset_obj = {} if dataset is None else _as_mapping(dataset, "quality_report.dataset")
-    return {
+    fingerprint: dict[str, Any] = {
         "input_schema_version": 1,
         "report_schema_version": int(report_schema_version),
         "quality_engine_version": _as_text(
@@ -305,6 +380,13 @@ def compute_report_input_fingerprint(
             "auto_cross": bool(auto_cross),
         },
     }
+    # Keep v1 IDs for reports without cross-checks and for legacy verification.
+    checks, snapshots = _cross_inputs(report)
+    if checks and snapshots is not None:
+        fingerprint["input_schema_version"] = 2
+        fingerprint["effective_cross_checks"] = checks
+        fingerprint["auxiliary_inputs"] = snapshots
+    return fingerprint
 
 
 def compute_report_fingerprint(
@@ -373,6 +455,11 @@ def build_report_record(
         cross_timeframes=cross_timeframes,
         auto_cross=auto_cross,
     )
+    if (
+        report.get("cross_timeframe") is not None
+        and "auxiliary_inputs" not in fingerprint["input"]
+    ):
+        raise _invalid("new cross-timeframe reports require auxiliary dataset identities")
     record: dict[str, Any] = {
         "report_schema_version": REPORT_SCHEMA_VERSION,
         "report_id": _report_id_for_fingerprint(fingerprint),
@@ -466,9 +553,6 @@ def _validate_record(
         isinstance(item, Mapping) for item in findings
     ):
         raise _invalid("findings must be a list of objects")
-    counts = record.get("counts")
-    if not isinstance(counts, Mapping):
-        raise _invalid("counts must be an object")
 
     fingerprint = _as_mapping(record.get("fingerprint"), "fingerprint")
     _require(
@@ -500,6 +584,28 @@ def _validate_record(
         raise _invalid("quality_status does not match the quality report")
     if quality.get("issues") != findings:
         raise _invalid("findings do not match the quality report")
+    counts = _as_mapping(record.get("counts"), "counts")
+    quality_counts = _as_mapping(quality.get("counts"), "quality_report.counts")
+    _require(counts, ("errors", "warnings", "info", "issues_omitted", "total"), "counts")
+    for values in (counts, quality_counts):
+        if any(type(value) is not int or value < 0 for value in values.values()):
+            raise _invalid("counts must contain only non-negative integers")
+    if counts != quality_counts:
+        raise _invalid("counts do not match the quality report")
+    # The engine counts severities only for retained issues (quality._finalize).
+    severities: Counter[str] = Counter()
+    for finding in findings:
+        severity = finding.get("severity")
+        if severity not in ("error", "warning", "info"):
+            raise _invalid("unknown finding severity")
+        severities[severity] += 1
+    if (
+        counts["errors"] != severities["error"]
+        or counts["warnings"] != severities["warning"]
+        or counts["info"] != severities["info"]
+        or counts["total"] != len(findings) + counts["issues_omitted"]
+    ):
+        raise _invalid("counts are inconsistent with retained and omitted findings")
     if quality.get("source") != source or quality.get("symbol") != symbol:
         raise _invalid("quality report identity does not match the record")
     if quality.get("timeframe") != timeframe:
@@ -655,6 +761,8 @@ def _publish_record(
             "quality report directory could not be created",
         ) from exc
 
+    # Recheck the actual directory names after any concurrent first writers.
+    target = paths.report_path(identifier)
     if target.exists():
         existing = _adopt_existing(target, record, expected_id=identifier)
         return {
@@ -678,6 +786,7 @@ def _publish_record(
             os.fsync(handle.fileno())
         temp_path = Path(temp_name)
         load_quality_report(temp_path, expected_id=identifier)
+        target = paths.report_path(identifier)
         try:
             os.link(temp_path, target)
         except FileExistsError:
@@ -813,7 +922,35 @@ def _summary(record: Mapping[str, Any], path: Path | None, base: Path) -> dict[s
 
 
 def _report_root(root: Path) -> Path:
-    return (root / REPORTS_DIRNAME).resolve()
+    return _resolve_child(root.resolve(), REPORTS_DIRNAME)
+
+
+def _history_files(base: Path, pattern: str) -> Iterator[Path]:
+    # Prune links before descending, including Windows junctions on Python 3.11.
+    pending = [base]
+    while pending:
+        directory = pending.pop()
+        try:
+            if directory.resolve(strict=True) != directory:
+                continue
+            children = list(directory.iterdir())
+        except (OSError, RuntimeError):
+            continue
+        for path in children:
+            try:
+                info = path.lstat()
+                if stat.S_ISDIR(info.st_mode):
+                    if not _is_link_or_reparse(info):
+                        pending.append(path)
+                elif (
+                    path.match(pattern)
+                    and base in path.resolve(strict=True).parents
+                    and path.is_file()
+                ):
+                    yield path
+            except (OSError, RuntimeError):
+                # Broken links and symlink loops are not report candidates.
+                continue
 
 
 def _matching_report_paths(
@@ -824,25 +961,20 @@ def _matching_report_paths(
     symbol: str | None,
     timeframe: str | None,
 ) -> list[Path]:
-    if not base.is_dir():
-        return []
     found: list[Path] = []
-    for path in base.rglob(pattern):
-        parts = path.relative_to(base).parts
-        if len(parts) != 4 or path.name.startswith("."):
+    filters = (source, symbol, timeframe)
+    for path in _history_files(base, pattern):
+        if path.name.startswith("."):
             continue
-        if source is not None and parts[0] != source:
+        # Leave depth validation to _validate_report_location so misplaced files
+        # are diagnosed as invalid by both scans and single-id lookups.
+        parts = path.parent.relative_to(base).parts
+        if any(
+            value is not None and (index >= len(parts) or parts[index] != value)
+            for index, value in enumerate(filters)
+        ):
             continue
-        if symbol is not None and parts[1] != symbol:
-            continue
-        if timeframe is not None and parts[2] != timeframe:
-            continue
-        try:
-            if base in path.resolve(strict=True).parents and path.is_file():
-                found.append(path)
-        except (OSError, RuntimeError):
-            # Broken links and symlink loops are not report candidates.
-            continue
+        found.append(path)
     return found
 
 
@@ -869,10 +1001,8 @@ def _scan_reports(
     orphans: list[str] = []
     if not base.is_dir():
         return base, valid, invalid, orphans
-    for needle in ("*.tmp", ".*.tmp"):
-        for path in base.rglob(needle):
-            if path.is_file():
-                orphans.append(_relative(path, base))
+    for path in _history_files(base, "*.tmp"):
+        orphans.append(_relative(path, base))
     loaded: list[tuple[Path, dict[str, Any]]] = []
     seen: Counter[str] = Counter()
     for path in _matching_report_paths(
@@ -1217,6 +1347,16 @@ def compare_quality_reports(
     )
     if options["changed"]:
         reasons.append("quality_options_changed")
+    base_checks, base_aux = _cross_inputs(base["quality_report"])
+    target_checks, target_aux = _cross_inputs(target["quality_report"])
+    checks = _dimension(base_checks, target_checks)
+    if checks["changed"] and not options["changed"]:
+        reasons.append("effective_cross_checks_changed")
+    legacy_cross = base_aux is None or target_aux is None
+    if legacy_cross:
+        reasons.append("auxiliary_inputs_unavailable")
+    if base["counts"]["issues_omitted"] or target["counts"]["issues_omitted"]:
+        reasons.append("findings_truncated")
     comparable = not reasons
 
     dimensions = {
@@ -1239,6 +1379,12 @@ def compare_quality_reports(
             base["quality_engine_version"], target["quality_engine_version"]
         ),
         "quality_options": options,
+        "effective_cross_checks": checks,
+        "auxiliary_inputs": _dimension(base_aux, target_aux),
+        "findings_total": _dimension(base["counts"]["total"], target["counts"]["total"]),
+        "issues_omitted": _dimension(
+            base["counts"]["issues_omitted"], target["counts"]["issues_omitted"]
+        ),
         "report_schema_version": _dimension(
             base["report_schema_version"], target["report_schema_version"]
         ),
@@ -1246,10 +1392,23 @@ def compare_quality_reports(
             base["quality_status"], target["quality_status"]
         ),
     }
-    data_changed = any(
+    primary_changed = any(
         dimensions[key]["changed"]
         for key in ("generation", "manifest_hash", "store_content_hash")
     )
+    if legacy_cross:
+        auxiliary_changed = None
+    elif options["changed"]:
+        # New requests alone do not prove a data change. Compare shared inputs.
+        previous = {item["timeframe"]: item for item in base_aux}
+        auxiliary_changed = any(
+            item["timeframe"] in previous and item != previous[item["timeframe"]]
+            for item in target_aux
+        )
+    else:
+        # With identical options, M1 availability itself affects auto-cross.
+        auxiliary_changed = base_aux != target_aux
+    data_changed = primary_changed or auxiliary_changed
     calendar_changed = any(
         dimensions[key]["changed"]
         for key in ("calendar_version", "calendar_status", "calendar_sha256")
@@ -1257,6 +1416,9 @@ def compare_quality_reports(
     status_changed = dimensions["quality_status"]["changed"]
     summary = {
         "data_changed": data_changed,
+        "auxiliary_data_changed": auxiliary_changed,
+        "effective_cross_checks_changed": checks["changed"],
+        "findings_total_changed": dimensions["findings_total"]["changed"],
         "calendar_changed": calendar_changed,
         "quality_engine_changed": dimensions["quality_engine_version"]["changed"],
         "quality_options_changed": options["changed"],

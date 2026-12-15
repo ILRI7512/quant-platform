@@ -20,8 +20,9 @@ certificate for the whole dataset.
 
 from __future__ import annotations
 
+import hashlib
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from .calendar import (
@@ -32,8 +33,8 @@ from .calendar import (
 )
 from .contract import iso_utc, validate_bar
 from .errors import DataError, DataErrorCode
-from .store import StorePaths, ValidatedStore, load_validated_store
-from .store_manifest import Manifest, read_manifest, sha256_file
+from .store import StorePaths, ValidatedStore, validate_manifest_files
+from .store_manifest import Manifest, parse_manifest_bytes, read_manifest_bytes
 from .timeframes import TIMEFRAME_ORDER, is_aligned, timeframe_ms
 
 
@@ -537,25 +538,32 @@ def _dataset_payload(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _ManifestSnapshot:
+    """Bind the digest to the bytes parsed, even if a writer replaces the file."""
+
+    manifest: Manifest | None = None
+    sha256: str | None = None
+    error: DataError | None = None
+
+    @classmethod
+    def read(cls, paths: StorePaths) -> _ManifestSnapshot:
+        digest = None
+        try:
+            raw = read_manifest_bytes(paths.dataset_dir)
+            if raw is None:
+                return cls()
+            digest = hashlib.sha256(raw).hexdigest()
+            return cls(manifest=parse_manifest_bytes(raw), sha256=digest)
+        except DataError as exc:
+            return cls(sha256=digest, error=exc)
+
+
 def _inputs_payload(
-    dataset: ValidatedStore | None,
-    paths: StorePaths,
+    dataset: ValidatedStore,
+    manifest_sha: str | None,
     calendar: TradingCalendar,
 ) -> dict[str, Any]:
-    manifest_sha: str | None = None
-    if paths.manifest_path.is_file():
-        try:
-            manifest_sha = sha256_file(paths.manifest_path)
-        except OSError:
-            manifest_sha = None
-    if dataset is None:
-        return {
-            "manifest_sha256": manifest_sha,
-            "months": [],
-            "revision_files": [],
-            "calendar_sha256": calendar.file_sha256,
-            "store_content_hash": None,
-        }
     manifest = dataset.manifest
     return {
         "manifest_sha256": manifest_sha,
@@ -687,6 +695,7 @@ def _invalid_report(
     rule_version: str,
     now_ms: int,
     exc: DataError,
+    manifest_sha: str | None,
 ) -> dict[str, Any]:
     issues = _IssueCollector()
     issues.add(
@@ -696,7 +705,7 @@ def _invalid_report(
         {"code": exc.code.value, **dict(exc.details)},
     )
     payload = _skeleton(paths, calendar, start_ms, end_ms, rule_version, now_ms)
-    payload["inputs"] = _inputs_payload(None, paths, calendar)
+    payload["inputs"]["manifest_sha256"] = manifest_sha
     payload["coverage"] = {
         "requested_from": _iso(start_ms),
         "requested_to": _iso(end_ms),
@@ -732,7 +741,6 @@ def _missing_report(
         {"dataset_dir": str(paths.dataset_dir)},
     )
     payload = _skeleton(paths, calendar, start_ms, end_ms, rule_version, now_ms)
-    payload["inputs"] = _inputs_payload(None, paths, calendar)
     payload["coverage"] = {
         "requested_from": _iso(start_ms),
         "requested_to": _iso(end_ms),
@@ -760,6 +768,7 @@ def _empty_report(
     rule_version: str,
     now_ms: int,
     manifest: Manifest,
+    manifest_sha: str | None,
 ) -> dict[str, Any]:
     issues = _IssueCollector()
     issues.add(
@@ -787,7 +796,7 @@ def _empty_report(
             manifest.quality_status, manifest.quality_status
         ),
     }
-    payload["inputs"] = _inputs_payload(None, paths, calendar)
+    payload["inputs"]["manifest_sha256"] = manifest_sha
     payload["coverage"] = {
         "requested_from": _iso(start_ms),
         "requested_to": _iso(end_ms),
@@ -865,19 +874,6 @@ def _resolve_cross_targets(
     return pairs
 
 
-def _load_aux_store(paths: StorePaths, timeframe: str) -> tuple[StorePaths, ValidatedStore | None, DataError | None]:
-    aux = StorePaths(
-        root=paths.root,
-        source=paths.source,
-        symbol=paths.symbol,
-        timeframe=timeframe,
-    )
-    try:
-        return aux, load_validated_store(aux, required=False), None
-    except DataError as exc:
-        return aux, None, exc
-
-
 def _aggregate_reference(
     reference_map: Mapping[int, Any],
     target_timestamp: int,
@@ -915,10 +911,21 @@ def _cross_timeframe_report(
     start_ms: int | None,
     end_ms: int | None,
     issues: _IssueCollector,
+    snapshots: dict[str, _ManifestSnapshot],
 ) -> dict[str, Any]:
+    primary_is_target = target_tf == paths.timeframe
+    aux_tf = reference_tf if primary_is_target else target_tf
+    aux_role = "reference" if primary_is_target else "target"
+    auxiliary_input: dict[str, Any] = {
+        "timeframe": aux_tf,
+        "generation": None,
+        "manifest_hash": None,
+        "store_content_hash": None,
+    }
     result: dict[str, Any] = {
         "target_timeframe": target_tf,
         "reference_timeframe": reference_tf,
+        "auxiliary_input": auxiliary_input,
         "status": STATUS_UNKNOWN,
         "reason": None,
         "target_bars": 0,
@@ -949,51 +956,39 @@ def _cross_timeframe_report(
         )
         return result
 
-    if target_tf == paths.timeframe:
-        target_store = dataset
-    else:
-        _target_paths, target_store, target_error = _load_aux_store(paths, target_tf)
-        if target_error is not None:
-            result["reason"] = f"target dataset is not readable: {target_error.message}"
+    aux_paths = replace(paths, timeframe=aux_tf)
+    # Repeated checks share a manifest, without caching all timeframes' bars.
+    if aux_tf not in snapshots:
+        snapshots[aux_tf] = _ManifestSnapshot.read(aux_paths)
+    snapshot = snapshots[aux_tf]
+    auxiliary_input["manifest_hash"] = snapshot.sha256
+    try:
+        if snapshot.error is not None:
+            raise snapshot.error
+        if snapshot.manifest is None:
+            result["reason"] = f"{aux_role} dataset is missing: {aux_tf}"
             issues.add(
-                "cross_timeframe_target_unreadable",
+                f"cross_timeframe_{aux_role}_missing",
                 "warning",
-                result["reason"],
-                {"code": target_error.code.value, "target": target_tf},
+                f"{aux_role} timeframe dataset is missing; cross-check cannot be performed",
+                {aux_role: aux_tf},
             )
             return result
-        if target_store is None:
-            result["reason"] = f"target dataset is missing: {target_tf}"
-            issues.add(
-                "cross_timeframe_target_missing",
-                "warning",
-                "target timeframe dataset is missing; cross-check cannot be performed",
-                {"target": target_tf},
-            )
-            return result
+        aux_store = validate_manifest_files(aux_paths, snapshot.manifest)
+    except DataError as exc:
+        result["reason"] = f"{aux_role} dataset is not readable: {exc.message}"
+        issues.add(
+            f"cross_timeframe_{aux_role}_unreadable",
+            "warning",
+            result["reason"],
+            {"code": exc.code.value, aux_role: aux_tf},
+        )
+        return result
 
-    if reference_tf == paths.timeframe:
-        reference_store = dataset
-    else:
-        _reference_paths, reference_store, reference_error = _load_aux_store(paths, reference_tf)
-        if reference_error is not None:
-            result["reason"] = f"reference dataset is not readable: {reference_error.message}"
-            issues.add(
-                "cross_timeframe_reference_unreadable",
-                "warning",
-                result["reason"],
-                {"code": reference_error.code.value, "reference": reference_tf},
-            )
-            return result
-        if reference_store is None:
-            result["reason"] = f"reference dataset is missing: {reference_tf}"
-            issues.add(
-                "cross_timeframe_reference_missing",
-                "warning",
-                "reference timeframe dataset is missing; cross-check cannot be performed",
-                {"reference": reference_tf},
-            )
-            return result
+    auxiliary_input["generation"] = aux_store.manifest.generation
+    auxiliary_input["store_content_hash"] = aux_store.manifest.content_hash
+    target_store = dataset if primary_is_target else aux_store
+    reference_store = aux_store if primary_is_target else dataset
 
     target_bars = _filter_bars(target_store.bars, start_ms, end_ms)
     reference_map = {bar.timestamp: bar for bar in reference_store.bars}
@@ -1171,35 +1166,30 @@ def build_quality_report(
     calendar_obj = calendar if calendar is not None else unavailable_calendar()
     now = _now_ms() if now_ms is None else int(now_ms)
 
+    snapshot = _ManifestSnapshot.read(paths)
     try:
-        manifest_probe = read_manifest(paths.dataset_dir, required=False)
+        if snapshot.error is not None:
+            raise snapshot.error
+        if snapshot.manifest is None:
+            return _missing_report(
+                paths, calendar_obj, requested_from, requested_to, rule_version, now
+            )
+        if not snapshot.manifest.months:
+            return _empty_report(
+                paths, calendar_obj, requested_from, requested_to, rule_version,
+                now, snapshot.manifest, snapshot.sha256,
+            )
+        dataset = validate_manifest_files(paths, snapshot.manifest)
     except DataError as exc:
-        return _invalid_report(paths, calendar_obj, requested_from, requested_to, rule_version, now, exc)
-
-    if manifest_probe is None:
-        return _missing_report(paths, calendar_obj, requested_from, requested_to, rule_version, now)
-    if not manifest_probe.months:
-        return _empty_report(
-            paths,
-            calendar_obj,
-            requested_from,
-            requested_to,
-            rule_version,
-            now,
-            manifest_probe,
+        return _invalid_report(
+            paths, calendar_obj, requested_from, requested_to, rule_version,
+            now, exc, snapshot.sha256,
         )
-
-    try:
-        dataset = load_validated_store(paths, required=False)
-    except DataError as exc:
-        return _invalid_report(paths, calendar_obj, requested_from, requested_to, rule_version, now, exc)
-    if dataset is None:
-        return _missing_report(paths, calendar_obj, requested_from, requested_to, rule_version, now)
 
     issues = _IssueCollector()
     payload = _skeleton(paths, calendar_obj, requested_from, requested_to, rule_version, now)
     payload["dataset"] = _dataset_payload(dataset, paths)
-    payload["inputs"] = _inputs_payload(dataset, paths, calendar_obj)
+    payload["inputs"] = _inputs_payload(dataset, snapshot.sha256, calendar_obj)
     payload["checks"]["store_integrity"] = "passed"
 
     duration = timeframe_ms(paths.timeframe)
@@ -1302,10 +1292,8 @@ def build_quality_report(
     payload["gaps"] = gap_result["gaps"]
     payload["unexpected_bars"] = gap_result["unexpected_examples"]
 
-    try:
-        pairs = _resolve_cross_targets(paths, cross_timeframes, auto_cross)
-    except DataError:
-        raise
+    pairs = _resolve_cross_targets(paths, cross_timeframes, auto_cross)
+    aux_snapshots: dict[str, _ManifestSnapshot] = {}
     cross_reports: list[dict[str, Any]] = []
     cross_overall: dict[str, Any] | None = None
     for target_tf, reference_tf in pairs:
@@ -1318,6 +1306,7 @@ def build_quality_report(
                 effective_from,
                 effective_to,
                 issues,
+                aux_snapshots,
             )
         )
     if cross_reports:

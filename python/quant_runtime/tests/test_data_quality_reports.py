@@ -39,7 +39,7 @@ from quant_runtime.data.quality_reports import (
     persist_quality_report,
     verify_quality_reports,
 )
-from quant_runtime.data.store import import_staging_file
+from quant_runtime.data.store import StorePaths, import_staging_file
 from quant_runtime.data.timeframes import timeframe_ms
 
 from calendar_helpers import write_calendar
@@ -144,6 +144,92 @@ def test_persist_rejects_identity_mismatch(tmp_path: Path) -> None:
     assert exc.value.code is DataErrorCode.INVALID_ARGUMENT
     assert "identity does not match" in str(exc.value)
     assert list_quality_reports(root)["total"] == 1
+
+
+def _link_directory(link: Path, destination: Path) -> None:
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(destination), str(link))
+    else:
+        link.symlink_to(destination, target_is_directory=True)
+
+
+def test_report_root_link_cannot_redirect_writes_into_market(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path)
+    market = root / "market"
+    before = tree_sha(market), set(market.rglob("*"))
+    _link_directory(root / "quality-reports", market)
+
+    with pytest.raises(DataError) as raised:
+        persist(root, verified_calendar(tmp_path), items, timeframe="M5")
+
+    assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+    assert (tree_sha(market), set(market.rglob("*"))) == before
+
+
+def test_history_rejects_redirected_report_root(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path)
+    result = persist(root, verified_calendar(tmp_path), items)
+    report_id = result["report_id"]
+    assert verify_quality_reports(root)["checked"] == 1
+    reports = root / "quality-reports"
+    outside = tmp_path / "other-reports"
+    reports.rename(outside)
+    _link_directory(reports, outside)
+
+    for operation in (
+        lambda: list_quality_reports(root),
+        lambda: verify_quality_reports(root),
+        lambda: get_quality_report(root, report_id),
+        lambda: compare_quality_reports(root, report_id, report_id),
+    ):
+        with pytest.raises(DataError) as raised:
+            operation()
+        assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+
+
+def test_publish_rejects_directory_alias_inside_report_root(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path)
+    reports = root / "quality-reports"
+    other = reports / "different-source"
+    other.mkdir(parents=True)
+    _link_directory(reports / "exness-mt5", other)
+
+    with pytest.raises(DataError) as raised:
+        persist(root, verified_calendar(tmp_path), items)
+
+    assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+    assert not list(other.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows path aliases")
+@pytest.mark.parametrize("component", ["C:", "C:folder", "source.", "source ", ".. ", "NUL"])
+def test_windows_rejects_ambiguous_report_component(tmp_path: Path, component: str) -> None:
+    with pytest.raises(DataError) as raised:
+        QualityReportPaths(tmp_path, source=component)
+    assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows path aliases")
+@pytest.mark.parametrize("identity", [{"source": "EXNESS-MT5"}, {"symbol": "xauusdm"}])
+def test_windows_rejects_case_alias_before_publication(
+    tmp_path: Path, identity: dict[str, str]
+) -> None:
+    root, items = base_store(tmp_path)
+    first = persist(root, verified_calendar(tmp_path), items)
+    alias = StorePaths(root, **identity)
+    if not (root / "quality-reports" / alias.source / alias.symbol).is_dir():
+        pytest.skip("case-sensitive volume")
+    before = tree_sha(root)
+
+    with pytest.raises(DataError) as raised:
+        generate_and_persist_quality_report(alias)
+
+    assert raised.value.code is DataErrorCode.INVALID_ARGUMENT
+    assert tree_sha(root) == before
+    assert verify_quality_reports(root)["ok"] is True
+    assert get_quality_report(root, first["report_id"]) == first["record"]
 
 
 def test_repeat_is_idempotent_and_does_not_overwrite(tmp_path: Path) -> None:
@@ -271,6 +357,96 @@ def test_corrupt_and_duplicate_reports_are_reported(tmp_path: Path) -> None:
     ]
     with pytest.raises(DataError):
         get_quality_report(root, result["report_id"])
+
+
+def test_rehashed_summary_counts_must_match_report(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path)
+    result = persist(root, verified_calendar(tmp_path), items)
+    path = Path(result["path"])
+    record = result["record"]
+    record["counts"]["errors"] = 333
+    del record["report_hash"]
+    record["report_hash"] = canonical_sha(record)
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+    check = verify_quality_reports(root)
+    assert not check["ok"]
+    assert check["invalid"][0]["code"] == "quality_report_invalid"
+    assert list_quality_reports(root)["reports"] == []
+    with pytest.raises(DataError) as raised:
+        get_quality_report(root, result["report_id"])
+    assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("errors", False), ("info", 0.0), ("issues_omitted", -1), ("total", 1), ("warnings", 1)],
+)
+def test_invalid_counts_even_when_copies_match(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    root, items = base_store(tmp_path)
+    report = persist(root, verified_calendar(tmp_path), items)["quality_report"]
+    report["counts"][field] = value
+    with pytest.raises(DataError) as raised:
+        persist_quality_report(paths(root), report)
+    assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+
+def test_counts_include_omissions_only_in_total(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path)
+    report = persist(root, verified_calendar(tmp_path), items)["quality_report"]
+    report["counts"].update(issues_omitted=3, total=3)
+    result = persist_quality_report(paths(root), report)
+    assert get_quality_report(root, result["report_id"])["counts"] == report["counts"]
+
+
+@pytest.mark.parametrize("location", ["root", "missing-timeframe", "extra-level"])
+def test_report_at_wrong_depth_is_invalid(tmp_path: Path, location: str) -> None:
+    root, items = base_store(tmp_path)
+    calendar = verified_calendar(tmp_path)
+    good = persist(root, calendar, items)
+    bad = persist(root, calendar, items, requested_to=items[60].timestamp)
+    path = Path(bad["path"])
+    base = root / "quality-reports"
+    destination = {
+        "root": base,
+        "missing-timeframe": path.parent.parent,
+        "extra-level": path.parent / "extra",
+    }[location]
+    destination.mkdir(exist_ok=True)
+    moved = path.rename(destination / path.name)
+
+    listing = list_quality_reports(root)
+    assert [item["report_id"] for item in listing["reports"]] == [good["report_id"]]
+    assert listing["invalid_reports"][0]["path"] == moved.relative_to(base).as_posix()
+    for identifier in (None, bad["report_id"]):
+        check = verify_quality_reports(root, report_id=identifier)
+        assert check["checked"] == (2 if identifier is None else 1)
+        assert check["invalid"][0]["code"] == "quality_report_invalid"
+        assert not check["ok"]
+    with pytest.raises(DataError) as raised:
+        get_quality_report(root, bad["report_id"])
+    assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+
+def test_orphan_scan_ignores_external_links(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    directory = QualityReportPaths(root).dataset_dir
+    directory.mkdir(parents=True)
+    inside = directory / ".inside.tmp"
+    inside.write_text("partial", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    external = outside / ".external.tmp"
+    external.write_text("not a report", encoding="utf-8")
+    _link_directory(directory / "linked", outside)
+    if sys.platform != "win32":
+        (directory / ".external.tmp").symlink_to(external)
+
+    expected = [inside.relative_to(root / "quality-reports").as_posix()]
+    assert list_quality_reports(root)["orphaned_temp_files"] == expected
+    assert verify_quality_reports(root)["orphaned_temp_files"] == expected
 
 
 @pytest.mark.parametrize(
@@ -559,6 +735,147 @@ def test_compare_different_quality_options_is_not_comparable(
     assert result["findings"] is None
     assert result["change_summary"]["findings_changed"] is None
     assert result["change_summary"]["quality_result_changed"] is None
+
+
+def test_auto_cross_tracks_actual_checks_and_auxiliary_revisions(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    calendar = verified_calendar(tmp_path)
+    m5 = bars(2, timeframe="M5")
+    import_bars(root, m5, timeframe="M5")
+    before = persist(root, calendar, m5, timeframe="M5")
+    assert before["record"]["quality_status"] == STATUS_PASS
+
+    m1 = bars(10)
+    m1[4] = bar(m1[4].timestamp, close=2011.0)
+    import_bars(root, m1)
+    first = persist(root, calendar, m5, timeframe="M5")
+    assert first["record"]["quality_status"] == STATUS_INCOMPLETE
+    changed = compare_quality_reports(root, before["report_id"], first["report_id"])
+    assert changed["status"] == "NOT_COMPARABLE"
+    assert changed["reasons"] == ["effective_cross_checks_changed"]
+    assert changed["findings"] is None
+    assert changed["change_summary"]["quality_result_changed"] is None
+    assert changed["change_summary"]["quality_options_changed"] is False
+    assert changed["change_summary"]["data_changed"] is True
+    assert changed["dimensions"]["effective_cross_checks"]["target"] == [
+        {"target_timeframe": "M5", "reference_timeframe": "M1"}
+    ]
+
+    manifest = paths(root).manifest_path
+    inputs = first["record"]["fingerprint"]["input"]
+    assert inputs["input_schema_version"] == 2
+    assert inputs["auxiliary_inputs"] == [{
+        "timeframe": "M1",
+        "generation": 1,
+        "manifest_hash": sha256_file(manifest),
+        "store_content_hash": json.loads(manifest.read_bytes())["content_hash"],
+    }]
+    # An intermediate close does not affect the M5 aggregate or its findings.
+    m1[1] = bar(m1[1].timestamp, close=2000.5)
+    import_bars(root, m1)
+    second = persist(root, calendar, m5, timeframe="M5")
+    assert second["report_id"] != first["report_id"]
+    assert second["written"] is True
+    assert persist(root, calendar, m5, timeframe="M5")["idempotent"] is True
+    diff = compare_quality_reports(root, first["report_id"], second["report_id"])
+    assert diff["status"] == "COMPARABLE"
+    assert diff["dimensions"]["auxiliary_inputs"]["target"][0]["generation"] == 2
+    assert diff["change_summary"]["data_changed"] is True
+    assert diff["change_summary"]["auxiliary_data_changed"] is True
+    assert diff["change_summary"]["quality_result_changed"] is False
+
+
+def test_explicit_cross_tracks_missing_and_available_target(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path, count=5)
+    calendar = verified_calendar(tmp_path)
+    missing = persist(root, calendar, items, cross_timeframes=["M5"])
+    import_bars(root, bars(1, timeframe="M5"), timeframe="M5")
+    available = persist(root, calendar, items, cross_timeframes=["M5"])
+    result = compare_quality_reports(root, missing["report_id"], available["report_id"])
+    assert result["dimensions"]["effective_cross_checks"]["changed"] is False
+    assert result["dimensions"]["auxiliary_inputs"]["base"][0]["generation"] is None
+    assert result["dimensions"]["auxiliary_inputs"]["target"][0]["timeframe"] == "M5"
+    assert result["change_summary"]["data_changed"] is True
+
+
+def test_changed_options_do_not_hide_a_shared_auxiliary_revision(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path, count=10)
+    calendar = verified_calendar(tmp_path)
+    import_bars(root, bars(1, timeframe="M5"), timeframe="M5")
+    first = persist(root, calendar, items, cross_timeframes=["M5"])
+    import_bars(root, bars(2, timeframe="M5"), timeframe="M5")
+    second = persist(root, calendar, items, cross_timeframes=["M5", "H1"])
+    result = compare_quality_reports(root, first["report_id"], second["report_id"])
+    assert result["status"] == "NOT_COMPARABLE"
+    assert result["change_summary"]["auxiliary_data_changed"] is True
+    assert result["change_summary"]["data_changed"] is True
+    assert result["change_summary"]["quality_result_changed"] is None
+
+
+def test_cross_input_fingerprint_must_match_snapshot(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path, count=5)
+    import_bars(root, bars(1, timeframe="M5"), timeframe="M5")
+    result = persist(root, verified_calendar(tmp_path), items, cross_timeframes=["M5"])
+    record = result["record"]
+    record["fingerprint"]["input"]["auxiliary_inputs"][0]["generation"] += 1
+    record["report_id"] = canonical_sha(record["fingerprint"])
+    record.pop("report_hash")
+    record["report_hash"] = canonical_sha(record)
+    path = Path(result["path"]).with_name(record["report_id"] + ".json")
+    path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(DataError) as raised:
+        get_quality_report(root, record["report_id"])
+    assert raised.value.code is DataErrorCode.QUALITY_REPORT_INVALID
+
+
+def test_legacy_cross_report_remains_verifiable_without_inventing_inputs(tmp_path: Path) -> None:
+    root, items = base_store(tmp_path, count=5)
+    import_bars(root, bars(1, timeframe="M5"), timeframe="M5")
+    new = persist(root, verified_calendar(tmp_path), items, cross_timeframes=["M5"])
+    old = copy.deepcopy(new["record"])
+    quality = old["quality_report"]
+    quality["cross_timeframe"]["reports"][0].pop("auxiliary_input", None)
+    fingerprint = old["fingerprint"]
+    inputs = fingerprint["input"]
+    inputs["input_schema_version"] = 1
+    inputs.pop("effective_cross_checks", None)
+    inputs.pop("auxiliary_inputs", None)
+    fingerprint["quality_content_hash"] = canonical_sha(
+        {k: v for k, v in quality.items() if k != "generated_at"}
+    )
+    old["report_id"] = canonical_sha(fingerprint)
+    old.pop("report_hash")
+    old["report_hash"] = canonical_sha(old)
+    legacy_path = Path(new["path"]).with_name(old["report_id"] + ".json")
+    legacy_path.write_text(json.dumps(old), encoding="utf-8")
+    assert get_quality_report(root, old["report_id"]) == old
+    result = compare_quality_reports(root, old["report_id"], new["report_id"])
+    assert "auxiliary_inputs_unavailable" in result["reasons"]
+    assert result["change_summary"]["quality_result_changed"] is None
+    assert result["change_summary"]["data_changed"] is None
+    assert verify_quality_reports(root)["checked"] == 2
+
+
+def test_comparison_never_infers_unchanged_from_truncated_findings(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    calendar = verified_calendar(tmp_path)
+    items = bars(1003)
+    import_bars(root, items[::2])
+    before = persist(root, calendar, items)
+    assert before["record"]["counts"]["issues_omitted"] == 1
+    import_bars(root, [items[-2]])
+    after = persist(root, calendar, items)
+    assert before["record"]["findings"] == after["record"]["findings"]
+    for a, b in [(before, after), (after, before), (before, before)]:
+        result = compare_quality_reports(root, a["report_id"], b["report_id"])
+        assert result["status"] == "NOT_COMPARABLE"
+        assert "findings_truncated" in result["reasons"]
+        assert result["findings"] is None
+        assert result["change_summary"]["findings_changed"] is None
+        assert result["change_summary"]["quality_result_changed"] is None
+        assert result["change_summary"]["findings_total_changed"] is (a is not b)
+    assert result["dimensions"]["findings_total"]["base"] == 501
+    assert after["record"]["counts"]["total"] == 500
 
 
 def test_compare_calendar_and_engine_changes(tmp_path: Path) -> None:
