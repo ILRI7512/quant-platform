@@ -1,8 +1,8 @@
 # M4-A2-3 下一阶段任务书 · 只读规则对齐与验收补证
 
-2026-12-15 · **第一批已批准，第二批未批准** · 编制基线 [main@43e65ae](https://github.com/ILRI7512/quant-platform/commit/43e65ae9ff3647b3035ac87b2d18bd60e57ceed0)
+2026-12-15 · **第一批已合入，第二批仅批准第一阶段纠错开发** · 初稿基线 [main@43e65ae](https://github.com/ILRI7512/quant-platform/commit/43e65ae9ff3647b3035ac87b2d18bd60e57ceed0)
 
-**批准范围**　接受分期工程结论、第一批只读规则对齐、方案 A 和确定性口径修订。保留原整体验收。完成本地门禁、真实测试引擎集成及复审修复后先报结果，见[第一批交付报告](M4-A2-3_READONLY_ALIGNMENT_REPORT.md)。第二批与 A2-4 尚未启动。
+**批准范围**　接受分期工程结论、[第一批只读规则对齐](M4-A2-3_READONLY_ALIGNMENT_REPORT.md)、方案 A 和确定性口径修订。保留原整体验收。第二批第一阶段以 [PR #19 合并提交](https://github.com/ILRI7512/quant-platform/commit/e2704e360528312a9f84cdbe65a7b0b89932a54e) 为基线，见[纠错交付报告](M4-A2-3_B2_CORRECTIONS.md)。A2-4 尚未启动。
 
 依据为[阶段验收报告](M4-A2-3_ACCEPTANCE_REPORT.md)、[原技术决策第 8–12 节](M4-A2_TECHNICAL_DECISION.md)、[当前契约](DATA_SCHEMA.md)、[操作员材料清单](M4-A2-3_CALENDAR_OPERATOR_MATERIALS.md)及[回写决策草案](M4-A2-3_MANIFEST_QUALITY_DECISION_DRAFT.md)。
 
@@ -48,7 +48,7 @@
 
 ## 3. 第二批待裁定的规则
 
-以下内容需单独批准。第一批只提供差异样本、影响和选项，不按新规则改判。
+本阶段只批准质量报告毫秒精度、有效期外邻日 DST 干扰与错误分类、质量降级主因三项纠错，以及相应的引擎版本、历史兼容性和回归。以下其余规则仍待单独裁定。
 
 | 议题 | 决策需要的证据 |
 | --- | --- |
@@ -70,7 +70,7 @@
 
 1. 先固化第 2 节反例，对照基线说明哪些是现状测试、哪些是修复前失败的回归。补齐变更说明、兼容矩阵、已知限制及恢复旧行为的方法。
 2. 执行质量与 Store 专项、Python 全量、Rust 和 Web 仓库门禁及 `scripts/integration.ps1` 真实测试引擎进程集成。逐项记录版本、跳过原因与结果。独立复审、修复并复验，仍有 P0/P1 时不得建议合并。
-3. 发布仅覆盖本批次。分支推送和 PR 的 GitHub Actions 全部通过后，对最新 HEAD 独立复审。发现问题先修复并重新验证。P0/P1 清零且无新增阻塞后使用 merge commit 合入 main，保留开发分支，核验合并后的 CI。
+3. 第一批已通过 [PR #19](https://github.com/ILRI7512/quant-platform/pull/19) 合入主线。第二批第一阶段仅在本地独立分支验证并报批，先前的发布授权不延续。
 4. 真实日历证据不足时继续标记五周期 `PENDING_OPERATOR`。不得以工程测试关闭 D-49、D-50、D-53 或 D-59，也不得用本阶段批准推定回写或 A2-4 获准。
 
-**审批边界**　已批准第一批按上述条件发布。权威 Store 保持只读，不连接真实 MT5，不启动第二批与 A2-4。
+**审批边界**　纠错完成后先报结果，暂不提交、推送、创建 PR 或合并。权威 Store 保持只读，不连接真实 MT5，不实施 manifest 回写、派生索引或其余评级变更，不启动 A2-4。

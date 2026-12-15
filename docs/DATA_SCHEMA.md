@@ -406,10 +406,24 @@ Rules enforced by `load_calendar`:
   2 (`calendar_invalid`); an older rule is never silently overwritten because the
   artifact is immutable input and carries its own `calendar_version`.
 - A calendar whose life does not cover the request is not extrapolated.
+  The effective dates are local to its IANA zone. Enumeration includes a
+  session that opens on a prior local date if its close reaches into the
+  request, including an overnight close shifted across a second midnight.
+  The opening day's holiday rules still apply. An unrelated DST gap on a
+  neighbouring date outside the effective period must not affect this window.
+  A rollback across midnight can briefly visit a different local date even
+  when the endpoint dates agree. Coverage includes that visit. A session
+  opened at the first occurrence of midnight may remain open after rollback.
+  If a date is skipped entirely before the effective period, it supplies no
+  opening. An earlier real opening can still carry in when its closing time
+  shifts into the effective period under the existing three-hour rule.
+  For a skipped date **within** the effective period, the same shift rule
+  applies to the opening. Starting a query on the following date preserves
+  the shifted session and the original opening date's holiday override.
 
 The quality report is produced by `build_quality_report` from the committed
 store only: it reads `manifest.json`, validates every referenced monthly Parquet
-file through `load_validated_store`, and writes nothing. The existing five
+file through `validate_manifest_files`, and writes nothing. The existing five
 manifest quality names are retained; the semantic aliases are:
 
 | Reported `status` | Semantic | Priority | Trigger |
@@ -425,7 +439,7 @@ An absent calendar never turns into `PASS`; missing history is not reported as
 `INVALID`; a single valid bar does not certify the whole range.
 
 The JSON report carries `report_schema_version`, `engine_version` (currently
-`a2-3.1.1`), `rule_version` (caller label, defaults to the engine version),
+`a2-3.1.2`), `rule_version` (caller label, defaults to the engine version),
 `generated_at`, `read_only`, dataset identity, `requested` range,
 `status`/`status_semantic`/`status_priority`, `reason`, `bars`, `coverage`,
 `checks`, `calendar`, `gaps`, `unexpected_bars`, `cross_timeframe`,
@@ -446,6 +460,16 @@ Checks and limits:
   warnings only; with no calendar only diagnostics are emitted. Expected
   expansion is capped at 5,000,000 bars and degrades to `UNKNOWN` beyond it.
   Gaps are capped at 1,000 entries, issues at 500.
+  If enumeration fails, `performed=false` and the check contributes `UNKNOWN`.
+  Only the size cap yields `calendar_range_too_large`. A failed session
+  projection yields `calendar_session_invalid` or `calendar_date_out_of_range`.
+  Other enumeration failures use `calendar_enumeration_failed`. A malformed
+  calendar at load time or an unrepresentable local request date still
+  produces `calendar_invalid` and exit 2.
+  The primary reason for `INCOMPLETE` follows the checks that actually
+  caused it, in order of coverage, definitive gap, then material cross-check
+  failure. A provisional gap stays visible in the findings even if a
+  cross-check independently causes `INCOMPLETE`.
 - Cross-timeframe: compares a higher timeframe against bars aggregated from a
   lower one (M1 is the reference and is never a target), checks alignment, OHLC,
   bar counts, volume and spread. If the lower timeframe is missing, unreadable or
@@ -470,7 +494,28 @@ Checks and limits:
   least ten bars on M1, M5 or M15. Range `PASS` can coexist with unknown
   early minute completeness. No implicit five-timeframe check runs here.
 
-CLI (read-only; findings are in the payload, not the exit code):
+#### Quality time bounds
+
+Use `YYYY-MM-DDTHH:MM:SS[.sss]` with `Z` or `±HH:MM`. For `quality report`
+and `quality list`, request bounds and list creation filters use integer UTC
+milliseconds in the inclusive range `-62135596800000` to `253402300799999`
+(UTC years 0001 through 9999). Ranges are half-open. A one-millisecond
+window stays one millisecond. Creation filters use the stored creation time.
+The same UTC limits apply to `quality early-history` and its Python API.
+For example, a request starting at `2004-06-01T00:00:00.001Z` excludes
+the bar that opened at `00:00:00.000Z`.
+
+Report and list also accept basic dates and times, ISO week dates with a
+weekday, a space or `t` as separator, reduced times down to hours, and
+`±HH` or `±HHMM`. Offsets allow hours 00–23 and minutes 00–59.
+A decimal point or comma after seconds may introduce a fraction. Digits
+after milliseconds must all be zero. Invalid dates, fractional milliseconds,
+offset seconds and out-of-range UTC conversions fail before publication
+with `invalid_argument` and exit 2. Parsed values return an error object in
+JSON mode. Option syntax errors such as missing values or unknown switches
+can still produce usage text on stderr. The v1 Bar codec is unchanged.
+
+#### Quality report CLI
 
 ```
 quant-data quality report --timeframe M1 [--from <UTC>] [--to <UTC>] \\
@@ -644,7 +689,13 @@ so even a report without cross-checks receives a new ID after this upgrade.
 
 `--rule-version` accepts a nonblank label. It cannot select an older algorithm.
 The independently recorded `quality_report.engine_version` is fixed by code.
-Older records lack this marker and remain readable without rewriting them.
+Records before `a2-3.1.1` may lack this marker. The reader retains their
+original bytes and IDs. For records without a marker or with `a2-3.1.0`
+or `a2-3.1.1`, it checks request aliases with the original floating-point
+seconds conversion. This preserves historical rounding even when the integer
+millisecond and its displayed alias differ. New records require exact
+millisecond aliases. Only the embedded engine selects this compatibility
+path. Existing records cannot recover a millisecond already lost on input.
 An explicit malformed marker is rejected. A change to the label **or** the
 marker gives `quality_engine_version_changed` and `NOT_COMPARABLE`. Inspect
 `dimensions.quality_engine_version` and `dimensions.engine_version` respectively.
@@ -652,10 +703,12 @@ The combined flag `quality_engine_changed` covers either change. Two historical
 records with no marker still use their original comparison semantics.
 
 Use an upgraded reader for any comparison or binding involving a new record.
-Older readers validate the v1 envelope but only check the caller label.
-An old reader can incorrectly return `MATCH` when a new report carries the
+Readers before `a2-3.1.1` only check the caller label.
+Such a reader can incorrectly return `MATCH` when a new report carries the
 old default label, or `COMPARABLE` when both labels agree, even for a custom
-label. Keep new records separate from old consumers on rollback.
+label. The `a2-3.1.1` reader understands the engine marker but may reject a
+new timestamp it cannot represent precisely. Upgrade readers first and
+keep new records separate from old consumers on rollback.
 Changing the label never restores the old algorithm.
 
 The **quality content hash** is the SHA-256 of the canonical engine report with

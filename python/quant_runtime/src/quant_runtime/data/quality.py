@@ -32,14 +32,15 @@ from .calendar import (
     TradingCalendar,
     unavailable_calendar,
 )
-from .contract import iso_utc, validate_bar
+from .contract import validate_bar
 from .errors import DataError, DataErrorCode
+from .quality_time import quality_iso_utc, validate_quality_ms
 from .store import StorePaths, ValidatedStore, validate_manifest_files
 from .store_manifest import Manifest, parse_manifest_bytes, read_manifest_bytes
 from .timeframes import TIMEFRAME_ORDER, is_aligned, timeframe_ms
 
 
-QUALITY_RULE_VERSION = "a2-3.1.1"
+QUALITY_RULE_VERSION = "a2-3.1.2"
 
 STATUS_PASS = "PASS"
 STATUS_WARN = "PASS_WITH_WARNINGS"
@@ -90,11 +91,11 @@ READ_ONLY_NOTES: tuple[str, ...] = (
 
 
 def _now_ms() -> int:
-    return int(time.time() * 1000)
+    return time.time_ns() // 1_000_000
 
 
 def _iso(value: int | None) -> str | None:
-    return None if value is None else iso_utc(value)
+    return None if value is None else quality_iso_utc(value)
 
 
 def _max_status(*values: str) -> str:
@@ -445,12 +446,24 @@ def _calendar_gap_check(
     try:
         expected = set(calendar.expected_opens(timeframe, start_ms, end_ms))
     except DataError as exc:
-        result["reason"] = "expected bar enumeration failed"
+        # A failed projection is not evidence that the request was too long.
+        code, message = {
+            "range_too_large": (
+                "calendar_range_too_large", "calendar expected-bar enumeration exceeded the engine limit",
+            ),
+            "invalid_session": (
+                "calendar_session_invalid", "calendar session boundaries are invalid",
+            ),
+            "date_out_of_range": (
+                "calendar_date_out_of_range", "calendar session falls outside supported dates",
+            ),
+        }.get(exc.details.get("reason"), ("calendar_enumeration_failed", "expected bar enumeration failed"))
+        result["reason"] = message
         result["status_effect"] = STATUS_UNKNOWN
         issues.add(
-            "calendar_range_too_large",
+            code,
             "warning",
-            "calendar expected-bar enumeration exceeded the engine limit",
+            message,
             {"code": exc.code.value, "message": exc.message, "from": _iso(start_ms), "to": _iso(end_ms)},
         )
         return result
@@ -1174,12 +1187,9 @@ def build_quality_report(
 
     if not isinstance(rule_version, str) or not rule_version.strip():
         raise DataError(DataErrorCode.INVALID_ARGUMENT, "rule_version must be a non-empty label")
-    for name, value in (("requested_from", requested_from), ("requested_to", requested_to)):
-        if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
-            raise DataError(
-                DataErrorCode.INVALID_ARGUMENT,
-                f"{name} must be an integer UTC millisecond timestamp",
-            )
+    for value in (requested_from, requested_to, now_ms):
+        if value is not None:
+            validate_quality_ms(value)
     if requested_from is not None and requested_to is not None and requested_from >= requested_to:
         raise DataError(
             DataErrorCode.INVALID_ARGUMENT,
@@ -1187,7 +1197,7 @@ def build_quality_report(
         )
 
     calendar_obj = calendar if calendar is not None else unavailable_calendar()
-    now = _now_ms() if now_ms is None else int(now_ms)
+    now = _now_ms() if now_ms is None else now_ms
 
     snapshot = _ManifestSnapshot.read(paths)
     try:
@@ -1385,7 +1395,7 @@ def build_quality_report(
     elif status == STATUS_INCOMPLETE:
         if not coverage_complete:
             payload["reason"] = coverage_reason or "requested range is not fully covered"
-        elif gap_result["missing_bars"]:
+        elif gap_result["status_effect"] == STATUS_INCOMPLETE:
             payload["reason"] = f"{gap_result['missing_bars']} expected trading-session bars are missing"
         elif cross_overall is not None and cross_overall["status"] == STATUS_INCOMPLETE:
             payload["reason"] = "cross-timeframe consistency failed materially"

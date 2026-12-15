@@ -22,7 +22,10 @@ from test_data_quality_reports import base_store, import_bars
 
 @pytest.mark.parametrize(
     "label, previous_marker",
-    [("a2-3.1.0", None), ("a2-3.1.1", None), ("a2-3.1.1", "a2-3.1.0")],
+    [
+        ("a2-3.1.0", None), ("a2-3.1.1", None), ("a2-3.1.1", "a2-3.1.0"),
+        ("a2-3.1.1", "a2-3.1.1"), ("a2-3.1.2", "a2-3.1.1"), ("custom", "a2-3.1.1"),
+    ],
 )
 def test_v1_caller_label_cannot_mask_a_different_engine(
     tmp_path: Path, label: str, previous_marker: str | None
@@ -44,7 +47,7 @@ def test_v1_caller_label_cannot_mask_a_different_engine(
 
     current = build_quality_report(store, rule_version=label, now_ms=BASE + 10**8)
     assert current["rule_version"] == label
-    assert current.get("engine_version") == "a2-3.1.1"
+    assert current.get("engine_version") == "a2-3.1.2"
     assert current["cross_timeframe"]["reports"][0]["mismatch_ratio"] == 0.0
     # Same request, label and result. Only the real engine evidence differs.
     fresh = persist_quality_report(store, current)
@@ -72,7 +75,7 @@ def test_cli_label_does_not_select_an_old_engine(tmp_path: Path, capsys) -> None
     assert cli.main(args + ["--rule-version", "a2-3.1.0"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["rule_version"] == "a2-3.1.0"
-    assert report.get("engine_version") == "a2-3.1.1"
+    assert report.get("engine_version") == "a2-3.1.2"
 
 
 @pytest.mark.parametrize("extra", [[], ["--persist"]])

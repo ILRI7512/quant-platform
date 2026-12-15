@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from quant_runtime.data.contract import SUPPORTED_SYMBOL, parse_utc_ms
 from quant_runtime.data.errors import DataError, DataErrorCode
+from quant_runtime.data.quality_time import quality_utc_datetime
 from quant_runtime.data.timeframes import TIMEFRAME_ORDER, timeframe_ms
 
 CALENDAR_SCHEMA_VERSION = 1
@@ -41,12 +42,24 @@ CALENDAR_STATUSES = (
     CALENDAR_STATUS_UNAVAILABLE,
 )
 MAX_EXPECTED_BARS = 5_000_000
+_DAY_MINUTES = 24 * 60
+_GAP_SHIFT_HOURS = 3
 _CLOCK_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
 _CLOCK_END_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]|24:00$")
 
 
 def _invalid(message: str, **details: object) -> DataError:
     return DataError(DataErrorCode.CALENDAR_INVALID, message, details=dict(details))
+
+
+def _invalid_session(message: str, day: date, **details: object) -> DataError:
+    return _invalid(message, reason="invalid_session", date=day.isoformat(), **details)
+
+
+def _date_error(zone: ZoneInfo) -> DataError:
+    return _invalid(
+        "calendar time outside supported dates", reason="date_out_of_range", timezone=zone.key,
+    )
 
 
 def _require(payload: Mapping[str, Any], fields: Sequence[str], what: str) -> None:
@@ -167,23 +180,41 @@ class TradingCalendar:
 
         Calendar life is expressed in local dates. A request that starts or ends
         outside effective_from/effective_to is not silently treated as covered.
+        A date that cannot be projected into the zone raises CALENDAR_INVALID.
         """
-        if self.effective_from is None or self.effective_to is None:
-            if self.effective_from is None:
-                return False
-        if start_ms >= end_ms:
-            return False
+        return self._covered_dates(start_ms, end_ms) is not None
+
+    def _covered_dates(self, start_ms: int, end_ms: int) -> tuple[ZoneInfo, date, date] | None:
+        if self.effective_from is None or start_ms >= end_ms:
+            return None
         try:
             zone = ZoneInfo(self.timezone)
         except ZoneInfoNotFoundError:
-            return False
-        start_local = datetime.fromtimestamp(start_ms / 1000, tz=zone).date()
-        end_local = datetime.fromtimestamp((end_ms - 1) / 1000, tz=zone).date()
-        if self.effective_from is not None and start_local < self.effective_from:
-            return False
-        if self.effective_to is not None and end_local > self.effective_to:
-            return False
-        return True
+            return None
+        try:
+            start_local = quality_utc_datetime(start_ms).astimezone(zone).date()
+            end_local = quality_utc_datetime(end_ms - 1).astimezone(zone).date()
+        except (DataError, OverflowError, ValueError) as exc:
+            raise _date_error(zone) from exc
+        first, last = sorted((start_local, end_local))
+        # A rollback can cross midnight and hide an entire date between
+        # endpoints, e.g. St John's 2009-11-01 00:01 -> 23:01 the day before.
+        # The instant before the second midnight disambiguates a rollback
+        # across dates from one that merely repeats the first hour.
+        repeat = _repeated_midnight(first, zone)
+        if repeat and start_ms < repeat[1] <= end_ms:
+            prior = quality_utc_datetime(repeat[1] - 1).astimezone(zone).date()
+            first = min(first, prior)
+        if last < date.max:
+            tomorrow = last + timedelta(days=1)
+            repeat = _repeated_midnight(tomorrow, zone)
+            if repeat and start_ms <= repeat[0] < end_ms:
+                last = tomorrow
+        if first < self.effective_from:
+            return None
+        if self.effective_to is not None and last > self.effective_to:
+            return None
+        return zone, first, last
 
     def expected_opens(self, timeframe: str, start_ms: int, end_ms: int) -> tuple[int, ...]:
         """Return expected bar-open timestamps in [start_ms, end_ms), UTC.
@@ -198,40 +229,53 @@ class TradingCalendar:
             return ()
         if not self.weekly_sessions and not self.holidays:
             return ()
-        if not self.covers_utc(start_ms, end_ms):
+        dates = self._covered_dates(start_ms, end_ms)
+        if dates is None:
             return ()
         duration = timeframe_ms(timeframe)
         rough = max(0, (end_ms - start_ms) // duration)
         if rough > MAX_EXPECTED_BARS:
             raise _invalid(
                 "requested calendar expansion is too large",
+                reason="range_too_large",
                 timeframe=timeframe,
                 requested_bars=rough,
             )
-        try:
-            zone = ZoneInfo(self.timezone)
-        except ZoneInfoNotFoundError as exc:
-            raise _invalid("timezone is not an IANA zone", timezone=self.timezone) from exc
-        local_start = datetime.fromtimestamp(start_ms / 1000, tz=zone).date()
-        local_end = datetime.fromtimestamp((end_ms - 1) / 1000, tz=zone).date()
-        first_day = local_start - timedelta(days=2)
-        last_day = local_end + timedelta(days=2)
+        zone, local_start, local_end = dates
+        first = local_start.toordinal()
         out: set[int] = set()
         holiday_map = {rule.day: rule for rule in self.holidays}
-        day = first_day
-        while day <= last_day:
+        # During a rollback the following date's first midnight may already
+        # have occurred before this window. Its session can still be open.
+        if local_end < date.max:
+            tomorrow = local_end + timedelta(days=1)
+            repeat = _repeated_midnight(tomorrow, zone)
+            if repeat and repeat[0] < start_ms < repeat[1]:
+                local_end = tomorrow
+        # A prior overnight close may shift across a second midnight.
+        for ordinal in range(max(date.min.toordinal(), first - 2), local_end.toordinal() + 1):
+            day = date.fromordinal(ordinal)
             for start_minute, end_minute in self._sessions_for_day(day, holiday_map):
+                if ordinal < first:
+                    close = _carry_close(
+                        day, start_minute, end_minute, first, zone, effective_from=self.effective_from,
+                    )
+                    if close is None or _session_ms(close) <= start_ms:
+                        continue
+                if day == local_end and end_minute < start_minute:
+                    # Do not require the next day to exist for an overnight
+                    # session that has not opened by the exclusive request end.
+                    if _session_ms(_localize(day, start_minute, zone)) >= end_ms:
+                        continue
                 session_start, session_end = _session_bounds(day, start_minute, end_minute, zone)
                 left = max(start_ms, session_start)
                 right = min(end_ms, session_end)
                 if left >= right:
                     continue
-                first = _ceil_to(left, duration)
-                current = first
+                current = _ceil_to(left, duration)
                 while current + duration <= right:
                     out.add(current)
                     current += duration
-            day += timedelta(days=1)
         return tuple(sorted(out))
 
     def _sessions_for_day(
@@ -301,43 +345,91 @@ def _ceil_to(timestamp_ms: int, duration_ms: int) -> int:
     return timestamp_ms + (duration_ms - remainder)
 
 
+def _session_ms(boundary: datetime) -> int:
+    # A local session can extend past UTC year 0001 or 9999. Keep the
+    # unbounded integer until intersecting it with the valid UTC request.
+    return (boundary - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(milliseconds=1)
+
+
+def _repeated_midnight(day: date, zone: ZoneInfo) -> tuple[int, int] | None:
+    midnight = datetime.combine(day, time.min, tzinfo=zone)
+    early = _session_ms(midnight)
+    late = _session_ms(midnight.replace(fold=1))
+    return (early, late) if early < late else None
+
+
 def _localize(day: date, minutes: int, zone: ZoneInfo) -> datetime:
     """Localize a wall-clock minute, shifting forward across a DST gap.
 
     If the boundary still cannot be represented after the largest known DST gap,
     the calendar is rejected rather than silently mapped to another wall time.
     """
-    base = datetime.combine(day, time(0, 0)) + timedelta(minutes=minutes)
-    for shift_hours in range(0, 4):
-        naive = base + timedelta(hours=shift_hours)
-        candidate = naive.replace(tzinfo=zone, fold=0)
-        roundtrip = candidate.astimezone(timezone.utc).astimezone(zone).replace(tzinfo=None)
-        if roundtrip == naive:
-            return candidate
-    raise _invalid(
+    try:
+        base = datetime.combine(day, time.min) + timedelta(minutes=minutes)
+        for shift_hours in range(_GAP_SHIFT_HOURS + 1):
+            naive = base + timedelta(hours=shift_hours)
+            candidate = naive.replace(tzinfo=zone, fold=0)
+            # An unambiguous wall time needs no UTC datetime round trip,
+            # which could overflow even for a valid local session.
+            if candidate.utcoffset() == candidate.replace(fold=1).utcoffset():
+                return candidate
+            roundtrip = candidate.astimezone(timezone.utc).astimezone(zone).replace(tzinfo=None)
+            if roundtrip == naive:
+                return candidate
+    except (OverflowError, ValueError) as exc:
+        raise _date_error(zone) from exc
+    raise _invalid_session(
         "session boundary falls into a DST gap and cannot be represented",
-        date=day.isoformat(),
+        day,
         minutes=minutes,
     )
+
+
+def _erased_day(day: date, zone: ZoneInfo) -> bool:
+    # A date-line jump can erase an entire local day (e.g. Apia).
+    return all(
+        zone.utcoffset(wall.replace(fold=1)) - zone.utcoffset(wall) >= timedelta(days=1)
+        for wall in (datetime.combine(day, time.min), datetime.combine(day, time.max))
+    )
+
+
+def _carry_close(
+    day: date, start: int, end: int, first: int, zone: ZoneInfo, *, effective_from: date | None,
+) -> datetime | None:
+    """Only project a preceding session if its close could reach the first day."""
+    wall_close = day.toordinal() * _DAY_MINUTES + end + (_DAY_MINUTES if end < start else 0)
+    if wall_close + _GAP_SHIFT_HOURS * 60 < first * _DAY_MINUTES:
+        return None
+    # A skipped date before the calendar starts supplies no opening. Within
+    # its lifetime, a late opening can shift into the next day even when
+    # the query starts on that next day.
+    if effective_from is not None and day < effective_from and _erased_day(day, zone):
+        return None
+    end_day, minutes = divmod(wall_close, _DAY_MINUTES)
+    # A real opening can precede a skipped closing date. Keep the standard
+    # forward shift when its close can still reach the first valid day.
+    close = _localize(date.fromordinal(end_day), minutes, zone)
+    return close if close.date().toordinal() >= first else None
 
 
 def _session_bounds(
     day: date, start_minute: int, end_minute: int, zone: ZoneInfo
 ) -> tuple[int, int]:
     if start_minute == end_minute:
-        raise _invalid("session start and end must differ", date=day.isoformat())
+        raise _invalid_session("session start and end must differ", day)
     start = _localize(day, start_minute, zone)
-    if end_minute == 24 * 60:
-        end_day = day
-    elif end_minute > start_minute:
-        end_day = day
+    start_ms = _session_ms(start)
+    if end_minute < start_minute:
+        end_minute += _DAY_MINUTES
+    if day == date.max and end_minute == _DAY_MINUTES:
+        # The exclusive end of the last representable local day can be
+        # expressed as an integer without constructing year 10000.
+        last = datetime.combine(day, time(23, 59, 59, 999000), tzinfo=zone)
+        end_ms = _session_ms(last) + 1
     else:
-        end_day = day + timedelta(days=1)
-    end = _localize(end_day, end_minute, zone)
-    start_ms = int(start.timestamp() * 1000)
-    end_ms = int(end.timestamp() * 1000)
+        end_ms = _session_ms(_localize(day, end_minute, zone))
     if end_ms <= start_ms:
-        raise _invalid("session end must be after session start", date=day.isoformat())
+        raise _invalid_session("session end must be after session start", day)
     return start_ms, end_ms
 
 
@@ -394,15 +486,17 @@ def _validate_effective_sessions(calendar: TradingCalendar, zone: ZoneInfo) -> N
         # near changes, even for a calendar covering many years.
         scan_from = max(date.min.toordinal(), first - 1)
         offset = zone.utcoffset(datetime.fromordinal(scan_from))
-        for ordinal in range(scan_from, min(last + 1, date.max.toordinal())):
+        # When midnight itself is inside the gap, fold=0 still has the
+        # previous offset. Look one midnight further for a final-day shift.
+        for ordinal in range(scan_from, min(last + 2, date.max.toordinal())):
             following = zone.utcoffset(datetime.fromordinal(ordinal + 1))
             if following != offset:
                 special.add(ordinal)
             offset = following
 
-    # Include overnight sessions starting on a neighbouring date. Use the
-    # effective schedule so a closure can replace the entire weekly entry.
-    days = {day + delta for day in special for delta in (-1, 0, 1)}
+    # As in enumeration, a shifted overnight close can reach a second
+    # midnight. Check both possible opening dates and their overrides.
+    days = {day + delta for day in special for delta in (-2, -1, 0, 1)}
     previous_end = 0
     utc_sessions: list[tuple[int, int, date]] = []
     for ordinal in sorted(days):
@@ -412,33 +506,26 @@ def _validate_effective_sessions(calendar: TradingCalendar, zone: ZoneInfo) -> N
         midnight = ordinal * 24 * 60
         for start, end in sorted(calendar._sessions_for_day(day, holidays)):
             if midnight + start < previous_end:
-                raise _invalid("overlapping calendar sessions", date=day.isoformat())
-            previous_end = midnight + end + (24 * 60 if end < start else 0)
+                raise _invalid_session("overlapping calendar sessions", day)
+            previous_end = midnight + end + (_DAY_MINUTES if end < start else 0)
             if ordinal > last:
                 continue
-            closes_at_boundary = False
-            try:
-                if ordinal < first:
-                    # A session can cross midnight, then a gap on its closing
-                    # date can move the close across a second midnight.
-                    end_day, minutes = divmod(previous_end, 24 * 60)
-                    if end_day < first - 1:
-                        continue
-                    close = _localize(date.fromordinal(end_day), minutes, zone)
-                    if close.date().toordinal() < first:
-                        continue
-                    closes_at_boundary = close.date().toordinal() == first and close.time() == time.min
-                utc_start, utc_end = _session_bounds(day, start, end, zone)
-            except (OverflowError, OSError, ValueError) as exc:
-                raise _invalid("session outside supported dates", date=day.isoformat()) from exc
-            if not closes_at_boundary:
-                utc_sessions.append((utc_start, utc_end, day))
+            if ordinal < first:
+                close = _carry_close(day, start, end, first, zone, effective_from=calendar.effective_from)
+                if close is None or (close.date().toordinal() == first and close.time() == time.min):
+                    continue
+            utc_start, utc_end = _session_bounds(day, start, end, zone)
+            utc_sessions.append((utc_start, utc_end, day))
+        # Still check the internal structure of every holiday override.
+        # A skipped opening day cannot overlap the next day's schedule.
+        if ordinal < first and _erased_day(day, zone):
+            previous_end = 0
 
     # A gap can change the order of two otherwise disjoint sessions.
     utc_sessions.sort()
     for prior, current in pairwise(utc_sessions):
         if current[0] < prior[1]:
-            raise _invalid("calendar sessions overlap in UTC", date=current[2].isoformat())
+            raise _invalid_session("calendar sessions overlap in UTC", current[2])
 
 
 def _finite_float(token: str) -> float:
