@@ -187,6 +187,32 @@ def test_missing_calendar_never_becomes_pass(tmp_path: Path) -> None:
     assert report["gaps"] == []
 
 
+@pytest.mark.parametrize(
+    "overrides, field, code",
+    [
+        ({"instrument": "OTHER"}, "instrument_matches", "calendar_instrument_mismatch"),
+        ({"effective_to": "2026-01-01"}, "covers_request", "calendar_range_not_covered"),
+    ],
+)
+def test_verified_calendar_must_apply_to_the_whole_request(
+    tmp_path: Path, overrides: dict[str, str], field: str, code: str
+) -> None:
+    root = tmp_path / "data"
+    start = utc("2026-01-01T23:58:00Z")
+    items = bars(4, start=start)
+    import_bars(root, [items[0], items[2], items[3]])
+    calendar = load_calendar(write_calendar(tmp_path, **overrides))
+    report = build_quality_report(
+        paths(root), calendar, requested_from=start, requested_to=items[-1].close_time
+    )
+    assert report["calendar"]["verified"] is True
+    assert report["calendar"][field] is False
+    assert report["status"] == STATUS_UNKNOWN
+    assert report["checks"]["calendar_gap"]["definitive"] is False
+    assert report["gaps"] == []
+    assert code in {issue["code"] for issue in report["issues"]}
+
+
 def test_provisional_calendar_reports_suspected_gap_without_calling_it_definitive(
     tmp_path: Path,
 ) -> None:

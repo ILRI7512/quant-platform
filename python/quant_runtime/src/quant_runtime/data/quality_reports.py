@@ -551,13 +551,27 @@ def build_report_record(
     return record
 
 
-def _validate_requested_range(value: object) -> dict[str, Any]:
+def _validate_requested_range(value: object, *, coverage: object = None) -> dict[str, Any]:
     requested = _as_mapping(value, "requested_range")
+    summary = {} if coverage is None else _as_mapping(coverage, "quality_report.coverage")
     for field in ("from_ms", "to_ms"):
         if field not in requested:
             raise _invalid("requested_range is missing required fields", missing=[field])
     start = _optional_ms(requested.get("from_ms"), "requested_range.from_ms")
     end = _optional_ms(requested.get("to_ms"), "requested_range.to_ms")
+    for key, expected in (("from", start), ("to", end)):
+        # Milliseconds must be representable even when the ISO alias is absent.
+        # Formatting directly avoids floating-point truncation on parsing.
+        try:
+            canonical = iso_utc(expected) if expected is not None else None
+        except (OverflowError, OSError, ValueError) as exc:
+            raise _invalid(f"requested_range.{key}_ms is out of range") from exc
+        if key in requested and requested[key] != canonical:
+            raise _invalid(f"requested_range.{key} disagrees with {key}_ms")
+        # Only requested_* mirrors the request. Effective bounds may be inferred.
+        alias = f"requested_{key}"
+        if alias in summary and summary[alias] != canonical:
+            raise _invalid(f"coverage.{alias} disagrees with {key}_ms")
     if start is not None and end is not None and start >= end:
         raise _invalid("requested_range.from_ms must be earlier than to_ms")
     if requested.get("boundary") not in (None, "[from,to)"):
@@ -571,7 +585,8 @@ def _validate_record(
     if not isinstance(record, Mapping):
         raise _invalid("quality report record must be an object")
     _require(record, REPORT_FIELDS, "quality report record")
-    if record.get("report_schema_version") != REPORT_SCHEMA_VERSION:
+    version = _as_int_or_none(record.get("report_schema_version"), "report_schema_version")
+    if version != REPORT_SCHEMA_VERSION:
         raise _invalid("unsupported report_schema_version")
     if record.get("store") != STORE_NAME:
         raise _invalid("unexpected store identity")
@@ -613,7 +628,10 @@ def _validate_record(
         ("fingerprint_schema_version", "input", "quality_content_hash"),
         "fingerprint",
     )
-    if fingerprint.get("fingerprint_schema_version") != FINGERPRINT_SCHEMA_VERSION:
+    fingerprint_version = _as_int_or_none(
+        fingerprint.get("fingerprint_schema_version"), "fingerprint_schema_version"
+    )
+    if fingerprint_version != FINGERPRINT_SCHEMA_VERSION:
         raise _invalid("unsupported fingerprint_schema_version")
     fingerprint_input = _as_mapping(fingerprint.get("input"), "fingerprint.input")
     options = _as_mapping(
@@ -629,7 +647,10 @@ def _validate_record(
         raise _invalid("fingerprint.input.quality_options.auto_cross is invalid")
 
     quality = _as_mapping(record.get("quality_report"), "quality_report")
-    if quality.get("report_schema_version") != REPORT_SCHEMA_VERSION:
+    quality_version = _as_int_or_none(
+        quality.get("report_schema_version"), "quality_report.report_schema_version"
+    )
+    if quality_version != version:
         raise _invalid("quality_report.report_schema_version is inconsistent")
     if quality.get("rule_version") != engine_version:
         raise _invalid("quality_engine_version does not match the quality report")
@@ -663,8 +684,8 @@ def _validate_record(
         raise _invalid("quality report identity does not match the record")
     if quality.get("timeframe") != timeframe:
         raise _invalid("quality report timeframe does not match the record")
-    quality_requested = _as_mapping(
-        quality.get("requested"), "quality_report.requested"
+    quality_requested = _validate_requested_range(
+        quality.get("requested"), coverage=quality.get("coverage")
     )
     if quality_requested.get("from_ms") != requested.get("from_ms") or (
         quality_requested.get("to_ms") != requested.get("to_ms")
@@ -699,7 +720,9 @@ def _validate_record(
         auto_cross=auto_cross,
         report_schema_version=int(record["report_schema_version"]),
     )
-    if fingerprint_input != expected_input:
+    # Compare the same representation used for IDs. Python container equality
+    # treats true, 1 and 1.0 as interchangeable, including in auxiliary inputs.
+    if _canonical(fingerprint_input) != _canonical(expected_input):
         raise _invalid("fingerprint.input does not match the quality report")
     expected_content_hash = quality_content_hash(quality)
     if fingerprint.get("quality_content_hash") != expected_content_hash:
