@@ -208,6 +208,24 @@ an older file. A file never spans months. This replaces the older
 | `ingest_time` | `timestamp[ms, UTC]` | no | Excluded from the logical hash |
 | `logical_hash` | `fixed_size_binary[32]` | no | SHA-256 of the bar content |
 
+Staging lines must be UTF-8 JSON objects with unique keys. Staging header,
+row and revision versions are integer 1. JSON `true` and `1.0` are invalid
+versions. A raw `synthetic` must be a JSON boolean. Authoritative admission
+and both sides of a revision require `false`. A non-boolean flag makes the
+staging document incomplete (exit 6). An actual synthetic row reaches the
+authoritative admission check and is rejected as `invalid_bar` (exit 4).
+Before hashing, validate finite float64 prices, volumes through 2^63 − 1
+and non-null spreads through 2^31 − 1. JSON open, close and ingest instants
+must stay in UTC years 0001–9999 after offset conversion. Only the open is
+used for partitioning. It must be convertible to a UTC Store month on the
+host. This can exclude dates on Windows that other hosts represent.
+Out-of-range revision input, a Parquet timestamp that cannot be decoded
+or a failed conversion while checking a declared month gives
+`file_integrity` and ordinary `verify` exits 6. Standalone file verification
+without an expected month skips that projection. Already decoded invalid
+bars retain their existing error codes. Binary encoding and legal hashes
+are unchanged.
+
 Sorted by `(timestamp)` ascending within a file, keys unique. Sort and
 uniqueness are enforced on write and on every read/verify, not conventions.
 Parquet footer metadata carries `quant.parquet_schema_version`,
@@ -264,6 +282,14 @@ quant-data verify --file <file.parquet> --month 2026-01
 explicit operator action; nothing is deleted or promoted automatically, and a
 failed or ambiguous inspection refuses to change the store.
 
+Import, update and maintenance retain the compatibility manifest decoder.
+Stricter checks on revision or Parquet values must never create a cleanup candidate
+or leave a competing manifest temp eligible by elimination. Inspection
+stops on those errors. With an unreadable manifest, unreferenced revisions
+cannot be proven at preflight. A proposed temp promotion may still fail
+the existing post-promotion inspection and trigger rollback. A dry run alone
+does not attest to those unreferenced files.
+
 ```
 quant-data cleanup --timeframe M1 [--dry-run|--apply] [--include-corrupt]
 quant-data lock inspect --timeframe M1
@@ -309,6 +335,11 @@ imports through the same manifest-last commit path (`command=update`). No new
 data produces no generation and no manifest change. `--dry-run` performs the fetch
 and plan but writes no staging file, generation or manifest. Without a manifest the
 command retains the original A1 staging-only fallback.
+If there is no authoritative manifest and no explicit `--from`, stricter
+raw validation can exclude a newer malformed staging file. Selection can
+then fall back to an older complete nonempty file and move the next
+request start earlier. Without any eligible file, supply an explicit
+start for the first update. Selection still uses market time.
 
 `backfill --store` keeps the original A1 staging flow and then explicitly imports
 that complete staging file through `import_staging_file(command="backfill")`.
@@ -439,7 +470,7 @@ An absent calendar never turns into `PASS`; missing history is not reported as
 `INVALID`; a single valid bar does not certify the whole range.
 
 The JSON report carries `report_schema_version`, `engine_version` (currently
-`a2-3.1.2`), `rule_version` (caller label, defaults to the engine version),
+`a2-3.1.3`), `rule_version` (caller label, defaults to the engine version),
 `generated_at`, `read_only`, dataset identity, `requested` range,
 `status`/`status_semantic`/`status_priority`, `reason`, `bars`, `coverage`,
 `checks`, `calendar`, `gaps`, `unexpected_bars`, `cross_timeframe`,
@@ -452,9 +483,25 @@ Checks and limits:
   alignment, `close_time == timestamp + duration`, legal OHLC, non-negative
   volume and spread, `synthetic` rejected, duplicate keys, logical hash verified
   by the Parquet reader.
-- Coverage: `requested_from` defaults to the dataset's first bar; a range before
-  the first bar or after the last bar's close is `INCOMPLETE`; missing months
-  between committed months are `INCOMPLETE`. No data is fetched or synthesized.
+- Read-only quality, binding, early-history, status and verification reject
+  duplicate manifest keys at any depth and a nonempty `revision_files` list
+  without months. A broken primary yields `INVALID` in a generated report,
+  while integrity commands return structured errors. An invalid selected
+  auxiliary makes its pair `UNKNOWN`. An empty valid primary with no
+  revisions stays `INCOMPLETE`, its binding `UNVERIFIABLE`. Ordinary
+  `verify` still exits 6 for a Store without months.
+- Coverage retains the raw `requested` bounds. Effective bounds default
+  to the first open and the last close. A single supplied bound at or past
+  the opposite edge yields `INCOMPLETE`, `coverage.complete=false` and
+  `requested_range_outside_dataset`. Both effective endpoints are null,
+  zero bars are selected and calendar enumeration is skipped. Missing
+  committed months remain visible and still lower the rating on an
+  otherwise covered window. Two explicit bounds must satisfy `from < to`.
+  A request extending beyond the Store remains `INCOMPLETE`.
+  `calendar.covers_request` checks dates only for an explicit two-sided
+  request. `calendar.covers_effective_range` requires a validated nonempty
+  primary, a positive window, a matching instrument and date coverage.
+  Calendar verification and successful enumeration are separate evidence.
 - Gaps: with a covering `VERIFIED` calendar, missing expected opens become
   `error` `calendar_gap` and force `INCOMPLETE`; with `PROVISIONAL` they are
   warnings only; with no calendar only diagnostics are emitted. Expected
@@ -470,6 +517,13 @@ Checks and limits:
   caused it, in order of coverage, definitive gap, then material cross-check
   failure. A provisional gap stays visible in the findings even if a
   cross-check independently causes `INCOMPLETE`.
+- Explicit cross-timeframe values are checked before Store access or
+  publication. With M1 as primary, name higher targets. Otherwise name lower
+  references. Repeats and order are preserved. Invalid pairs and unsupported
+  auxiliary values return `invalid_argument` (exit 2 with JSON when requested),
+  even for a missing or corrupt Store with `--persist`. Syntax errors such as
+  a missing option argument still use argparse. Automatic M1 selection is
+  deferred until the primary is usable.
 - Cross-timeframe: compares a higher timeframe against bars aggregated from a
   lower one (M1 is the reference and is never a target), checks alignment, OHLC,
   bar counts, volume and spread. If the lower timeframe is missing, unreadable or
@@ -710,6 +764,14 @@ label. The `a2-3.1.1` reader understands the engine marker but may reject a
 new timestamp it cannot represent precisely. Upgrade readers first and
 keep new records separate from old consumers on rollback.
 Changing the label never restores the old algorithm.
+
+The `a2-3.1.3` reader accepts records without `covers_effective_range`.
+The new evidence contributes to the content hash of new reports only.
+No history is rewritten. Legacy records with illegal pair directions may
+still pass `quality verify` for file integrity. Binding rejects those options
+as `quality_report_invalid` (exit 6). Valid old records with complete inputs
+become `STALE` against the new engine, even under the same caller label.
+Report and fingerprint schemas remain v1, with v2 input for evaluated pairs.
 
 The **quality content hash** is the SHA-256 of the canonical engine report with
 `generated_at` removed. To reproduce `report_id`, hash the entire `fingerprint`

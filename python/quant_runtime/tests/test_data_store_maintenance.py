@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import socket
@@ -14,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from quant_runtime.data.errors import DataError, DataErrorCode
-from quant_runtime.data.store import import_staging_file, write_lock
+from quant_runtime.data.store import import_staging_file, validate_manifest_files, write_lock
 from quant_runtime.data.store_maintenance import (
     cleanup_store,
     inspect_lock,
@@ -23,6 +24,7 @@ from quant_runtime.data.store_maintenance import (
     recover_lock,
     recover_store,
 )
+from quant_runtime.data.store_manifest import Manifest
 
 from store_helpers import bars, paths, stage
 
@@ -63,6 +65,65 @@ def orphan_revision(root: Path) -> Path:
     target = dataset(root) / "revisions/orphan.json"
     target.write_bytes(source.read_bytes())
     return target
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError])
+def test_existing_month_conversion_rejection_keeps_temp_ineligible(tmp_path, monkeypatch, error):
+    from quant_runtime.data import store
+
+    committed(tmp_path)
+    target = paths(tmp_path)
+    temp = target.dataset_dir / "manifest.json.tmp.bad"
+    temp.write_bytes(target.manifest_path.read_bytes())
+    target.manifest_path.write_bytes(b"{")
+
+    def unavailable(timestamp):
+        raise error("unsupported host date")
+
+    monkeypatch.setattr(store, "month_of", unavailable)
+    result = inspect_recovery(target)
+    assert result["status"] == "unrecoverable" and result["action"] is None
+    assert temp.exists() and target.manifest_path.read_bytes() == b"{"
+
+
+def test_revision_validation_must_not_make_a_competing_temp_promotable(tmp_path: Path) -> None:
+    revisioned(tmp_path)
+    store = paths(tmp_path)
+    original = store.manifest_path.read_bytes()
+    second = json.loads(original)
+    ref, = second["revision_files"]
+    bad_path = store.file_path(ref["path"])
+    revision = json.loads(bad_path.read_bytes())
+    revision["revision_schema_version"] = True
+    bad_path.write_bytes(json.dumps(revision).encode())
+    ref["sha256"] = hashlib.sha256(bad_path.read_bytes()).hexdigest()
+    # Two competing candidates. The earlier reader accepted both, so a
+    # stricter value check must not allow promotion by process of elimination.
+    first = json.loads(original)
+    first["revision_files"] = []
+    first["revision_refs"] = []
+    validate_manifest_files(store, Manifest.from_dict(first))
+    for i, candidate in enumerate((first, second)):
+        (store.dataset_dir / f"manifest.json.tmp.{i}").write_text(json.dumps(candidate), encoding="utf-8")
+    store.manifest_path.write_bytes(b"{")
+    with pytest.raises(DataError) as error:
+        inspect_recovery(store)
+    assert error.value.code == DataErrorCode.FILE_INTEGRITY
+    assert store.manifest_path.read_bytes() == b"{"
+
+
+def test_overflowing_unreferenced_revision_is_not_a_new_cleanup_candidate(tmp_path: Path) -> None:
+    revisioned(tmp_path)
+    bad_path = orphan_revision(tmp_path)
+    revision = json.loads(bad_path.read_bytes())
+    for key in ("old_bar", "previous"):
+        revision["entries"][0][key]["tick_volume"] = 2**63
+    bad_path.write_bytes(json.dumps(revision).encode())
+    before = bad_path.read_bytes()
+    with pytest.raises(DataError) as error:
+        inspect_store(paths(tmp_path))
+    assert error.value.code == DataErrorCode.FILE_INTEGRITY
+    assert bad_path.read_bytes() == before
 
 
 class TestInspectAndCleanup:

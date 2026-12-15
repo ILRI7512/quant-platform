@@ -24,7 +24,7 @@ import hashlib
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from .calendar import (
     CALENDAR_STATUS_PROVISIONAL,
@@ -40,7 +40,7 @@ from .store_manifest import Manifest, parse_manifest_bytes, read_manifest_bytes
 from .timeframes import TIMEFRAME_ORDER, is_aligned, timeframe_ms
 
 
-QUALITY_RULE_VERSION = "a2-3.1.2"
+QUALITY_RULE_VERSION = "a2-3.1.3"
 
 STATUS_PASS = "PASS"
 STATUS_WARN = "PASS_WITH_WARNINGS"
@@ -331,20 +331,21 @@ def _calendar_summary(
     payload["available"] = calendar.available
     payload["instrument_matches"] = calendar.instrument.casefold() == symbol.casefold()
     payload["covers_request"] = covers
+    # Only a validated, nonempty Store can supply the effective range.
+    payload["covers_effective_range"] = False
     return payload
 
 
 def _calendar_authority(
     calendar: TradingCalendar,
     symbol: str,
-    start_ms: int | None,
-    end_ms: int | None,
+    covers_range: bool,
 ) -> tuple[bool, str | None]:
     if not calendar.verified:
         return False, f"calendar status is {calendar.verification_status}"
     if calendar.instrument.casefold() != symbol.casefold():
         return False, "calendar instrument does not match the requested symbol"
-    if start_ms is None or end_ms is None or not calendar.covers_utc(start_ms, end_ms):
+    if not covers_range:
         return False, "calendar does not cover the requested UTC range"
     return True, None
 
@@ -396,6 +397,8 @@ def _calendar_gap_check(
     end_ms: int,
     observed: set[int],
     issues: _IssueCollector,
+    *,
+    covers_range: bool,
 ) -> dict[str, Any]:
     duration = timeframe_ms(timeframe)
     result: dict[str, Any] = {
@@ -423,7 +426,7 @@ def _calendar_gap_check(
         )
         return result
 
-    if not calendar.covers_utc(start_ms, end_ms):
+    if not covers_range:
         result["reason"] = "calendar does not cover the requested range"
         issues.add(
             "calendar_range_not_covered",
@@ -884,18 +887,21 @@ def resolve_cross_pairs(
     return pairs
 
 
-def _resolve_cross_targets(
-    paths: StorePaths,
-    requested: Sequence[str] | None,
-    auto_cross: bool,
-) -> list[tuple[str, str]]:
-    m1_available = (
-        paths.timeframe != "M1"
-        and auto_cross
-        and not any(str(name).strip() for name in requested or ())
-        and replace(paths, timeframe="M1").manifest_path.is_file()
-    )
-    return resolve_cross_pairs(paths.timeframe, requested, auto_cross, m1_available=m1_available)
+def _cross_options(requested: Iterable[str] | None) -> tuple[str, ...]:
+    """Freeze raw options for evaluation and publication, preserving spelling and repeats."""
+    if requested is None:
+        return ()
+    if isinstance(requested, (str, bytes)):
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "expected a list of cross timeframes")
+    try:
+        names = tuple(requested)
+    except TypeError as exc:
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "expected a list of cross timeframes") from exc
+    # Historical option replay ignores blank entries. Never let a new explicit
+    # blank turn into an implicit M1 query.
+    if any(not isinstance(name, str) or not name.strip() for name in names):
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "expected a non-empty cross timeframe")
+    return names
 
 
 def _aggregate_reference(
@@ -1173,7 +1179,7 @@ def build_quality_report(
     *,
     requested_from: int | None = None,
     requested_to: int | None = None,
-    cross_timeframes: Sequence[str] | None = None,
+    cross_timeframes: Iterable[str] | None = None,
     auto_cross: bool = True,
     rule_version: str = QUALITY_RULE_VERSION,
     now_ms: int | None = None,
@@ -1196,6 +1202,11 @@ def build_quality_report(
             "requested_from must be strictly earlier than requested_to",
         )
 
+    # Validate every explicit direction before any Store access, including the
+    # missing, empty and invalid primary paths. Automatic discovery stays lazy.
+    pairs = resolve_cross_pairs(
+        paths.timeframe, _cross_options(cross_timeframes), auto_cross, m1_available=False,
+    )
     calendar_obj = calendar if calendar is not None else unavailable_calendar()
     now = _now_ms() if now_ms is None else now_ms
 
@@ -1238,12 +1249,21 @@ def build_quality_report(
     effective_to = requested_to if requested_to is not None else (
         last + duration if last is not None else None
     )
+    # Two explicit bounds were already validated. Only filling an omitted
+    # endpoint can leave a nonpositive window. Keep those bounds for filtering:
+    # passing two None values to the primary or auxiliary would select all bars.
+    outside = (
+        effective_from is not None and effective_to is not None and effective_from >= effective_to
+    )
 
     coverage_complete = True
     coverage_reason: str | None = None
     if first is None or last is None:
         coverage_complete = False
         coverage_reason = "empty_dataset"
+    elif outside:
+        coverage_complete = False
+        coverage_reason = "requested_range_outside_dataset"
     else:
         if effective_from is not None and effective_from < first:
             coverage_complete = False
@@ -1255,7 +1275,8 @@ def build_quality_report(
     month_gaps = _month_continuity([entry.month for entry in manifest.months])
     if month_gaps:
         coverage_complete = False
-        coverage_reason = "month_gap"
+        if not outside:
+            coverage_reason = "month_gap"
         for gap in month_gaps:
             issues.add(
                 "month_gap",
@@ -1267,8 +1288,8 @@ def build_quality_report(
     coverage = {
         "requested_from": _iso(requested_from),
         "requested_to": _iso(requested_to),
-        "effective_from": _iso(effective_from),
-        "effective_to": _iso(effective_to),
+        "effective_from": None if outside else _iso(effective_from),
+        "effective_to": None if outside else _iso(effective_to),
         "dataset_first": _iso(first),
         "dataset_last": _iso(last),
         "complete": coverage_complete,
@@ -1301,7 +1322,7 @@ def build_quality_report(
         )
 
     observed = {bar.timestamp for bar in range_bars}
-    if effective_from is None or effective_to is None:
+    if effective_from is None or effective_to is None or outside:
         gap_result = {
             "performed": False,
             "basis": "none",
@@ -1317,6 +1338,13 @@ def build_quality_report(
             "provisional_missing_bars": 0,
         }
     else:
+        # An unrelated calendar must not project an implicit date into its zone.
+        if payload["calendar"]["instrument_matches"]:
+            payload["calendar"]["covers_effective_range"] = (
+                payload["calendar"]["covers_request"]
+                if requested_from is not None and requested_to is not None
+                else calendar_obj.covers_utc(effective_from, effective_to)
+            )
         gap_result = _calendar_gap_check(
             calendar_obj,
             paths.symbol,
@@ -1325,12 +1353,17 @@ def build_quality_report(
             effective_to,
             observed,
             issues,
+            covers_range=payload["calendar"]["covers_effective_range"],
         )
     payload["checks"]["calendar_gap"] = gap_result
     payload["gaps"] = gap_result["gaps"]
     payload["unexpected_bars"] = gap_result["unexpected_examples"]
 
-    pairs = _resolve_cross_targets(paths, cross_timeframes, auto_cross)
+    if (
+        not pairs and auto_cross and paths.timeframe != "M1"
+        and replace(paths, timeframe="M1").manifest_path.is_file()
+    ):
+        pairs.append((paths.timeframe, "M1"))
     # With a fixed primary each distinct pair identifies one auxiliary input.
     # Replay bounded results and findings in request order, never whole datasets.
     evaluated: dict[tuple[str, str], tuple[dict[str, Any], _IssueCollector]] = {}
@@ -1380,10 +1413,7 @@ def build_quality_report(
             status = STATUS_WARN
 
     authority, authority_reason = _calendar_authority(
-        calendar_obj,
-        paths.symbol,
-        effective_from,
-        effective_to,
+        calendar_obj, paths.symbol, payload["calendar"]["covers_effective_range"],
     )
     if status in {STATUS_PASS, STATUS_WARN} and not authority:
         status = STATUS_UNKNOWN

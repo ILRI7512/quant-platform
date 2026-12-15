@@ -19,8 +19,9 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
+import sys
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Iterable, Mapping, Sequence
 
 from quant_runtime.data.errors import DataError, DataErrorCode
@@ -38,6 +39,16 @@ SCHEMA_VERSION = 1
 SOURCE = "exness-mt5"
 SUPPORTED_SYMBOL = "XAUUSDm"
 _PRICE_FIELDS = ("open", "high", "low", "close")
+_INT64_MAX = (1 << 63) - 1
+_INT32_MAX = (1 << 31) - 1
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MIN_UTC_MS = (datetime.min.replace(tzinfo=UTC) - _EPOCH) // timedelta(milliseconds=1)
+_MAX_UTC_MS = (datetime.max.replace(tzinfo=UTC) - _EPOCH) // timedelta(milliseconds=1)
+
+
+def is_bar_schema_version(value: object) -> bool:
+    """The JSON version is an integer, even when true or 1.0 compares equal."""
+    return type(value) is int and value == SCHEMA_VERSION
 
 
 def iso_utc(timestamp_ms: int) -> str:
@@ -144,9 +155,20 @@ def _invalid(message: str, **details: object) -> DataError:
     return DataError(DataErrorCode.INVALID_BAR, message, details=dict(details))
 
 
+class BarEncodingError(DataError):
+    """A raw value that would be coerced or overflow the v1 binary encoding."""
+
+    def __init__(self, field: str, requirement: str) -> None:
+        super().__init__(
+            DataErrorCode.INVALID_BAR, f"{field} must be {requirement}", details={"field": field}
+        )
+
+
 def _as_float(value: object, field: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _invalid(f"{field} must be a number", field=field)
+    if isinstance(value, int) and abs(value) > sys.float_info.max:
+        raise BarEncodingError(field, "within the finite float64 range")
     number = float(value)
     if not math.isfinite(number):
         raise _invalid(f"{field} must be finite", field=field)
@@ -161,7 +183,7 @@ def _as_int(value: object, field: str) -> int:
 
 def validate_bar(bar: Bar) -> None:
     """Raises INVALID_BAR instead of silently correcting anything."""
-    if bar.schema_version != SCHEMA_VERSION:
+    if not is_bar_schema_version(bar.schema_version):
         raise DataError(
             DataErrorCode.SCHEMA_MISMATCH,
             f"unsupported schema_version {bar.schema_version}; expected {SCHEMA_VERSION}",
@@ -212,11 +234,17 @@ def validate_bar(bar: Bar) -> None:
         raise _invalid("real_volume must be integer")
     if bar.tick_volume < 0 or bar.real_volume < 0:
         raise _invalid("volumes must not be negative")
+    if bar.tick_volume > _INT64_MAX:
+        raise BarEncodingError("tick_volume", "within the int64 range")
+    if bar.real_volume > _INT64_MAX:
+        raise BarEncodingError("real_volume", "within the int64 range")
     if bar.spread_points is not None:
         if isinstance(bar.spread_points, bool) or not isinstance(bar.spread_points, int):
             raise _invalid("spread_points must be null or integer")
         if bar.spread_points < 0:
             raise _invalid("spread_points must not be negative")
+        if bar.spread_points > _INT32_MAX:
+            raise BarEncodingError("spread_points", "within the int32 range")
     if not isinstance(bar.synthetic, bool):
         raise _invalid("synthetic must be a boolean")
 
@@ -456,6 +484,9 @@ def bar_from_json_dict(payload: Mapping[str, object]) -> Bar:
             raise DataError(
                 DataErrorCode.STAGING_INCOMPLETE, f"staging {name} must be a UTC string"
             )
+    synthetic = payload["synthetic"]
+    if not isinstance(synthetic, bool):
+        raise BarEncodingError("synthetic", "a boolean")
     bar = Bar(
         schema_version=_as_int(payload["schema_version"], "schema_version"),
         source=str(payload["source"]),
@@ -472,8 +503,18 @@ def bar_from_json_dict(payload: Mapping[str, object]) -> Bar:
         spread_points=None
         if payload["spread_points"] is None
         else _as_int(payload["spread_points"], "spread_points"),
-        synthetic=bool(payload["synthetic"]),
+        synthetic=synthetic,
         ingest_time=parse_utc_ms(str(payload["ingest_time"])),
     )
+    # An offset can take a four-digit local year outside the UTC calendar.
+    for name in ("timestamp", "close_time", "ingest_time"):
+        if not _MIN_UTC_MS <= getattr(bar, name) <= _MAX_UTC_MS:
+            raise BarEncodingError(name, "within UTC years 0001 through 9999")
     validate_bar(bar)
+    # The partition reader uses the platform UTC conversion. Offset arithmetic
+    # and some Windows dates can exceed its range despite a valid ISO spelling.
+    try:
+        datetime.fromtimestamp(bar.timestamp / 1000, tz=UTC)
+    except (OSError, OverflowError, ValueError) as exc:
+        raise BarEncodingError("timestamp", "representable as a UTC Store month") from exc
     return bar

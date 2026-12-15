@@ -25,6 +25,7 @@ from test_data_quality_reports import base_store, import_bars
     [
         ("a2-3.1.0", None), ("a2-3.1.1", None), ("a2-3.1.1", "a2-3.1.0"),
         ("a2-3.1.1", "a2-3.1.1"), ("a2-3.1.2", "a2-3.1.1"), ("custom", "a2-3.1.1"),
+        ("a2-3.1.2", "a2-3.1.2"), ("a2-3.1.3", "a2-3.1.2"), ("custom", "a2-3.1.2"),
     ],
 )
 def test_v1_caller_label_cannot_mask_a_different_engine(
@@ -47,7 +48,7 @@ def test_v1_caller_label_cannot_mask_a_different_engine(
 
     current = build_quality_report(store, rule_version=label, now_ms=BASE + 10**8)
     assert current["rule_version"] == label
-    assert current.get("engine_version") == "a2-3.1.2"
+    assert current.get("engine_version") == "a2-3.1.3"
     assert current["cross_timeframe"]["reports"][0]["mismatch_ratio"] == 0.0
     # Same request, label and result. Only the real engine evidence differs.
     fresh = persist_quality_report(store, current)
@@ -75,7 +76,33 @@ def test_cli_label_does_not_select_an_old_engine(tmp_path: Path, capsys) -> None
     assert cli.main(args + ["--rule-version", "a2-3.1.0"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["rule_version"] == "a2-3.1.0"
-    assert report.get("engine_version") == "a2-3.1.2"
+    assert report.get("engine_version") == "a2-3.1.3"
+
+
+def test_previously_valid_one_sided_record_keeps_its_v1_fingerprint(tmp_path: Path) -> None:
+    root, _ = base_store(tmp_path, count=3)
+    store = paths(root)
+    report = build_quality_report(store, requested_from=BASE + 1, now_ms=BASE)
+    # The earlier reader had no explicit evidence for the inferred upper bound.
+    legacy = json.loads(json.dumps(report))
+    legacy["engine_version"] = "a2-3.1.2"
+    legacy["calendar"].pop("covers_effective_range", None)
+    old = persist_quality_report(store, legacy)
+    file = Path(old["path"])
+    snapshot = (file.read_bytes(), file.stat().st_mtime_ns)
+    assert report["engine_version"] == report["rule_version"] == "a2-3.1.3"
+    assert old["record"]["fingerprint"]["input"]["input_schema_version"] == 1
+    current = persist_quality_report(store, report)
+    assert current["report_id"] != old["report_id"]
+    assert get_quality_report(root, old["report_id"])["quality_report"] == legacy
+    assert verify_quality_reports(root)["ok"]
+    for first, second in [(current, old), (old, current)]:
+        comparison = compare_quality_reports(root, first["report_id"], second["report_id"])
+        assert comparison["status"] == "NOT_COMPARABLE"
+        assert "quality_engine_version_changed" in comparison["reasons"]
+    assert check_quality_binding(store, old["report_id"])["quality_binding"]["state"] == "STALE"
+    assert check_quality_binding(store, current["report_id"])["quality_binding"]["state"] == "MATCH"
+    assert (file.read_bytes(), file.stat().st_mtime_ns) == snapshot
 
 
 @pytest.mark.parametrize("extra", [[], ["--persist"]])

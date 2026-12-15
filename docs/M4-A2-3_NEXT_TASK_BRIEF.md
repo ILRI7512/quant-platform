@@ -1,6 +1,6 @@
 # M4-A2-3 下一阶段任务书 · 只读规则对齐与验收补证
 
-2026-12-15 · **第一批已合入，第二批仅批准第一阶段纠错开发** · 初稿基线 [main@43e65ae](https://github.com/ILRI7512/quant-platform/commit/43e65ae9ff3647b3035ac87b2d18bd60e57ceed0)
+2026-12-15 · **第二批第一阶段已合入，第二阶段 F1–F5 本地报批** · 初稿基线 [main@43e65ae](https://github.com/ILRI7512/quant-platform/commit/43e65ae9ff3647b3035ac87b2d18bd60e57ceed0)
 
 **批准范围**　接受分期工程结论、[第一批只读规则对齐](M4-A2-3_READONLY_ALIGNMENT_REPORT.md)、方案 A 和确定性口径修订。保留原整体验收。第二批第一阶段以 [PR #19 合并提交](https://github.com/ILRI7512/quant-platform/commit/e2704e360528312a9f84cdbe65a7b0b89932a54e) 为基线，见[纠错交付报告](M4-A2-3_B2_CORRECTIONS.md)。A2-4 尚未启动。
 
@@ -46,9 +46,9 @@
 3. 把区间 `PASS` 和 `early_history.minute_completeness=UNKNOWN` 并存纳入断言和使用说明。给出脚本判读顺序，先查命令与完整性，再查输入匹配、原质量及调用方要求的证据。业务准入不能只看 `ok`。
 4. [现有 `--rule-version`](../python/quant_runtime/src/quant_runtime/data/cli.py#L265) 是标签。规则变更须明确实际引擎版本与用户标签的关系，验证旧记录仍能读取、旧规则与当前版本的差异可检出。禁止仅更换标签伪装新旧算法等价。若需破坏 v1 读取契约，先交迁移方案，不静默替换旧记录。
 
-## 3. 第二批待裁定的规则
+## 3. 第二批的决策与实施边界
 
-本阶段只批准质量报告毫秒精度、有效期外邻日 DST 干扰与错误分类、质量降级主因三项纠错，以及相应的引擎版本、历史兼容性和回归。以下其余规则仍待单独裁定。
+第一阶段的毫秒精度、有效期外邻日 DST 干扰与错误分类、质量降级主因三项纠错已通过 [PR #20](https://github.com/ILRI7512/quant-platform/pull/20) 合入。以 [main@2c63448](https://github.com/ILRI7512/quant-platform/commit/2c63448c935e5e52b868e7432ebe34345cb232b9) 为第二阶段基线。11 项规则推荐口径已批准，开发限于 [F1–F5、版本和历史回归](M4-A2-3_B2_PHASE2.md)。下表保留最初的议题及证据需求，后续实施须另行批准。
 
 | 议题 | 决策需要的证据 |
 | --- | --- |
@@ -70,7 +70,7 @@
 
 1. 先固化第 2 节反例，对照基线说明哪些是现状测试、哪些是修复前失败的回归。补齐变更说明、兼容矩阵、已知限制及恢复旧行为的方法。
 2. 执行质量与 Store 专项、Python 全量、Rust 和 Web 仓库门禁及 `scripts/integration.ps1` 真实测试引擎进程集成。逐项记录版本、跳过原因与结果。独立复审、修复并复验，仍有 P0/P1 时不得建议合并。
-3. 第一批已通过 [PR #19](https://github.com/ILRI7512/quant-platform/pull/19) 合入主线。第二批第一阶段仅在本地独立分支验证并报批，先前的发布授权不延续。
+3. 第一批已通过 [PR #19](https://github.com/ILRI7512/quant-platform/pull/19) 合入主线。第二批第二阶段仅在本地独立分支验证并报批，先前的发布授权不延续。
 4. 真实日历证据不足时继续标记五周期 `PENDING_OPERATOR`。不得以工程测试关闭 D-49、D-50、D-53 或 D-59，也不得用本阶段批准推定回写或 A2-4 获准。
 
 **审批边界**　纠错完成后先报结果，暂不提交、推送、创建 PR 或合并。权威 Store 保持只读，不连接真实 MT5，不实施 manifest 回写、派生索引或其余评级变更，不启动 A2-4。
