@@ -35,6 +35,7 @@ def command(root: Path) -> list[str]:
     ["--all-timeframes", "--timeframe", "M1"],
     ["--all-timeframes", "--symbol", "../wrong"],
     ["--all-timeframes", "--from", "not-utc"],
+    ["--all-timeframes", "--from", "2004-06-01T00:00:00.001"],
     ["--all-timeframes", "--from", iso_utc(BASE), "--to", iso_utc(BASE)],
 ])
 def test_diagnostic_requires_explicit_selection_and_valid_options(
@@ -102,6 +103,28 @@ def test_diagnostic_is_read_only_and_distinct_from_quality(
     before = _snapshot(tmp_path)
     assert cli.main(args) == 6
     assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize(("start", "end", "offset", "limit", "intersects"), [
+    ("00:00:00.000Z", "00:00:00.001Z", 0, 1, True),
+    ("00:00:00.001Z", "00:00:01.000Z", 1, 1000, False),
+    ("08:00:00.001+08:00", "08:00:01.000+08:00", 1, 1000, False),
+])
+def test_diagnostic_preserves_millisecond_bounds(
+    tmp_path: Path, capsys, start: str, end: str, offset: int, limit: int, intersects: bool
+) -> None:
+    first = 1_086_048_000_000  # 2004-06-01T00:00:00Z
+    for tf in FRAMES:
+        import_bars(tmp_path, [bar(first + i * DAY, timeframe=tf) for i in range(5)], tf)
+    before = _snapshot(tmp_path)
+    assert cli.main(command(tmp_path) + [
+        "--all-timeframes", "--from", f"2004-06-01T{start}", "--to", f"2004-06-01T{end}",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["requested"]["from_ms"] == first + offset
+    assert result["requested"]["to_ms"] == first + limit
+    assert result["groups"][0]["intersects_requested"] is intersects
     assert _snapshot(tmp_path) == before
 
 

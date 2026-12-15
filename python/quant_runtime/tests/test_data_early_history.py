@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from quant_runtime.data import early_history, store
-from quant_runtime.data.contract import Bar
+from quant_runtime.data.contract import Bar, bar_content_hex
 from quant_runtime.data.early_history import build_early_history_diagnostic
 from quant_runtime.data.errors import DataError, DataErrorCode
 from quant_runtime.data.store import import_staging_file
@@ -458,6 +458,35 @@ def test_manifest_symlink_is_rejected_before_trying_to_read_its_target(
     with pytest.raises(DataError) as error:
         build_early_history_diagnostic(dataset)
     assert error.value.exit_code == 6
+
+
+@pytest.mark.parametrize("field", [0, 1, 2, 3, None])
+def test_diagnostic_rejects_contradictory_revision_key(tmp_path: Path, field: int | None) -> None:
+    commit(tmp_path, daily("M1"))
+    commit(tmp_path, [replace(daily("M1")[0], tick_volume=123)])
+    dataset = paths(tmp_path)
+    manifest = json.loads(dataset.manifest_path.read_bytes())
+    ref, = manifest["revision_files"]
+    revision = dataset.file_path(ref["path"])
+    data = json.loads(revision.read_bytes())
+    entry = data["entries"][0]
+    if field is None:
+        # The entire entry is internally consistent but belongs to H4, not M1.
+        old = daily("H4")[0]
+        new = replace(old, tick_volume=123)
+        entry.update(
+            key=list(old.key), old_bar=old.to_json_dict(), new_bar=new.to_json_dict(),
+            old_logical_hash=bar_content_hex(old), new_logical_hash=bar_content_hex(new),
+        )
+    else:
+        key = entry["key"]
+        key[field] = ("another-source", "EURUSD", "H4", float(key[3]))[field]
+    revision.write_bytes(json.dumps(data).encode())
+    ref["sha256"] = hashlib.sha256(revision.read_bytes()).hexdigest()
+    dataset.manifest_path.write_bytes(json.dumps(manifest).encode())
+    with pytest.raises(DataError) as error:
+        diagnose(tmp_path)
+    assert error.value.code == DataErrorCode.FILE_INTEGRITY
 
 
 def test_recheck_only_rereads_manifests_and_reports_validated_revision_hashes(

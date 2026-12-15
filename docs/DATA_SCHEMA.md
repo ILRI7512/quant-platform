@@ -499,7 +499,13 @@ and H4. Obtain permission for that scope first. It never publishes a report,
 calls MT5, acquires a write lock or changes the Store. It has no `--persist`,
 `--calendar` or single-timeframe option. Optional UTC bounds only annotate
 whether a sampled open falls in `[from,to)`. They do not restrict file access
-or move the sample away from the earliest bars.
+or move the sample away from the earliest bars. Each bound requires an
+explicit UTC offset. This command converts the offset-aware time to epoch
+milliseconds using integer arithmetic to preserve millisecond boundaries.
+
+The shared revision reader checks the full entry key against both bars and
+the manifest dataset. Source, symbol, timeframe and integer opening time
+must agree even when the file digest and the two bar hashes are valid.
 
 For each timeframe, search the first 20 observations for consecutive windows
 of five bars whose open times are exactly 86,400,000 milliseconds apart.
@@ -637,8 +643,9 @@ records with no marker still use their original comparison semantics.
 
 Use an upgraded reader for any comparison or binding involving a new record.
 Older readers validate the v1 envelope but only check the caller label.
-With the old label on a new report they can incorrectly return `MATCH` or
-`COMPARABLE`. Keep new records separate from old consumers on rollback.
+An old reader can incorrectly return `MATCH` when a new report carries the
+old default label, or `COMPARABLE` when both labels agree, even for a custom
+label. Keep new records separate from old consumers on rollback.
 Changing the label never restores the old algorithm.
 
 The **quality content hash** is the SHA-256 of the canonical engine report with

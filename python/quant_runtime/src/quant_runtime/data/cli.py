@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NoReturn, Sequence
 
@@ -851,6 +852,20 @@ def _quality_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _early_history_bound(text: str | None) -> int | None:
+    """Keep millisecond boundaries exact even for pre-2005 opening times."""
+    if text is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.strip())
+    except ValueError:
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "invalid UTC bound") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "bound requires an explicit UTC offset")
+    elapsed = parsed - datetime(1970, 1, 1, tzinfo=UTC)
+    return elapsed // timedelta(milliseconds=1)
+
+
 def _quality(args: argparse.Namespace) -> int:
     if args.quality_command == "early-history":
         from quant_runtime.data.early_history import build_early_history_diagnostic
@@ -859,8 +874,8 @@ def _quality(args: argparse.Namespace) -> int:
             raise DataError(DataErrorCode.INVALID_ARGUMENT, "missing Store root")
         result = build_early_history_diagnostic(
             StorePaths(root=Path(args.root), source=args.source, symbol=args.symbol),
-            requested_from=_optional_utc(args.from_text),
-            requested_to=_optional_utc(args.to_text),
+            requested_from=_early_history_bound(args.from_text),
+            requested_to=_early_history_bound(args.to_text),
         )
         _print_payload(result, args.json)
         return 0

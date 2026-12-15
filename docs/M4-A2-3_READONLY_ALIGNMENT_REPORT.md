@@ -48,19 +48,19 @@ quant-data quality early-history --root $root --all-timeframes --json
 
 **升级影响**　旧记录没有独立引擎标记。旧 ID 继续有效，当前核对会发现版本变化。重新生成的内容和 ID 会变化，包括未启用跨周期的报告。两份旧记录之间沿用原比较语义。消费端应处理可空差异率。
 
-**混用旧读取器的限制。** 复审用基线代码复现了新记录携带旧标签 `a2-3.1.0` 时，旧版仅核对标签，可能误给 `MATCH` 或 `COMPARABLE`。新版对同一组证据分别给出 `STALE` 和 `NOT_COMPARABLE`。凡涉及新报告的跨版本比较或当前绑定，都应使用新版读取器。沿用 v1 文件格式以保留历史可读性，未向旧程序安装保护逻辑。
+**混用旧读取器的限制。** 复审用基线代码复现了两种误判。新记录携带旧默认标签 `a2-3.1.0` 时，旧版当前绑定可能误给 `MATCH`。两份报告的标签一致时，即使使用新版标签或自定义标签，旧版也可能误给 `COMPARABLE`。新版能识别引擎变化，分别给出 `STALE` 和 `NOT_COMPARABLE`。凡涉及新报告的跨版本比较或当前绑定，都应使用新版读取器。沿用 v1 文件格式以保留历史可读性，未向旧程序安装保护逻辑。
 
 ## 3. 验证与独立复审
 
-Windows、Python 3.13.5、pytest 9.1.1、pyarrow 26.0.1、Rust 与 Cargo 1.97.1、Node.js 24.15.0、npm 11.12.1。最终复跑前后核对了 11 个源码与测试文件的 SHA-256。真实进程指本地 Rust 测试引擎。各阶段有重叠，不累加用例数。
+Windows、Python 3.13.5、pytest 9.1.1、pyarrow 26.0.1、Rust 与 Cargo 1.97.1、Node.js 24.15.0、npm 11.12.1。最终复跑前后核对了 12 个源码与测试文件的 SHA-256。真实进程指本地 Rust 测试引擎。各阶段有重叠，不累加用例数。
 
 | 最终检查 | 实测结果 |
 | --- | --- |
-| 质量、Store、CLI 等 14 个文件 | 484 通过。原 372 项加本轮 112 项 |
-| Python 全量离线 | 816 通过、10 跳过，全部来自 `test_integration.py` 的 `QUANT_GRPC_ENDPOINT` 条件 |
+| 质量、Store、CLI 等 14 个文件 | 493 通过。原 372 项加本轮 121 项 |
+| Python 全量离线 | 825 通过、10 跳过，全部来自 `test_integration.py` 的 `QUANT_GRPC_ENDPOINT` 条件 |
 | Rust | `cargo fmt --all -- --check`、Clippy 全目标警告视为错误、全目标构建通过。工作区 452 通过、0 忽略 |
 | Web 离线 | 类型检查、lint、构建通过，测试 256 通过、28 跳过 |
-| `pwsh -NoProfile -File scripts/integration.ps1` | 退出 0，`All integration stages passed`。连接引擎后 Python 826 通过，强制鉴权另跑 10 项通过 |
+| `pwsh -NoProfile -File scripts/integration.ps1` | 退出 0，`All integration stages passed`。连接引擎后 Python 835 通过，强制鉴权另跑 10 项通过 |
 | Web 真实进程 | 开放策略 277 通过、7 跳过，日志专项 2 通过，崩溃恢复 21 通过、5 跳过，强制鉴权 24 通过、2 跳过 |
 | 独立 CLI 子进程 | 五周期各 5 根得到 `MATCH`，修改 H4 首根后得到 `UNKNOWN` 和部分命中。重复清单键退出 6，空参数和禁用参数退出 2。文件集合、哈希和修改时间未被诊断改变 |
 
@@ -68,7 +68,7 @@ Web 离线时未设置引擎与推送地址，[真实传输](../web/src/api/live
 
 复跑时指向本仓库 `python/quant_runtime/src`，在 `python/quant_runtime` 目录执行 `python -B -m pytest -p no:cacheprovider -q -rs --tb=short tests`。专项为[原九文件](M4-A2-3_ACCEPTANCE_REPORT.md)和以下五个回归文件。
 
-- [联合检测与边界](../python/quant_runtime/tests/test_data_early_history.py) 59 项，[独立 CLI](../python/quant_runtime/tests/test_data_early_history_cli.py) 19 项。
+- [联合检测与边界](../python/quant_runtime/tests/test_data_early_history.py) 64 项，[独立 CLI](../python/quant_runtime/tests/test_data_early_history_cli.py) 23 项。
 - [跨周期统计](../python/quant_runtime/tests/test_data_quality_ratios.py) 12 项，[引擎与标签](../python/quant_runtime/tests/test_data_quality_engine_version.py) 10 项，[哈希和退出码](../python/quant_runtime/tests/test_data_quality_contract.py) 12 项。
 
 在系统临时目录或构建输出目录中使用隔离的合成 Store 和测试日历。两个时钟下先独立构造记录，确认 `quality_content_hash` 与 `report_id` 相同，文件 `report_hash` 各自可校验且不同。重复发布复用首份记录。由变更前代码实际生成的两份 v1 报告分别使用旧标签和预先指定的新版标签，升级后均可核验，绑定均为 `STALE`，与新报告比较均为 `NOT_COMPARABLE`。旧文件哈希保持不变。
@@ -84,8 +84,10 @@ Web 离线时未设置引擎与推送地址，[真实传输](../web/src/api/live
 | 多周期交错提交拼出从未共存的证据 | 每个输入只解析和验证一次，采样后复查所有清单的原始字节哈希及缺席状态。检测到变化时不输出联合命中 |
 | 参考库缺失时漏计目标、重复选项重复校验 | 先保留已知目标，缺失参考计入不足。每个周期对只算一次，不改变请求次序和重复问题数 |
 | 空白规则标签在两个入口退出不同 | 在报告构造前拒绝，两个入口一致返回参数错误 |
+| [PR #19](https://github.com/ILRI7512/quant-platform/pull/19) 首轮复审 P2，2004 年样本的时间边界丢失 1 毫秒 | 仅在五周期诊断中用整数换算。独立进程验证从零点开始的 1 毫秒窗口包含首根，从第 1 毫秒开始的窗口排除首根，带偏移的等价输入一致 |
+| 首轮复审 P3，修订文件哈希正确但修订键可与内容矛盾 | [共享读取器](../python/quant_runtime/src/quant_runtime/data/store_manifest.py)核对清单数据集、新旧 Bar、完整修订键及整数时间戳。补测四个字段及整条修订来自错误周期，独立进程遇错误键退出 6，未改写数据 |
 
-**最终独立复审**　未发现 P0 或 P1。独立复核覆盖了 7,776 组首根偏移组合和两代读取器的对照。P2 旧读取器混用风险保留，已补充版本限制与回退方式。P3 任务书行号及旧代码注释已更正。此结论仅适用于本地第一批交付。
+**本地与 PR 首轮独立复审**　未发现 P0 或 P1。本地复核覆盖了 7,776 组首根偏移组合。PR 首个提交 `d828f4c` 复核了 16,807 组偏移和两代读取器的 6 组对照。P2 旧读取器混用风险保留，已补充版本限制与回退方式。P3 任务书行号及旧代码注释已更正。
 
 ## 4. 仍保留的边界
 

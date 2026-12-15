@@ -44,7 +44,7 @@
 1. 在同一隔离目录、固定输入和不同生成时钟下，独立构造两份记录，再单独验收重复发布。覆盖输入变化、目录搬迁、选项顺序、内容损坏、旧版 ID 及比较。不得用第二次命中旧文件证明独立构造的哈希一致。
 2. 固化五态与退出码矩阵。至少包含 `quality report` 退出 0 且原质量 `INVALID`、普通 `verify` 非法清单返回 6 和非法行返回 4、`verify --quality` 对非法行返回 6。覆盖 `MATCH` 与 `UNKNOWN/INCOMPLETE` 并存，以及旧 `PASS` 变为 `STALE/UNVERIFIABLE`。保留参数、缺失和损坏的差别。
 3. 把区间 `PASS` 和 `early_history.minute_completeness=UNKNOWN` 并存纳入断言和使用说明。给出脚本判读顺序，先查命令与完整性，再查输入匹配、原质量及调用方要求的证据。业务准入不能只看 `ok`。
-4. [现有 `--rule-version`](../python/quant_runtime/src/quant_runtime/data/cli.py#L262) 是标签。规则变更须明确实际引擎版本与用户标签的关系，验证旧记录仍能读取、旧规则与当前版本的差异可检出。禁止仅更换标签伪装新旧算法等价。若需破坏 v1 读取契约，先交迁移方案，不静默替换旧记录。
+4. [现有 `--rule-version`](../python/quant_runtime/src/quant_runtime/data/cli.py#L263) 是标签。规则变更须明确实际引擎版本与用户标签的关系，验证旧记录仍能读取、旧规则与当前版本的差异可检出。禁止仅更换标签伪装新旧算法等价。若需破坏 v1 读取契约，先交迁移方案，不静默替换旧记录。
 
 ## 3. 第二批待裁定的规则
 

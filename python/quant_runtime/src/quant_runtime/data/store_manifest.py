@@ -882,10 +882,11 @@ def read_revision_file(
             raise DataError(
                 DataErrorCode.FILE_INTEGRITY, "revision entry hash does not match bar content"
             )
-        if old_bar.key != new_bar.key:
-            raise DataError(DataErrorCode.FILE_INTEGRITY, "revision entry key changed")
+        expected_key = (source, symbol, timeframe, old_bar.timestamp)
+        if old_bar.key != expected_key or new_bar.key != expected_key:
+            raise DataError(DataErrorCode.FILE_INTEGRITY, "revision bar keys do not match dataset")
         key = entry["key"]
-        if not isinstance(key, list) or len(key) != 4 or key[3] != old_bar.timestamp:
+        if key != list(expected_key) or type(key[3]) is not int:
             raise DataError(DataErrorCode.FILE_INTEGRITY, "revision entry key is malformed")
         changed = entry["changed_fields"]
         if not isinstance(changed, list) or not changed:
