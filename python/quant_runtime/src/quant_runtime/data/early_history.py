@@ -16,6 +16,7 @@ from typing import Any
 
 from .contract import SOURCE, SUPPORTED_SYMBOL
 from .errors import DataError, DataErrorCode
+from .quality_time import validate_quality_ms
 from .store import StorePaths, validate_manifest_files
 from .store_manifest import Manifest, month_path, parse_store_metadata
 from .timeframes import DAY_MS, TIMEFRAME_ORDER
@@ -201,8 +202,8 @@ def build_early_history_diagnostic(
     if (paths.source, paths.symbol, paths.timeframe) != (SOURCE, SUPPORTED_SYMBOL, "M1"):
         raise DataError(DataErrorCode.INVALID_ARGUMENT, "unsupported early-history Store identity")
     for bound in (requested_from, requested_to):
-        if bound is not None and type(bound) is not int:
-            raise DataError(DataErrorCode.INVALID_ARGUMENT, "expected a UTC millisecond timestamp")
+        if bound is not None:
+            validate_quality_ms(bound)
     if requested_from is not None and requested_to is not None and requested_from >= requested_to:
         raise DataError(DataErrorCode.INVALID_ARGUMENT, "expected requested_from < requested_to")
 

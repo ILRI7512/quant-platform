@@ -22,14 +22,14 @@
 
 ## 2. 先核准实际读取范围
 
-[Store 校验](../python/quant_runtime/src/quant_runtime/data/store.py#L520)会读取所选周期的清单、全部已提交月份和引用的修订。`--from` 和 `--to` 限定目标 Bar 的开盘窗口，不能限制文件访问。若窗口在目标 Bar 中途结束，[跨周期聚合](../python/quant_runtime/src/quant_runtime/data/quality.py#L1001)还可能使用 `to` 及之后的参考 Bar。月份连续性和早期前缀按整个主周期计算，窗口外缺月须与窗口内日历差异分开。先核对下表，再决定现有命令是否适用。
+[Store 校验](../python/quant_runtime/src/quant_runtime/data/store.py#L520)会读取所选周期的清单、全部已提交月份和引用的修订。`--from` 和 `--to` 限定目标 Bar 的开盘窗口，不能限制文件访问。若窗口在目标 Bar 中途结束，[跨周期聚合](../python/quant_runtime/src/quant_runtime/data/quality.py#L1018)还可能使用 `to` 及之后的参考 Bar。月份连续性和早期前缀按整个主周期计算，窗口外缺月须与窗口内日历差异分开。先核对下表，再决定现有命令是否适用。
 
 | 待确认的权限 | 如何裁定 | 本次 |
 | --- | --- | --- |
 | 主周期全量校验和明确的 UTC `[from,to)` | 仅允许读取某天、某月或若干行时，停止对原库执行。可另行申请合适范围或获准的隔离样本，样本结论只覆盖该样本 | 待授权 |
-| [辅助周期与自动选择](../python/quant_runtime/src/quant_runtime/data/quality.py#L819) | 高周期未指定列表且启用自动选择时会检查 M1，并在存在时读取。显式 `--cross-timeframe` 可引入其他周期，逐一列明权限 | 待授权 |
+| [辅助周期与自动选择](../python/quant_runtime/src/quant_runtime/data/quality.py#L835) | 高周期未指定列表且启用自动选择时会检查 M1，并在存在时读取。显式 `--cross-timeframe` 可引入其他周期，逐一列明权限 | 待授权 |
 | 仅获准读取单周期全部历史 | 新的 `quality report` 在原命令上加 `--no-auto-cross` 并省略所有 `--cross-timeframe`。记录“未做跨周期核对”，不宣称跨周期通过 | 待授权 |
-| [按 ID 查询的目录访问](../python/quant_runtime/src/quant_runtime/data/quality_reports.py#L238) | `quality show` 和两条 `--quality` 命令均可能探测 `market`、来源、品种及五个周期的目录元数据并解析链接，还会[递归检查报告目录项](../python/quant_runtime/src/quant_runtime/data/quality_reports.py#L1015)，读取唯一命中的报告。指定 ID 或周期不缩小这些探测权限。分别确认目录探测、全树扫描和目标文件读取授权 | 待授权 |
+| [按 ID 查询的目录访问](../python/quant_runtime/src/quant_runtime/data/quality_reports.py#L240) | `quality show` 和两条 `--quality` 命令均可能探测 `market`、来源、品种及五个周期的目录元数据并解析链接，还会[递归检查报告目录项](../python/quant_runtime/src/quant_runtime/data/quality_reports.py#L1050)，读取唯一命中的报告。指定 ID 或周期不缩小这些探测权限。分别确认目录探测、全树扫描和目标文件读取授权 | 待授权 |
 | [历史绑定的主辅读取](../python/quant_runtime/src/quant_runtime/data/quality_binding.py#L258) | `status/verify --quality` 还会按原选项重选当前辅助输入。核准主周期、所有显式周期、日历及可能自动选择的 M1 全量读取。即使生成历史报告时无 M1，当前新出现的 M1 也可能被完整校验。不得改写历史选项规避权限限制 | 待授权 |
 | 证据保管与披露 | 约定保管人、脱敏字段、引用方式、可共享对象、复核日期和留存期限。外发前复核 | 待确认 |
 
@@ -39,7 +39,7 @@
 
 ## 3. 在运行前固定独立边界样本
 
-按事件和周期各建一行。以外部规则确定真实预期，另记[日历引擎](../python/quant_runtime/src/quant_runtime/data/calendar.py#L188)的计算结果。每个时刻都标明日期和时区，UTC 统一用带 `Z` 的时间。对确实不适用的事件，提供来源依据。缺数据的事件保留待验。
+按事件和周期各建一行。以外部规则确定真实预期，另记[日历引擎](../python/quant_runtime/src/quant_runtime/data/calendar.py#L219)的计算结果。每个时刻都标明日期和时区，UTC 统一用带 `Z` 的时间。对确实不适用的事件，提供来源依据。缺数据的事件保留待验。
 
 | 事件 | 必须独立核对的边界 |
 | --- | --- |
@@ -63,7 +63,7 @@
 
 1. 按[现有流程第 3 节](M4-A2-3-3_CALENDAR_ACCEPTANCE.md)执行获准子集。每条命令分别记录参数摘要、退出码、运行时间、快照及日历 SHA。对比原文件、`calendar.file_sha256`、`inputs.calendar_sha256`。核对品种、版本、生效范围、`instrument_matches` 与 `covers_request`。
 2. `checks.calendar_gap=null` 时记为未执行。有结果时记录 `performed`、`definitive` 及 `expected_bars`、`observed_bars`、`missing_bars`、`unexpected_bars`。仅在 `performed` 与 `definitive` 均为真时才能据此认定确定缺口。确已完成枚举时核对“预期数 − 缺失数 = 实测数 − 额外数”。未执行、仅临时日历、越界或枚举失败时，零计数无证明力。
-3. 独立对照每个事件。CLI 不提供全部预期和实测开盘点。顶层 `unexpected_bars` 最多十例，`gaps[].end` 是最后一根缺失 Bar 的开盘点。明细上限为 1,000 段缺口和 500 条问题，保留 `counts.issues_omitted`。理论展开超过 5,000,000 根时分段核验。遇 `calendar_range_too_large` 同时复核邻日 DST，勿一律认定窗口太长。
+3. 独立对照每个事件。CLI 不提供全部预期和实测开盘点。顶层 `unexpected_bars` 最多十例，`gaps[].end` 是最后一根缺失 Bar 的开盘点。明细上限为 1,000 段缺口和 500 条问题，保留 `counts.issues_omitted`。理论展开超过 5,000,000 根时分段核验。核对实际引擎标记，旧报告的 `calendar_range_too_large` 可能混入邻日 DST 错误。`a2-3.1.2` 仅在超过上限时使用此码。遇 `calendar_session_invalid`、`calendar_date_out_of_range` 或 `calendar_enumeration_failed` 时记录底层原因及对应日期，复核时段和时区，不能以缩短窗口代替解释。
 4. 分别记录 `coverage.reason`、原质量五态、跨周期实比数与参考不足数、早期提示、历史文件完整性、当前绑定及全部 `quality_binding.reasons`。`MATCH` 仅证明快照匹配。`STALE` 时记录已变输入，`UNVERIFIABLE` 时补证据。`quality report` 退出 0 仅表示已出报告，`status --quality` 非匹配也可能退出 0，`verify --quality` 退出 6 还可能是读取错误。读取错误、输入变化或缺少实测引用时，不签署相应结论。
 5. 逐项记录差异责任人、处置、重测范围和结果。区分日历规则冲突与行情缺口。相同窗口若快照变化，分次保留记录。不得覆盖旧证据或据此修改行情。
 

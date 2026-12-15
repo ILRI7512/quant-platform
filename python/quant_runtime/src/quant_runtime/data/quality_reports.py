@@ -18,17 +18,19 @@ import stat
 import tempfile
 from collections import Counter
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 from .calendar import CALENDAR_STATUSES
-from .contract import SUPPORTED_SYMBOL, SOURCE, iso_utc, parse_utc_ms
+from .contract import SUPPORTED_SYMBOL, SOURCE
 from .errors import DataError, DataErrorCode
 from .quality import (
     QUALITY_RULE_VERSION,
     QUALITY_STATUSES,
     build_quality_report,
 )
+from .quality_time import parse_quality_utc_ms, quality_iso_utc, validate_quality_ms
 from .store import StorePaths
 from .store_manifest import STORE_NAME
 from .timeframes import TIMEFRAME_ORDER
@@ -150,9 +152,9 @@ def _time_ms(value: object, field: str) -> int:
     if not isinstance(value, str) or not value:
         raise _invalid(f"{field} must be an ISO 8601 UTC timestamp")
     try:
-        parsed = parse_utc_ms(value)
-        canonical = iso_utc(parsed)
-    except (DataError, ValueError, OverflowError, OSError) as exc:
+        parsed = parse_quality_utc_ms(value)
+        canonical = quality_iso_utc(parsed)
+    except DataError as exc:
         raise _invalid(f"{field} is not an ISO 8601 UTC timestamp") from exc
     if canonical != value:
         raise _invalid(f"{field} is not a canonical millisecond UTC timestamp")
@@ -495,7 +497,7 @@ def build_report_record(
     if not isinstance(report, Mapping):
         raise _invalid("quality report must be an object")
     generated_at = report.get("generated_at")
-    created_at = iso_utc(_time_ms(generated_at, "quality_report.generated_at"))
+    created_at = quality_iso_utc(_time_ms(generated_at, "quality_report.generated_at"))
     requested = _as_mapping(report.get("requested"), "quality_report.requested")
     calendar = _as_mapping(report.get("calendar"), "quality_report.calendar")
     inputs = _as_mapping(report.get("inputs"), "quality_report.inputs")
@@ -552,7 +554,18 @@ def build_report_record(
     return record
 
 
-def _validate_requested_range(value: object, *, coverage: object = None) -> dict[str, Any]:
+def _request_alias(ms: int, *, legacy: bool) -> str:
+    if not legacy:
+        return quality_iso_utc(ms)
+    # Reproduce the original v1 writer's binary seconds and microsecond
+    # rounding, without relying on the host C runtime's timestamp range.
+    instant = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=validate_quality_ms(ms) / 1000)
+    return instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _validate_requested_range(
+    value: object, *, legacy: bool, coverage: object = None,
+) -> dict[str, Any]:
     requested = _as_mapping(value, "requested_range")
     summary = {} if coverage is None else _as_mapping(coverage, "quality_report.coverage")
     for field in ("from_ms", "to_ms"):
@@ -564,8 +577,8 @@ def _validate_requested_range(value: object, *, coverage: object = None) -> dict
         # Milliseconds must be representable even when the ISO alias is absent.
         # Formatting directly avoids floating-point truncation on parsing.
         try:
-            canonical = iso_utc(expected) if expected is not None else None
-        except (OverflowError, OSError, ValueError) as exc:
+            canonical = _request_alias(expected, legacy=legacy) if expected is not None else None
+        except (DataError, OverflowError) as exc:
             raise _invalid(f"requested_range.{key}_ms is out of range") from exc
         if key in requested and requested[key] != canonical:
             raise _invalid(f"requested_range.{key} disagrees with {key}_ms")
@@ -598,8 +611,7 @@ def _validate_record(
     source = _as_text(record.get("source"), "source")
     symbol = _as_text(record.get("symbol"), "symbol")
     timeframe = _as_text(record.get("timeframe"), "timeframe")
-    created_at = iso_utc(_time_ms(record.get("created_at"), "created_at"))
-    requested = _validate_requested_range(record.get("requested_range"))
+    created_at = quality_iso_utc(_time_ms(record.get("created_at"), "created_at"))
     generation = _as_int_or_none(record.get("generation"), "generation")
     manifest_hash = _as_sha_or_none(record.get("manifest_hash"), "manifest_hash")
     calendar_version = _as_optional_text(
@@ -659,6 +671,9 @@ def _validate_record(
     # marker with the active version: it would also change the content hash.
     if "engine_version" in quality:
         _as_text(quality["engine_version"], "quality_report.engine_version")
+    # The caller label cannot opt a new record into legacy timestamp handling.
+    legacy = quality.get("engine_version") in (None, "a2-3.1.0", "a2-3.1.1")
+    requested = _validate_requested_range(record.get("requested_range"), legacy=legacy)
     if quality.get("status") != quality_status:
         raise _invalid("quality_status does not match the quality report")
     if quality.get("issues") != findings:
@@ -690,7 +705,7 @@ def _validate_record(
     if quality.get("timeframe") != timeframe:
         raise _invalid("quality report timeframe does not match the record")
     quality_requested = _validate_requested_range(
-        quality.get("requested"), coverage=quality.get("coverage")
+        quality.get("requested"), legacy=legacy, coverage=quality.get("coverage")
     )
     if quality_requested.get("from_ms") != requested.get("from_ms") or (
         quality_requested.get("to_ms") != requested.get("to_ms")
@@ -1201,6 +1216,9 @@ def _overlaps(
 
 
 def _validate_window(start: int | None, end: int | None, label: str) -> None:
+    for value in (start, end):
+        if value is not None:
+            validate_quality_ms(value)
     if start is not None and end is not None and start >= end:
         raise DataError(
             DataErrorCode.INVALID_ARGUMENT,
@@ -1247,7 +1265,7 @@ def list_quality_reports(
             requested.get("from_ms"), requested.get("to_ms"), requested_from, requested_to
         ):
             continue
-        created = parse_utc_ms(record["created_at"])
+        created = parse_quality_utc_ms(record["created_at"])
         if created_from is not None and created < created_from:
             continue
         if created_to is not None and created >= created_to:

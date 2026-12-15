@@ -12,7 +12,6 @@ import argparse
 import json
 import re
 import sys
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NoReturn, Sequence
 
@@ -40,6 +39,7 @@ from quant_runtime.data.quality_reports import (
     list_quality_reports,
     verify_quality_reports,
 )
+from quant_runtime.data.quality_time import parse_quality_utc_ms
 from quant_runtime.data.staging import (
     StagingSelection,
     default_data_root,
@@ -240,8 +240,8 @@ def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
     quality_report.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
     quality_report.add_argument("--source", default=SOURCE)
     quality_report.add_argument("--symbol", default=SUPPORTED_SYMBOL)
-    quality_report.add_argument("--from", dest="from_text", default=None, help="UTC ISO range start")
-    quality_report.add_argument("--to", dest="to_text", default=None, help="UTC ISO range end")
+    quality_report.add_argument("--from", dest="from_text", help=f"inclusive start, {bound_format}")
+    quality_report.add_argument("--to", dest="to_text", help=f"exclusive end, {bound_format}")
     quality_report.add_argument(
         "--calendar",
         type=Path,
@@ -279,16 +279,16 @@ def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
     quality_list.add_argument("--symbol", default=None)
     quality_list.add_argument("--timeframe", default=None, choices=TIMEFRAME_ORDER)
     quality_list.add_argument(
-        "--from", dest="from_text", default=None, help="filter by requested UTC range start"
+        "--from", dest="from_text", help=f"filter by requested range start, {bound_format}"
     )
     quality_list.add_argument(
-        "--to", dest="to_text", default=None, help="filter by requested UTC range end"
+        "--to", dest="to_text", help=f"filter by requested range end, {bound_format}"
     )
     quality_list.add_argument(
-        "--created-from", default=None, help="filter by report creation time (UTC ISO)"
+        "--created-from", help=f"created at or after, {bound_format}"
     )
     quality_list.add_argument(
-        "--created-to", default=None, help="filter by report creation time (UTC ISO)"
+        "--created-to", help=f"created before, {bound_format}"
     )
     quality_list.add_argument(
         "--status", dest="quality_status", default=None, choices=QUALITY_STATUSES
@@ -747,7 +747,7 @@ def _recover(args: argparse.Namespace) -> int:
 
 
 def _optional_utc(text: str | None) -> int | None:
-    return parse_utc_ms(text) if text is not None else None
+    return parse_quality_utc_ms(text) if text is not None else None
 
 
 def _quality_report(args: argparse.Namespace) -> int:
@@ -855,24 +855,15 @@ def _quality_compare(args: argparse.Namespace) -> int:
 
 
 def _early_history_bound(text: str | None) -> int | None:
-    """Require exact millisecond bounds for the half-open diagnostic window."""
+    """The diagnostic requires extended dates, seconds and extended offsets."""
     if text is None:
         return None
-    # fromisoformat accepts excess precision and normalizes out-of-range
-    # offset minutes. Validate the original text before either can happen.
-    text = text.strip()
     if not re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
-        r"(?:[.,][0-9]{1,3}0*)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
-        text,
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:\d{2})",
+        text.strip(),
     ):
         raise DataError(DataErrorCode.INVALID_ARGUMENT, "invalid UTC millisecond bound")
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        raise DataError(DataErrorCode.INVALID_ARGUMENT, "invalid UTC bound") from None
-    elapsed = parsed - datetime(1970, 1, 1, tzinfo=UTC)
-    return elapsed // timedelta(milliseconds=1)
+    return parse_quality_utc_ms(text)
 
 
 def _quality(args: argparse.Namespace) -> int:
@@ -912,6 +903,15 @@ def _verify(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:2] in (["quality", "report"], ["quality", "list"]):
+        # Keep a signed year attached to its bound so argparse does not treat
+        # it as another option. The quality parser will reject it as a value.
+        bounds = {"--from", "--to"}
+        if argv[1] == "list":
+            bounds.update(("--created-from", "--created-to"))
+        for i in range(len(argv) - 1, 2, -1):
+            if argv[i - 1] in bounds and re.match(r"-[0-9]", argv[i]):
+                argv[i - 1:i + 1] = [f"{argv[i - 1]}={argv[i]}"]
     args = None
     early = argv[:2] == ["quality", "early-history"]
     binding_json = (
