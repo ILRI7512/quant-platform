@@ -207,6 +207,38 @@ def test_fully_skipped_day_outside_calendar_cannot_open_a_session(tmp_path: Path
     assert error.value.details["reason"] == "invalid_session"
 
 
+@pytest.mark.parametrize("effective_from", ["2011-12-29", "2011-12-30", "2011-12-31"])
+@pytest.mark.parametrize("override", ["weekly", "closed", "replacement"])
+def test_shifted_open_on_skipped_date_uses_calendar_lifetime(
+    tmp_path: Path, effective_from: str, override: str,
+) -> None:
+    # Friday never occurred in Apia. An in-scope 23:30 open can move to
+    # Saturday 00:30 by the ordinary one-hour step. Moving the query start
+    # to Saturday must not discard the remaining session.
+    holidays = []
+    if override != "weekly":
+        holiday: dict[str, object] = {"date": "2011-12-30", "closed": override == "closed"}
+        if override == "replacement":
+            holiday["sessions"] = [{"start": "23:45", "end": "10:00"}]
+        holidays.append(holiday)
+    calendar = load_calendar(write_calendar(
+        tmp_path, timezone="Pacific/Apia", effective_from=effective_from, effective_to="2011-12-31",
+        weekly_sessions=[{"weekday": 5, "start": "23:30", "end": "10:00"}], holidays=holidays,
+    ))
+    midnight = _utc("2011-12-30T10:00")
+    end = _utc("2011-12-30T20:00")
+    offset = 45 if override == "replacement" else 30
+    for frame, first, step in (
+        ("M1", offset, 1), ("M5", offset, 5), ("M15", offset, 15), ("H1", 60, 60), ("H4", 120, 240),
+    ):
+        expected = ()
+        if effective_from != "2011-12-31" and override != "closed":
+            expected = tuple(range(midnight + first * MINUTE, end, step * MINUTE))
+        assert calendar.expected_opens(frame, midnight, end) == expected
+        if effective_from == "2011-12-29":
+            assert calendar.expected_opens(frame, midnight - MINUTE, end) == expected
+
+
 @pytest.mark.parametrize("override", ["weekly", "closed", "replacement"])
 def test_overnight_uses_holiday_on_its_opening_day(tmp_path: Path, override: str) -> None:
     # Monday is closed for new sessions. Sunday's session can still carry in.

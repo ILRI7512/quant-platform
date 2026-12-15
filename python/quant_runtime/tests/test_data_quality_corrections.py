@@ -47,6 +47,28 @@ def test_incomplete_reason_uses_only_a_check_that_lowered_the_rating(
     assert ("trading-session" if verified else "cross-timeframe") in report["reason"]
 
 
+@pytest.mark.parametrize("present", [False, True])
+def test_skipped_date_in_scope_does_not_hide_verified_gaps(tmp_path: Path, present: bool) -> None:
+    calendar = verified_calendar(
+        tmp_path, timezone="Pacific/Apia", effective_from="2011-12-29", effective_to="2011-12-31",
+        weekly_sessions=[{"weekday": 5, "start": "23:30", "end": "02:00"}],
+    )
+    start = datetime(2011, 12, 30, 10, tzinfo=UTC)
+    ms = (start - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(milliseconds=1)
+    offsets = [-2, 30, 119, 120] if present else [-2, 120]
+    import_bars(tmp_path, [bars(1, start=ms + offset * 60_000)[0] for offset in offsets])
+    for lower in (ms - 60_000, ms):
+        report = build_quality_report(
+            paths(tmp_path), calendar, requested_from=lower, requested_to=ms + 120 * 60_000,
+        )
+        gap = report["checks"]["calendar_gap"]
+        assert gap["performed"] and gap["definitive"]
+        assert gap["expected_bars"] == 90
+        assert gap["missing_bars"] == (88 if present else 90)
+        assert gap["unexpected_bars"] == 0
+        assert gap["status_effect"] == report["status"] == "INCOMPLETE"
+
+
 def test_bad_session_in_open_ended_calendar_is_not_an_expansion_limit(tmp_path: Path) -> None:
     # Exercise an enumeration failure through the Python API. A file containing
     # this session within its lifetime would already fail at load time.

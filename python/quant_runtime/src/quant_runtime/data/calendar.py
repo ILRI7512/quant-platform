@@ -257,7 +257,9 @@ class TradingCalendar:
             day = date.fromordinal(ordinal)
             for start_minute, end_minute in self._sessions_for_day(day, holiday_map):
                 if ordinal < first:
-                    close = _carry_close(ordinal, start_minute, end_minute, first, zone)
+                    close = _carry_close(
+                        day, start_minute, end_minute, first, zone, effective_from=self.effective_from,
+                    )
                     if close is None or _session_ms(close) <= start_ms:
                         continue
                 if day == local_end and end_minute < start_minute:
@@ -392,13 +394,16 @@ def _erased_day(day: date, zone: ZoneInfo) -> bool:
 
 
 def _carry_close(
-    ordinal: int, start: int, end: int, first: int, zone: ZoneInfo,
+    day: date, start: int, end: int, first: int, zone: ZoneInfo, *, effective_from: date | None,
 ) -> datetime | None:
     """Only project a preceding session if its close could reach the first day."""
-    wall_close = ordinal * _DAY_MINUTES + end + (_DAY_MINUTES if end < start else 0)
+    wall_close = day.toordinal() * _DAY_MINUTES + end + (_DAY_MINUTES if end < start else 0)
     if wall_close + _GAP_SHIFT_HOURS * 60 < first * _DAY_MINUTES:
         return None
-    if _erased_day(date.fromordinal(ordinal), zone):
+    # A skipped date before the calendar starts supplies no opening. Within
+    # its lifetime, a late opening can shift into the next day even when
+    # the query starts on that next day.
+    if effective_from is not None and day < effective_from and _erased_day(day, zone):
         return None
     end_day, minutes = divmod(wall_close, _DAY_MINUTES)
     # A real opening can precede a skipped closing date. Keep the standard
@@ -506,7 +511,7 @@ def _validate_effective_sessions(calendar: TradingCalendar, zone: ZoneInfo) -> N
             if ordinal > last:
                 continue
             if ordinal < first:
-                close = _carry_close(ordinal, start, end, first, zone)
+                close = _carry_close(day, start, end, first, zone, effective_from=calendar.effective_from)
                 if close is None or (close.date().toordinal() == first and close.time() == time.min):
                     continue
             utc_start, utc_end = _session_bounds(day, start, end, zone)

@@ -417,6 +417,9 @@ Rules enforced by `load_calendar`:
   If a date is skipped entirely before the effective period, it supplies no
   opening. An earlier real opening can still carry in when its closing time
   shifts into the effective period under the existing three-hour rule.
+  For a skipped date **within** the effective period, the same shift rule
+  applies to the opening. Starting a query on the following date preserves
+  the shifted session and the original opening date's holiday override.
 
 The quality report is produced by `build_quality_report` from the committed
 store only: it reads `manifest.json`, validates every referenced monthly Parquet
