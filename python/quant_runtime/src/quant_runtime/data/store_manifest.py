@@ -811,6 +811,44 @@ def write_revision_atomic(
     return target
 
 
+def parse_store_metadata(text: str) -> Any:
+    """Reject ambiguous keys at every level of a Store metadata document."""
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return result
+
+    def invalid_constant(_: str) -> None:
+        raise ValueError("invalid JSON constant")
+
+    return json.loads(text, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+
+
+def _validate_revision_fields(entry: Mapping[str, Any]) -> None:
+    changed = entry["changed_fields"]
+    if not isinstance(changed, list) or not changed or any(
+        not isinstance(name, str) or not name.strip() for name in changed
+    ):
+        raise DataError(DataErrorCode.FILE_INTEGRITY, "invalid revision changed_fields")
+
+    # Some v1 audit records omit compatibility aliases. If present they must
+    # describe the same change as the required fields.
+    aliases = {
+        "timestamp": entry["key"][3],
+        "fields": changed,
+        "previous_hash": entry["old_logical_hash"],
+        "new_hash": entry["new_logical_hash"],
+        "previous": entry["old_bar"],
+        "new": entry["new_bar"],
+        "previous_ingest_time": entry["old_bar"]["ingest_time"],
+        "new_ingest_time": entry["new_bar"]["ingest_time"],
+    }
+    for name, expected in aliases.items():
+        if name in entry and (type(entry[name]) is not type(expected) or entry[name] != expected):
+            raise DataError(DataErrorCode.FILE_INTEGRITY, "inconsistent revision fields")
+
+
 def read_revision_file(
     path: Path,
     *,
@@ -819,8 +857,8 @@ def read_revision_file(
     timeframe: str,
 ) -> dict[str, Any]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = parse_store_metadata(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise DataError(
             DataErrorCode.FILE_INTEGRITY,
             "revision file is not readable JSON",
@@ -888,9 +926,5 @@ def read_revision_file(
         key = entry["key"]
         if key != list(expected_key) or type(key[3]) is not int:
             raise DataError(DataErrorCode.FILE_INTEGRITY, "revision entry key is malformed")
-        changed = entry["changed_fields"]
-        if not isinstance(changed, list) or not changed:
-            raise DataError(
-                DataErrorCode.FILE_INTEGRITY, "revision changed_fields must be non-empty"
-            )
+        _validate_revision_fields(entry)
     return dict(payload)

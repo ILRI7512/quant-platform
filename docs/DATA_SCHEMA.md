@@ -501,11 +501,16 @@ calls MT5, acquires a write lock or changes the Store. It has no `--persist`,
 whether a sampled open falls in `[from,to)`. They do not restrict file access
 or move the sample away from the earliest bars. Each bound requires an
 explicit UTC offset. This command converts the offset-aware time to epoch
-milliseconds using integer arithmetic to preserve millisecond boundaries.
+milliseconds using integer arithmetic. A nonzero fraction below one
+millisecond exits 2 before the Store is read. Trailing zeros are allowed.
 
 The shared revision reader checks the full entry key against both bars and
 the manifest dataset. Source, symbol, timeframe and integer opening time
 must agree even when the file digest and the two bar hashes are valid.
+Revision JSON must have unique keys at every nesting level. The
+`changed_fields` array must contain nonblank field names. Compatibility
+copies of the timestamp, field list, hashes, bars and ingest times may be
+absent. If present, they must agree with the required entry fields.
 
 For each timeframe, search the first 20 observations for consecutive windows
 of five bars whose open times are exactly 86,400,000 milliseconds apart.

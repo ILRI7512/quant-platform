@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -227,8 +228,8 @@ def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
     early.add_argument("--root", required=True, help="explicit Store root")
     early.add_argument("--source", choices=[SOURCE], default=SOURCE)
     early.add_argument("--symbol", choices=[SUPPORTED_SYMBOL], default=SUPPORTED_SYMBOL)
-    early.add_argument("--from", dest="from_text", help="annotate sample opens from UTC start")
-    early.add_argument("--to", dest="to_text", help="annotate sample opens before UTC end")
+    early.add_argument("--from", dest="from_text", help="annotate opens from UTC start (whole ms)")
+    early.add_argument("--to", dest="to_text", help="annotate opens before UTC end (whole ms)")
     early.add_argument("--json", action="store_true", help="emit JSON including syntax errors")
 
     quality_report = quality_sub.add_parser(
@@ -853,9 +854,12 @@ def _quality_compare(args: argparse.Namespace) -> int:
 
 
 def _early_history_bound(text: str | None) -> int | None:
-    """Keep millisecond boundaries exact even for pre-2005 opening times."""
+    """Require exact millisecond bounds for the half-open diagnostic window."""
     if text is None:
         return None
+    # Check the original fraction before fromisoformat drops digits past microseconds.
+    if re.search(r"[.,][0-9]{3}0*[1-9]", text):
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "bound must use whole milliseconds")
     try:
         parsed = datetime.fromisoformat(text.strip())
     except ValueError:

@@ -21,7 +21,7 @@
 quant-data quality early-history --root $root --all-timeframes --json
 ```
 
-- 可选 `--from`、`--to` 只标注候选序列是否有实际开盘点落入 UTC `[from,to)`。采样始终从历史最早处开始。核对每根 Bar 的开盘时间、OHLC 及 tick volume，允许不同日期的数值变化。
+- 可选 `--from`、`--to` 只标注候选序列是否有实际开盘点落入 UTC `[from,to)`。请带显式时区偏移，精度为整毫秒，允许末尾补零。无法精确表示为毫秒的值在读取前退出 2。采样始终从历史最早处开始。核对每根 Bar 的开盘时间、OHLC 及 tick volume，允许不同日期的数值变化。
 - `joint_result=MATCH` 表示同一连续窗口出现五周期类日线证据。时间间隔严格为一天，组内各周期的首根时间跨度不超过一天。只有四个共同点、缺少周期、样本不足或部分命中时保留 `UNKNOWN`。五个周期都有足够样本且均无候选时才给 `NO_MATCH`。三周期共现单列。
 - `groups` 表示具体匹配窗口。`fields_match` 在顶层概括五个样本集合中的全部共同开盘点。较早一根不符而随后 5 根相符时，顶层字段可为假，联合仍可命中。`evidence` 逐周期记录原始行数、时间边界、清单和月文件及修订 SHA-256。诊断不输出原始价格。
 - `minute_completeness` 始终为 `UNKNOWN`。命令成功退出 0，参数无效退出 2，结构或读取错误退出 6。若两次读取期间清单变化，返回 `store_io`、`retryable=true`，待输入稳定后重查。
@@ -56,11 +56,11 @@ Windows、Python 3.13.5、pytest 9.1.1、pyarrow 26.0.1、Rust 与 Cargo 1.97.1�
 
 | 最终检查 | 实测结果 |
 | --- | --- |
-| 质量、Store、CLI 等 14 个文件 | 493 通过。原 372 项加本轮 121 项 |
-| Python 全量离线 | 825 通过、10 跳过，全部来自 `test_integration.py` 的 `QUANT_GRPC_ENDPOINT` 条件 |
+| 质量、Store、CLI 等 14 个文件 | 507 通过。原 372 项加本轮 135 项 |
+| Python 全量离线 | 839 通过、10 跳过，全部来自 `test_integration.py` 的 `QUANT_GRPC_ENDPOINT` 条件 |
 | Rust | `cargo fmt --all -- --check`、Clippy 全目标警告视为错误、全目标构建通过。工作区 452 通过、0 忽略 |
 | Web 离线 | 类型检查、lint、构建通过，测试 256 通过、28 跳过 |
-| `pwsh -NoProfile -File scripts/integration.ps1` | 退出 0，`All integration stages passed`。连接引擎后 Python 835 通过，强制鉴权另跑 10 项通过 |
+| `pwsh -NoProfile -File scripts/integration.ps1` | 退出 0，`All integration stages passed`。连接引擎后 Python 849 通过，强制鉴权另跑 10 项通过 |
 | Web 真实进程 | 开放策略 277 通过、7 跳过，日志专项 2 通过，崩溃恢复 21 通过、5 跳过，强制鉴权 24 通过、2 跳过 |
 | 独立 CLI 子进程 | 五周期各 5 根得到 `MATCH`，修改 H4 首根后得到 `UNKNOWN` 和部分命中。重复清单键退出 6，空参数和禁用参数退出 2。文件集合、哈希和修改时间未被诊断改变 |
 
@@ -68,7 +68,7 @@ Web 离线时未设置引擎与推送地址，[真实传输](../web/src/api/live
 
 复跑时指向本仓库 `python/quant_runtime/src`，在 `python/quant_runtime` 目录执行 `python -B -m pytest -p no:cacheprovider -q -rs --tb=short tests`。专项为[原九文件](M4-A2-3_ACCEPTANCE_REPORT.md)和以下五个回归文件。
 
-- [联合检测与边界](../python/quant_runtime/tests/test_data_early_history.py) 64 项，[独立 CLI](../python/quant_runtime/tests/test_data_early_history_cli.py) 23 项。
+- [联合检测与边界](../python/quant_runtime/tests/test_data_early_history.py) 74 项，[独立 CLI](../python/quant_runtime/tests/test_data_early_history_cli.py) 27 项。
 - [跨周期统计](../python/quant_runtime/tests/test_data_quality_ratios.py) 12 项，[引擎与标签](../python/quant_runtime/tests/test_data_quality_engine_version.py) 10 项，[哈希和退出码](../python/quant_runtime/tests/test_data_quality_contract.py) 12 项。
 
 在系统临时目录或构建输出目录中使用隔离的合成 Store 和测试日历。两个时钟下先独立构造记录，确认 `quality_content_hash` 与 `report_id` 相同，文件 `report_hash` 各自可校验且不同。重复发布复用首份记录。由变更前代码实际生成的两份 v1 报告分别使用旧标签和预先指定的新版标签，升级后均可核验，绑定均为 `STALE`，与新报告比较均为 `NOT_COMPARABLE`。旧文件哈希保持不变。
@@ -86,8 +86,10 @@ Web 离线时未设置引擎与推送地址，[真实传输](../web/src/api/live
 | 空白规则标签在两个入口退出不同 | 在报告构造前拒绝，两个入口一致返回参数错误 |
 | [PR #19](https://github.com/ILRI7512/quant-platform/pull/19) 首轮复审 P2，2004 年样本的时间边界丢失 1 毫秒 | 仅在五周期诊断中用整数换算。独立进程验证从零点开始的 1 毫秒窗口包含首根，从第 1 毫秒开始的窗口排除首根，带偏移的等价输入一致 |
 | 首轮复审 P3，修订文件哈希正确但修订键可与内容矛盾 | [共享读取器](../python/quant_runtime/src/quant_runtime/data/store_manifest.py)核对清单数据集、新旧 Bar、完整修订键及整数时间戳。补测四个字段及整条修订来自错误周期，独立进程遇错误键退出 6，未改写数据 |
+| 第二轮复审 P2，亚毫秒输入被截断，可能反转区间交集 | 在解析原始输入时拒绝超出整毫秒精度的非零部分，覆盖小数点、逗号、纳秒及合法补零。独立进程分别验证退出 2 和 0 |
+| 第二轮复审 P3，重复字段可掩盖矛盾的修订键，兼容字段可能与正式字段不符 | 修订 JSON 和诊断读取的清单共用严格解析。修订键在所有层级不得重复，变更字段名须为非空字符串。兼容副本若存在须与正式字段一致，缺省仍兼容。重新计算文件 SHA 后，诊断和普通 `verify` 均拒绝 9 个异常样本 |
 
-**本地与 PR 首轮独立复审**　未发现 P0 或 P1。本地复核覆盖了 7,776 组首根偏移组合。PR 首个提交 `d828f4c` 复核了 16,807 组偏移和两代读取器的 6 组对照。P2 旧读取器混用风险保留，已补充版本限制与回退方式。P3 任务书行号及旧代码注释已更正。
+**本地与 PR 前两轮独立复审**　未发现 P0 或 P1。本地复核覆盖了 7,776 组首根偏移组合。PR 首个提交 `d828f4c` 复核了 16,807 组偏移和两代读取器的 6 组对照。第二次提交 `e5c96e0` 另核对 20,000 个整毫秒与时区组合、16 种非法修订输入及 9 组跨版本对照。P2 旧读取器混用风险保留，已补充版本限制与回退方式。P3 任务书行号及旧代码注释已更正。
 
 ## 4. 仍保留的边界
 

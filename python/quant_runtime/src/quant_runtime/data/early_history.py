@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import stat
 import struct
 from collections import defaultdict
@@ -18,7 +17,7 @@ from typing import Any
 from .contract import SOURCE, SUPPORTED_SYMBOL
 from .errors import DataError, DataErrorCode
 from .store import StorePaths, validate_manifest_files
-from .store_manifest import Manifest, month_path
+from .store_manifest import Manifest, month_path, parse_store_metadata
 from .timeframes import DAY_MS, TIMEFRAME_ORDER
 
 _SAMPLE_SIZE = 20
@@ -95,19 +94,8 @@ def _manifest_bytes(paths: StorePaths) -> bytes | None:
 
 
 def _parse_manifest(raw: bytes) -> Manifest:
-    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate JSON key")
-        return result
-
-    def invalid_constant(_: str) -> None:
-        raise ValueError("invalid JSON constant")
-
     try:
-        payload = json.loads(
-            raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant,
-        )
+        payload = parse_store_metadata(raw.decode("utf-8"))
         return Manifest.from_dict(payload)
     except (ValueError, RecursionError):
         raise DataError(DataErrorCode.MANIFEST_INVALID, "invalid manifest JSON") from None

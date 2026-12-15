@@ -6,6 +6,8 @@ import hashlib
 import json
 import stat
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -460,33 +462,89 @@ def test_manifest_symlink_is_rejected_before_trying_to_read_its_target(
     assert error.value.exit_code == 6
 
 
-@pytest.mark.parametrize("field", [0, 1, 2, 3, None])
-def test_diagnostic_rejects_contradictory_revision_key(tmp_path: Path, field: int | None) -> None:
+@contextmanager
+def _edited_revision(tmp_path: Path) -> Iterator[Path]:
+    """Keep the file digest correct so the reader checks the embedded evidence."""
     commit(tmp_path, daily("M1"))
     commit(tmp_path, [replace(daily("M1")[0], tick_volume=123)])
     dataset = paths(tmp_path)
     manifest = json.loads(dataset.manifest_path.read_bytes())
     ref, = manifest["revision_files"]
     revision = dataset.file_path(ref["path"])
-    data = json.loads(revision.read_bytes())
-    entry = data["entries"][0]
-    if field is None:
-        # The entire entry is internally consistent but belongs to H4, not M1.
-        old = daily("H4")[0]
-        new = replace(old, tick_volume=123)
-        entry.update(
-            key=list(old.key), old_bar=old.to_json_dict(), new_bar=new.to_json_dict(),
-            old_logical_hash=bar_content_hex(old), new_logical_hash=bar_content_hex(new),
-        )
-    else:
-        key = entry["key"]
-        key[field] = ("another-source", "EURUSD", "H4", float(key[3]))[field]
-    revision.write_bytes(json.dumps(data).encode())
+    yield revision
     ref["sha256"] = hashlib.sha256(revision.read_bytes()).hexdigest()
     dataset.manifest_path.write_bytes(json.dumps(manifest).encode())
+
+
+def _assert_revision_rejected(tmp_path: Path) -> None:
+    before = snapshot(tmp_path)
     with pytest.raises(DataError) as error:
         diagnose(tmp_path)
     assert error.value.code == DataErrorCode.FILE_INTEGRITY
+    with pytest.raises(DataError) as error:
+        store.verify_dataset(paths(tmp_path))
+    assert error.value.code == DataErrorCode.FILE_INTEGRITY
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("field", [0, 1, 2, 3, None])
+def test_diagnostic_rejects_contradictory_revision_key(tmp_path: Path, field: int | None) -> None:
+    with _edited_revision(tmp_path) as revision:
+        data = json.loads(revision.read_bytes())
+        entry = data["entries"][0]
+        if field is None:
+            # The entire entry is internally consistent but belongs to H4, not M1.
+            old = daily("H4")[0]
+            new = replace(old, tick_volume=123)
+            entry.update(
+                key=list(old.key), old_bar=old.to_json_dict(), new_bar=new.to_json_dict(),
+                old_logical_hash=bar_content_hex(old), new_logical_hash=bar_content_hex(new),
+                previous=old.to_json_dict(), new=new.to_json_dict(),
+                previous_hash=bar_content_hex(old), new_hash=bar_content_hex(new),
+            )
+        else:
+            key = entry["key"]
+            key[field] = ("another-source", "EURUSD", "H4", float(key[3]))[field]
+        revision.write_bytes(json.dumps(data).encode())
+    _assert_revision_rejected(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["revision_id", "key", "tick_volume"])
+def test_duplicate_revision_fields_are_rejected_at_every_level(tmp_path: Path, name: str) -> None:
+    with _edited_revision(tmp_path) as revision:
+        raw = json.dumps(json.loads(revision.read_bytes()))
+        marker = f'"{name}":'
+        assert marker in raw
+        revision.write_bytes(raw.replace(marker, f"{marker} null, {marker}", 1).encode())
+    _assert_revision_rejected(tmp_path)
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("changed_fields", [None]), ("timestamp", BASE + 1), ("previous", {}),
+    ("fields", ["close"]), ("new_hash", "wrong"), ("new_ingest_time", "wrong"),
+])
+def test_inconsistent_revision_fields_are_rejected(tmp_path: Path, name: str, value: Any) -> None:
+    with _edited_revision(tmp_path) as revision:
+        data = json.loads(revision.read_bytes())
+        entry = data["entries"][0]
+        entry[name] = value
+        if name == "changed_fields":
+            entry["fields"] = value
+        revision.write_bytes(json.dumps(data).encode())
+    _assert_revision_rejected(tmp_path)
+
+
+def test_revision_compatibility_fields_remain_optional(tmp_path: Path) -> None:
+    with _edited_revision(tmp_path) as revision:
+        data = json.loads(revision.read_bytes())
+        for name in (
+            "timestamp", "previous", "new", "fields", "new_hash", "previous_hash",
+            "new_ingest_time", "previous_ingest_time",
+        ):
+            del data["entries"][0][name]
+        revision.write_bytes(json.dumps(data).encode())
+    assert store.verify_dataset(paths(tmp_path))["status"] == "verified"
+    assert diagnose(tmp_path)["evidence"]["M1"]["revision_sha256"]
 
 
 def test_recheck_only_rereads_manifests_and_reports_validated_revision_hashes(
