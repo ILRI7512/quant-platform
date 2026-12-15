@@ -392,7 +392,12 @@ def _compare_context(
 
     recorded["quality_engine_version"] = record["quality_engine_version"]
     observed["quality_engine_version"] = QUALITY_RULE_VERSION
-    if record["quality_engine_version"] != QUALITY_RULE_VERSION:
+    recorded["engine_version"] = quality.get("engine_version")
+    observed["engine_version"] = QUALITY_RULE_VERSION
+    if (
+        record["quality_engine_version"] != QUALITY_RULE_VERSION
+        or recorded["engine_version"] != QUALITY_RULE_VERSION
+    ):
         changed.append("quality_engine_version_changed")
 
 

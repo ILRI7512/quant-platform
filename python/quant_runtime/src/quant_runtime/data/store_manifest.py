@@ -811,6 +811,53 @@ def write_revision_atomic(
     return target
 
 
+def parse_store_metadata(text: str) -> Any:
+    """Reject ambiguous keys at every level of a Store metadata document."""
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return result
+
+    def invalid_constant(_: str) -> None:
+        raise ValueError("invalid JSON constant")
+
+    return json.loads(text, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+
+
+def _validate_revision_fields(entry: Mapping[str, Any]) -> None:
+    changed = entry["changed_fields"]
+    if not isinstance(changed, list) or not changed or any(
+        not isinstance(name, str) or not name.strip() for name in changed
+    ):
+        raise DataError(DataErrorCode.FILE_INTEGRITY, "invalid revision changed_fields")
+
+    # Some v1 audit records omit compatibility aliases. If present they must
+    # describe the same change as the required fields.
+    aliases = {
+        "timestamp": entry["key"][3],
+        "fields": changed,
+        "previous_hash": entry["old_logical_hash"],
+        "new_hash": entry["new_logical_hash"],
+        "previous": entry["old_bar"],
+        "new": entry["new_bar"],
+        "previous_ingest_time": entry["old_bar"]["ingest_time"],
+        "new_ingest_time": entry["new_bar"]["ingest_time"],
+    }
+    # Compare JSON representations so true and 1 cannot pass as equal even
+    # inside a nested Bar. Object member order carries no meaning.
+    copies = {name: entry[name] for name in aliases if name in entry}
+    expected = {name: aliases[name] for name in copies}
+    try:
+        consistent = json.dumps(copies, sort_keys=True, allow_nan=False) == json.dumps(
+            expected, sort_keys=True, allow_nan=False
+        )
+    except (ValueError, RecursionError):
+        consistent = False
+    if not consistent:
+        raise DataError(DataErrorCode.FILE_INTEGRITY, "inconsistent revision fields")
+
+
 def read_revision_file(
     path: Path,
     *,
@@ -819,8 +866,8 @@ def read_revision_file(
     timeframe: str,
 ) -> dict[str, Any]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = parse_store_metadata(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise DataError(
             DataErrorCode.FILE_INTEGRITY,
             "revision file is not readable JSON",
@@ -882,14 +929,11 @@ def read_revision_file(
             raise DataError(
                 DataErrorCode.FILE_INTEGRITY, "revision entry hash does not match bar content"
             )
-        if old_bar.key != new_bar.key:
-            raise DataError(DataErrorCode.FILE_INTEGRITY, "revision entry key changed")
+        expected_key = (source, symbol, timeframe, old_bar.timestamp)
+        if old_bar.key != expected_key or new_bar.key != expected_key:
+            raise DataError(DataErrorCode.FILE_INTEGRITY, "revision bar keys do not match dataset")
         key = entry["key"]
-        if not isinstance(key, list) or len(key) != 4 or key[3] != old_bar.timestamp:
+        if key != list(expected_key) or type(key[3]) is not int:
             raise DataError(DataErrorCode.FILE_INTEGRITY, "revision entry key is malformed")
-        changed = entry["changed_fields"]
-        if not isinstance(changed, list) or not changed:
-            raise DataError(
-                DataErrorCode.FILE_INTEGRITY, "revision changed_fields must be non-empty"
-            )
+        _validate_revision_fields(entry)
     return dict(payload)

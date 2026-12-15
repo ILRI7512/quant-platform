@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
@@ -38,7 +39,7 @@ from .store_manifest import Manifest, parse_manifest_bytes, read_manifest_bytes
 from .timeframes import TIMEFRAME_ORDER, is_aligned, timeframe_ms
 
 
-QUALITY_RULE_VERSION = "a2-3.1.0"
+QUALITY_RULE_VERSION = "a2-3.1.1"
 
 STATUS_PASS = "PASS"
 STATUS_WARN = "PASS_WITH_WARNINGS"
@@ -601,6 +602,8 @@ def _skeleton(
 ) -> dict[str, Any]:
     return {
         "report_schema_version": 1,
+        # v1 permits a caller-supplied rule label. It cannot select the engine.
+        "engine_version": QUALITY_RULE_VERSION,
         "rule_version": rule_version,
         "generated_at": _iso(now_ms),
         "read_only": True,
@@ -919,9 +922,10 @@ def _cross_timeframe_report(
     start_ms: int | None,
     end_ms: int | None,
     issues: _IssueCollector,
-    snapshots: dict[str, _ManifestSnapshot],
 ) -> dict[str, Any]:
     primary_is_target = target_tf == paths.timeframe
+    # The requested targets are known even when a chosen reference is absent.
+    target_bars = _filter_bars(dataset.bars, start_ms, end_ms) if primary_is_target else []
     aux_tf = reference_tf if primary_is_target else target_tf
     aux_role = "reference" if primary_is_target else "target"
     auxiliary_input: dict[str, Any] = {
@@ -936,13 +940,13 @@ def _cross_timeframe_report(
         "auxiliary_input": auxiliary_input,
         "status": STATUS_UNKNOWN,
         "reason": None,
-        "target_bars": 0,
+        "target_bars": len(target_bars),
         "compared": 0,
-        "insufficient": 0,
+        "insufficient": len(target_bars),
         "mismatched": 0,
         "volume_mismatches": 0,
         "spread_warnings": 0,
-        "mismatch_ratio": 0.0,
+        "mismatch_ratio": None,
         "examples": [],
         "volume_examples": [],
         "note": "M1 aggregation is validation-only and never written as authoritative data.",
@@ -965,10 +969,7 @@ def _cross_timeframe_report(
         return result
 
     aux_paths = replace(paths, timeframe=aux_tf)
-    # Repeated checks share a manifest, without caching all timeframes' bars.
-    if aux_tf not in snapshots:
-        snapshots[aux_tf] = _ManifestSnapshot.read(aux_paths)
-    snapshot = snapshots[aux_tf]
+    snapshot = _ManifestSnapshot.read(aux_paths)
     auxiliary_input["manifest_hash"] = snapshot.sha256
     try:
         if snapshot.error is not None:
@@ -995,12 +996,13 @@ def _cross_timeframe_report(
 
     auxiliary_input["generation"] = aux_store.manifest.generation
     auxiliary_input["store_content_hash"] = aux_store.manifest.content_hash
-    target_store = dataset if primary_is_target else aux_store
+    if not primary_is_target:
+        target_bars = _filter_bars(aux_store.bars, start_ms, end_ms)
+        result["target_bars"] = len(target_bars)
+    result["insufficient"] = 0
     reference_store = aux_store if primary_is_target else dataset
 
-    target_bars = _filter_bars(target_store.bars, start_ms, end_ms)
     reference_map = {bar.timestamp: bar for bar in reference_store.bars}
-    result["target_bars"] = len(target_bars)
 
     for target in target_bars:
         aggregate, missing = _aggregate_reference(
@@ -1085,6 +1087,10 @@ def _cross_timeframe_report(
         )
         return result
 
+    # Report what was compared even if other targets lack a complete reference.
+    # Coverage still controls whether the threshold can be applied.
+    ratio = result["mismatched"] / result["compared"]
+    result["mismatch_ratio"] = round(ratio, 6)
     if result["insufficient"] > 0:
         result["status"] = STATUS_UNKNOWN
         result["reason"] = "reference data is incomplete for one or more target bars"
@@ -1120,8 +1126,6 @@ def _cross_timeframe_report(
             result["reason"] = "target OHLC matches the reference aggregation"
         return result
 
-    ratio = result["mismatched"] / result["compared"]
-    result["mismatch_ratio"] = round(ratio, 6)
     details = {
         "target": target_tf,
         "reference": reference_tf,
@@ -1168,6 +1172,8 @@ def build_quality_report(
     yields INVALID rather than a partial silent read.
     """
 
+    if not isinstance(rule_version, str) or not rule_version.strip():
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "rule_version must be a non-empty label")
     for name, value in (("requested_from", requested_from), ("requested_to", requested_to)):
         if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
             raise DataError(
@@ -1315,22 +1321,25 @@ def build_quality_report(
     payload["unexpected_bars"] = gap_result["unexpected_examples"]
 
     pairs = _resolve_cross_targets(paths, cross_timeframes, auto_cross)
-    aux_snapshots: dict[str, _ManifestSnapshot] = {}
+    # With a fixed primary each distinct pair identifies one auxiliary input.
+    # Replay bounded results and findings in request order, never whole datasets.
+    evaluated: dict[tuple[str, str], tuple[dict[str, Any], _IssueCollector]] = {}
     cross_reports: list[dict[str, Any]] = []
     cross_overall: dict[str, Any] | None = None
-    for target_tf, reference_tf in pairs:
-        cross_reports.append(
-            _cross_timeframe_report(
-                paths,
-                dataset,
-                target_tf,
-                reference_tf,
-                effective_from,
-                effective_to,
-                issues,
-                aux_snapshots,
+    for pair in pairs:
+        if pair not in evaluated:
+            findings = _IssueCollector()
+            pair_report = _cross_timeframe_report(
+                paths, dataset, *pair, effective_from, effective_to, findings,
             )
-        )
+            evaluated[pair] = pair_report, findings
+        else:
+            pair_report, findings = evaluated[pair]
+            pair_report = deepcopy(pair_report)
+        cross_reports.append(pair_report)
+        for finding in findings.issues:
+            issues.add(**finding)
+        issues.omitted += findings.omitted
     if cross_reports:
         cross_status = STATUS_PASS
         for report in cross_reports:

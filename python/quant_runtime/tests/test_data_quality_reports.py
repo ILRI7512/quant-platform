@@ -21,6 +21,7 @@ from quant_runtime.data.calendar import load_calendar, unavailable_calendar
 from quant_runtime.data.contract import iso_utc
 from quant_runtime.data.errors import DataError, DataErrorCode
 from quant_runtime.data.quality import (
+    QUALITY_RULE_VERSION,
     STATUS_INCOMPLETE,
     STATUS_PASS,
     STATUS_UNKNOWN,
@@ -63,7 +64,7 @@ def persist(
     *,
     requested_to: int | None = None,
     now_ms: int = BASE + 10**8,
-    rule_version: str = "a2-3.1.0",
+    rule_version: str = QUALITY_RULE_VERSION,
     timeframe: str = "M1",
     auto_cross: bool = True,
     cross_timeframes: Sequence[str] = (),

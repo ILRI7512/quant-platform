@@ -433,7 +433,8 @@ def compute_report_input_fingerprint(
             "auto_cross": bool(auto_cross),
         },
     }
-    # Keep v1 IDs for reports without cross-checks and for legacy verification.
+    # Preserve v1 input structure for historical verification and single-series
+    # checks. New engine evidence still affects the ID via the content hash.
     checks, snapshots = _cross_inputs(report)
     if checks and snapshots is not None:
         fingerprint["input_schema_version"] = 2
@@ -654,6 +655,10 @@ def _validate_record(
         raise _invalid("quality_report.report_schema_version is inconsistent")
     if quality.get("rule_version") != engine_version:
         raise _invalid("quality_engine_version does not match the quality report")
+    # Older v1 records carry only the caller's label. Never fill a missing
+    # marker with the active version: it would also change the content hash.
+    if "engine_version" in quality:
+        _as_text(quality["engine_version"], "quality_report.engine_version")
     if quality.get("status") != quality_status:
         raise _invalid("quality_status does not match the quality report")
     if quality.get("issues") != findings:
@@ -1005,6 +1010,7 @@ def _summary(record: Mapping[str, Any], path: Path | None, base: Path) -> dict[s
         "calendar_version": record["calendar_version"],
         "calendar_status": record["calendar_status"],
         "quality_engine_version": record["quality_engine_version"],
+        "engine_version": record["quality_report"].get("engine_version"),
         "quality_options": record["fingerprint"]["input"]["quality_options"],
         "quality_status": record["quality_status"],
         "counts": record["counts"],
@@ -1478,7 +1484,11 @@ def compare_quality_reports(
         base_requested.get("to_ms") != target_requested.get("to_ms")
     ):
         reasons.append("requested_range_changed")
-    if base["quality_engine_version"] != target["quality_engine_version"]:
+    engine = _dimension(
+        base["quality_report"].get("engine_version"),
+        target["quality_report"].get("engine_version"),
+    )
+    if engine["changed"] or base["quality_engine_version"] != target["quality_engine_version"]:
         reasons.append("quality_engine_version_changed")
     options = _dimension(
         base["fingerprint"]["input"]["quality_options"],
@@ -1517,6 +1527,7 @@ def compare_quality_reports(
         "quality_engine_version": _dimension(
             base["quality_engine_version"], target["quality_engine_version"]
         ),
+        "engine_version": engine,
         "quality_options": options,
         "effective_cross_checks": checks,
         "auxiliary_inputs": _dimension(base_aux, target_aux),
@@ -1563,7 +1574,7 @@ def compare_quality_reports(
         "effective_cross_checks_changed": checks["changed"],
         "findings_total_changed": dimensions["findings_total"]["changed"],
         "calendar_changed": calendar_changed,
-        "quality_engine_changed": dimensions["quality_engine_version"]["changed"],
+        "quality_engine_changed": engine["changed"] or dimensions["quality_engine_version"]["changed"],
         "quality_options_changed": options["changed"],
         "report_schema_changed": dimensions["report_schema_version"]["changed"],
         "quality_status_changed": status_changed,
