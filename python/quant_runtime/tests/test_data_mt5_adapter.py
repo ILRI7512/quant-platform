@@ -168,6 +168,24 @@ class TestDoctor:
 
 
 class TestRates:
+    def test_capture_limit_accepts_64_kib_and_rejects_one_more_byte(self, tmp_path: Path) -> None:
+        # Rehearsal fixture: 510 fixed-width rows (128 bytes each including
+        # separator), 136 bytes of envelope and the platform line ending.
+        rows = [
+            rate(BASE + i * 60, open=2600.111, high=2600.114, low=2600.109,
+                 close=2600.112, tick_volume=11, real_volume=0, spread=7)
+            for i in range(510)
+        ]
+        extra = 65_536 - (510 * 128 + 136 + len(os.linesep))
+        for row in rows[:extra]:
+            row["tick_volume"] = 111
+        start, end = BASE * 1000, (BASE + 510 * 60) * 1000 - 1
+        assert client(tmp_path, {"rates": rows}).fetch_range("M1", start, end) == rows
+        rows[extra]["tick_volume"] = 111
+        with pytest.raises(DataError) as exc:
+            client(tmp_path, {"rates": rows}).fetch_range("M1", start, end)
+        assert exc.value.code is DataErrorCode.CHILD_EXIT
+
     def test_range_rows_are_returned_verbatim(self, tmp_path: Path) -> None:
         rows = [rate(BASE), rate(BASE + 60)]
         result = client(tmp_path, {"rates": rows}).fetch_range("M1", BASE * 1000, (BASE + 120) * 1000)

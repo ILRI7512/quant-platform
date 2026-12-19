@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "fake_mt5"
 SRC = Path(__file__).resolve().parents[1] / "src"
 BASE = 1_704_499_200  # 2024-01-06T00:00:00Z
@@ -489,6 +491,61 @@ class TestStoreCli:
         assert body["staging"] is None
         after = {p for p in (tmp_path / self.ROOT).rglob("*") if p.is_file()}
         assert before == after
+
+    @pytest.mark.parametrize("command", [["backfill", "--store"], ["update"], ["update", "--dry-run"]],
+                             ids=["backfill-store", "update", "update-dry-run"])
+    @pytest.mark.parametrize("probe", [True, False], ids=["default", "no-range-probe"])
+    def test_empty_m1_range_probe(self, tmp_path: Path, command: list[str], probe: bool) -> None:
+        root = tmp_path / self.ROOT
+        common = ["--json", "--root", str(root), "--timeframe", "M1"]
+        scenario = {"rates": rows(3)}  # All bars are on Jan 6, after the requested weekday.
+        log = tmp_path / "calls.log"
+        if command[0] == "update":
+            seed = run(
+                tmp_path,
+                ["backfill", "--store", *common, "--from", "2024-01-06T00:00:00Z",
+                 "--to", "2024-01-06T03:00:00Z"],
+                scenario,
+            )
+            assert seed.returncode == 0, seed.stderr
+            log.rename(tmp_path / "seed-calls.log")
+
+        def snapshot():
+            return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in root.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        args = [*command, *common, "--from", "2024-01-05T00:00:00Z", "--to", "2024-01-05T00:01:00Z"]
+        if not probe:
+            args.append("--no-range-probe")
+        result = run(tmp_path, args, scenario)
+        assert result.returncode == 4, result.stderr
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        rates = [c for c in calls if c["name"].startswith("copy_rates_")]
+        assert [c["detail"] for c in rates if c["name"] == "copy_rates_range"] == [{
+            "symbol": "XAUUSDm", "timeframe": 1,
+            "from": "2024-01-05 00:00:00+00:00", "to": "2024-01-05 00:01:00+00:00",
+        }]
+        if probe:
+            for name in ("copy_rates_from_pos", "copy_rates_from"):
+                assert {c["detail"]["timeframe"] for c in rates if c["name"] == name} == {
+                    1, 5, 15, 16_385, 16_388,
+                }
+        else:
+            assert [c["name"] for c in rates] == ["copy_rates_range"]
+
+        body = payload(result)
+        assert body["status"] == "empty_result"
+        assert body["classification"] == ("history_exhausted" if probe else "empty_result")
+        assert body["store_import"] is None
+        if command[0] == "update":
+            assert body["authoritative"] is True and body["fetched_bars"] == 0
+            assert body["wrote"] is False and body["staging"] is None
+            assert snapshot() == before
+        else:
+            staged = Path(body["staging"])
+            assert set(snapshot()) == {staged}
+            footer = json.loads(staged.read_text(encoding="utf-8").splitlines()[-1])
+            assert footer["type"] == "complete" and footer["bars"] == body["bars"] == 0
 
     def test_repeated_store_backfill_is_idempotent(self, tmp_path: Path) -> None:
         self._backfill_store(tmp_path, {"rates": rows(4)})

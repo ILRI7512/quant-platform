@@ -10,7 +10,6 @@ import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -513,17 +512,11 @@ class TestIncrementalUpdate:
             raise DataError(DataErrorCode.TIMEOUT, "MT5 request timed out")
 
         monkeypatch.setattr(cli, "collect_range", fail_fetch)
-        args = SimpleNamespace(
-            root=tmp_path,
-            timeframe="M1",
-            to_text=None,
-            from_text=None,
-            page_span_days=7,
-            dry_run=False,
-            json=True,
+        args = cli._parser().parse_args(
+            ["update", "--root", str(tmp_path), "--timeframe", "M1", "--json"]
         )
         with pytest.raises(DataError) as excinfo:
-            cli._update(args)  # type: ignore[arg-type]
+            cli._update(args)
 
         assert excinfo.value.code is DataErrorCode.TIMEOUT
         assert manifest.read_bytes() == before_manifest

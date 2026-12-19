@@ -336,8 +336,8 @@ quant-data cleanup --timeframe M1 [--dry-run|--apply] [--include-corrupt]
 quant-data lock inspect --timeframe M1
 quant-data lock recover --timeframe M1 --confirm-token <token> [--min-age-seconds 60]
 quant-data recover --timeframe M1 [--dry-run|--report|--apply --confirm] [--report-path <file>]
-quant-data update --timeframe M1 [--dry-run]
-quant-data backfill --timeframe M1 --from <UTC> --to <UTC> --store
+quant-data update --timeframe M1 [--from <UTC>] [--to <UTC>] [--dry-run] [--no-range-probe] [--page-span-days N | --page-span-hours N]
+quant-data backfill --timeframe M1 --from <UTC> --to <UTC> [--store] [--no-range-probe] [--page-span-days N | --page-span-hours N]
 ```
 
 `cleanup` is dry-run by default. `--apply` first requires a readable manifest
@@ -398,6 +398,35 @@ manifest, generation and revision bytes. A fetch with no bars exits 4.
 Neither an empty fetch nor a staging-only run proves an idempotent Store
 update. Even `update --dry-run` fetches from the terminal. Use isolated
 fixtures for offline tests.
+
+#### Bounded history requests and retry evidence (M4-A2-4)
+
+- **F1.** On an entirely empty fetch, the default classifier may query
+  history bounds across all five timeframes. `--no-range-probe` skips that
+  query for `backfill`, `update` and `update --dry-run`. Local classification
+  can still flag a future request or a possible weekend. It cannot establish
+  history exhaustion without bounds. The empty exit code remains 4.
+  The flag does not disable terminal initialization, symbol selection, the
+  requested fetch, or Store validation. For limited authorization, specify
+  both UTC bounds or confirm that the calculated update anchor is in scope.
+- **F2.** Choose at most one positive integer page span. The default is
+  seven days. For example, `--page-span-hours 4` limits each request to
+  four hours. Fetch bounds include both opening timestamps. For a half-open
+  interval ending at a whole second, use the preceding second as the fetch
+  end and the original end for `inspect` and quality reports. Pages overlap
+  where possible and rows are deduplicated by key. Short pages must cover
+  the interval continuously, including after an empty page. The 64 KiB
+  child response limit applies per page. A duration cannot guarantee a byte
+  count. A failed page stops the batch before staging or importing any of it.
+- **F3.** A same-window retry can replace the staging file, including with
+  a complete empty file on `backfill`. Before retrying, copy the prior
+  staging file, request parameters, result and file digests to a separate
+  per-run evidence directory outside the Store. Verify the copies against
+  the originals and stop if preservation fails. Check the sealed copies
+  again after retry. Keep raw evidence local and share redacted summaries.
+  Compare staging content hashes separately from file hashes because
+  `ingest_time` can change. CLI row counts already reflect normalization
+  and deduplication. Record raw page counts separately when required.
 
 `audit/` and `quarantine/` are deliberately excluded from store scans and are
 never treated as authoritative data. Exit codes: 0 success, 2 argument or unsafe
