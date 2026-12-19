@@ -424,8 +424,8 @@ data/
 - `entries` 只包含 revision，不包含 inserted/unchanged。
 - 旧/新 Bar 用 `Bar.to_json_dict()` 的固定键序，UTC 字符串；不写账户、登录、服务器、终端路径。
 - revision 文件写入顺序：在 manifest 之前；未提交的 revision 文件是 orphan，不参与读取，只由 `recover` 报告/隔离。
-- manifest 的 `revision_files[]` 引用 `revision_id/path/sha256/entries`；`verify` 校验文件 SHA 与 entry 的 hash 链。
-- revision 文件永不修改；同一 key 的多次 revision 形成链（上一次 new_hash == 下一次 previous_hash），由 `verify --revisions` 检查连续性。
+- 清单的 `revision_files[]` 记录修订 ID、路径、文件 SHA 和条目数等信息。`verify` 核验引用及每条修订中旧新行各自的逻辑哈希，详见 §7.5。
+- 修订文件保持不可变。当前没有 `verify --revisions` 选项，也未校验同一键前后两次修订之间的哈希连续性。
 
 ### 6.4 提交顺序（单次写入事务）
 

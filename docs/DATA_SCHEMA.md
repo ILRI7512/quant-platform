@@ -293,8 +293,13 @@ to the full selected dataset has not been authorized.
 
 Both bounds are optional. Use ISO timestamps with an explicit UTC offset
 and whole milliseconds. The open-time interval is `[from,to)` with
-`from < to` when both are given. One positive integer `--limit` defaults to
-100. Rows are in ascending open-time order. This filter can include a bar
+`from < to` when both are given. Supply `--timeframe` exactly once.
+`--limit` defaults to 100. If `--limit`, `--from` or `--to` is repeated,
+the last value of each option determines the query. Each limit must parse
+as an integer, and the effective limit must be positive. Time validation
+uses the effective bounds.
+
+Rows are in ascending open-time order. This filter can include a bar
 whose **close** is later than the cutoff. Check close times separately
 before using the result as evidence for a completed interval.
 
