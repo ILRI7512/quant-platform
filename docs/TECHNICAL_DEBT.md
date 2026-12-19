@@ -387,7 +387,7 @@ A2-1 只保证安全失败，不实现自动恢复（A2-2）或质量判定（A2
 | D-48 | 写锁是 `O_CREAT` + `O_EXCL` 文件锁；进程被杀后留下陈旧锁，第二个写入者退出 7，必须人工确认后删除，工具不自动判定锁所有者已死 | S3 | P2 | **closed 2026-12-13** | A2-2 实施 | ✅ `lock inspect` 区分 current/active/stale/other-host/corrupt；`lock recover` 仅接受同 host、PID 不存在、锁龄达标且精确 `--confirm-token`，先移入 quarantine 再复核 token；不自动偷锁 |
 | D-49 | 没有真实交易日历：manifest `quality.status` 固定 `UNKNOWN`，缺口/休市/边界无法判定；A2-1 不把启发式休市伪装成已校验 | S2 | P2 | open（2026-12-13 A2-3.1 已实现可审计日历契约与五态只读引擎；真实 Exness XAUUSDm 日历仍为 PENDING_OPERATOR，未取得可验证来源） | A2-3 质量 / operator | 引入可审计的日历来源与五态质量判定；A1-D09 证据继续保留 |
 | D-50 | 继承 A1-D09：早期历史在各周期上呈“日线样”，分钟级完整性未验证；A2-1 不删除、不合成、不用 M1 聚合冒充高周期权威数据 | S2 | P2 | open（A2-3.1 质量报告已持续标注 `early_history_daily_like` 与 `minute_completeness=UNKNOWN`） | A3 真实性/完整性验收 | 用独立来源或券商历史证明分钟级完整性；否则在质量状态中持续标注 `early_history_daily_like` / `minute_completeness=UNKNOWN` |
-| D-51 | Rust 仍不读 Parquet；A2-1 只证明 Python 写入/回读与文件格式，未证明 Rust 只读互操作（arrow/parquet crate 版本、schema 映射、时区） | S3 | P2 | open | A2-4 互操作 | dev-only Rust 读取测试覆盖本 schema 的 16 列、UTC ms、nullable spread 与 footer；不引入 Rust 写入 |
+| D-51 | A2 Python 写出的 Parquet 需经 Rust 独立读取验证 | S3 | P2 | 本地验证通过，待合入关闭 | A2-4 互操作 | [只读测试](../crates/engine/tests/a2_parquet.rs)覆盖 16 列、UTC 毫秒、可空点差及页脚。[Python 重建](../python/quant_runtime/tests/test_data_store_rust_fixture.py)核对合成样本。依赖仅供测试 |
 
 A2-1 的验证证据：`python/quant_runtime/tests/test_data_store_schema.py`（9）、
 `test_data_store_import.py`（14）、`test_data_store_lock.py`（7）、

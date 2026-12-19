@@ -12,6 +12,9 @@ import argparse
 import json
 import re
 import sys
+from bisect import bisect_left
+from dataclasses import asdict
+from operator import attrgetter
 from pathlib import Path
 from typing import NoReturn, Sequence
 
@@ -40,7 +43,7 @@ from quant_runtime.data.quality_reports import (
     list_quality_reports,
     verify_quality_reports,
 )
-from quant_runtime.data.quality_time import parse_quality_utc_ms
+from quant_runtime.data.quality_time import parse_quality_utc_ms, quality_iso_utc
 from quant_runtime.data.staging import (
     StagingSelection,
     default_data_root,
@@ -52,6 +55,7 @@ from quant_runtime.data.store import (
     StorePaths,
     dataset_status,
     import_staging_file,
+    load_validated_store,
     read_manifest,
     validate_manifest_files,
     verify_dataset,
@@ -135,7 +139,7 @@ def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
 
     update = sub.add_parser(
         "update",
-        help="fetch from the authoritative last bar into staging and the Parquet store",
+        help="fetch into staging and update the Store only when a manifest exists",
     )
     _add_common(update)
     update.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
@@ -145,7 +149,8 @@ def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
         "--page-span-days", type=int, default=7, help="maximum days per MT5 page"
     )
     update.add_argument(
-        "--dry-run", action="store_true", help="fetch and plan without staging or writing"
+        "--dry-run", action="store_true",
+        help="fetch from MT5 and plan without writing staging or Store data",
     )
 
     import_store = sub.add_parser(
@@ -165,6 +170,25 @@ def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
     status.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
     status.add_argument("--source", default=SOURCE)
     status.add_argument("--symbol", default=SUPPORTED_SYMBOL)
+
+    bound_format = "YYYY-MM-DDTHH:MM:SS[.sss] with Z or ±HH:MM, whole milliseconds"
+    inspect = sub.add_parser(
+        "inspect", help="read committed bars with file-relative, zero-based row locators",
+        description="Validate one committed timeframe and return bars in ascending open time.",
+        allow_abbrev=False,
+    )
+    inspect.add_argument(
+        "--root", default=str(default_data_root()), help="Store root (QUANT_DATA_ROOT or data)"
+    )
+    inspect.add_argument("--source", choices=[SOURCE], default=SOURCE)
+    inspect.add_argument("--symbol", choices=[SUPPORTED_SYMBOL], default=SUPPORTED_SYMBOL)
+    inspect.add_argument("--timeframe", choices=TIMEFRAME_ORDER, action="append", required=True)
+    inspect.add_argument("--from", dest="from_text", help=f"inclusive open time, {bound_format}")
+    inspect.add_argument("--to", dest="to_text", help=f"exclusive open time, {bound_format}")
+    inspect.add_argument(
+        "--limit", type=int, default=100, help="positive row limit (default: %(default)s)"
+    )
+    inspect.add_argument("--json", action="store_true", help="emit JSON including syntax errors")
 
     verify = sub.add_parser("verify", help="verify the dataset or one Parquet file")
     _add_common(verify)
@@ -229,7 +253,6 @@ def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
     early.add_argument("--root", required=True, help="explicit Store root")
     early.add_argument("--source", choices=[SOURCE], default=SOURCE)
     early.add_argument("--symbol", choices=[SUPPORTED_SYMBOL], default=SUPPORTED_SYMBOL)
-    bound_format = "YYYY-MM-DDTHH:MM:SS[.sss] with Z or ±HH:MM, whole milliseconds"
     early.add_argument("--from", dest="from_text", help=f"inclusive start, {bound_format}")
     early.add_argument("--to", dest="to_text", help=f"exclusive end, {bound_format}")
     early.add_argument("--json", action="store_true", help="emit JSON including syntax errors")
@@ -666,6 +689,70 @@ def _status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inspect(args: argparse.Namespace) -> int:
+    if not args.root.strip() or len(args.timeframe) != 1 or args.limit < 1:
+        raise DataError(
+            DataErrorCode.INVALID_ARGUMENT,
+            "inspect requires a Store root, exactly one --timeframe and a positive --limit",
+        )
+    start = _optional_utc(args.from_text)
+    end = _optional_utc(args.to_text)
+    if start is not None and end is not None and start >= end:
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "--from must precede --to")
+    paths = StorePaths(
+        root=Path(args.root), source=args.source, symbol=args.symbol, timeframe=args.timeframe[0],
+    )
+    try:
+        dataset = load_validated_store(paths)
+    except OSError as exc:
+        raise DataError(DataErrorCode.STORE_IO, "could not read committed Store files") from exc
+    except ValueError as exc:
+        # Resolving an invalid revision path (e.g. embedded NUL) can fail before stat.
+        raise DataError(DataErrorCode.FILE_INTEGRITY, "invalid committed Store data") from exc
+    assert dataset is not None
+
+    # Filter only after validating the entire snapshot. Month order and row
+    # order are verified, so the indices below are the original file offsets.
+    rows = []
+    truncated = False
+    timestamp = attrgetter("timestamp")
+    for entry in dataset.manifest.months:
+        bars = dataset.bars_by_month[entry.month]
+        first = 0 if start is None else bisect_left(bars, start, key=timestamp)
+        last = len(bars) if end is None else bisect_left(bars, end, key=timestamp)
+        stop = min(last, first + args.limit - len(rows))
+        for index in range(first, stop):
+            # Use the same exact UTC conversion as the bounds. A valid ingest
+            # time can lie outside the platform's fromtimestamp() range.
+            bar = asdict(bars[index])
+            for field in ("timestamp", "close_time", "ingest_time"):
+                bar[field] = quality_iso_utc(bar[field])
+            rows.append({
+                "bar": bar,
+                "locator": {
+                    "path": entry.path, "row_index": index, "generation": entry.generation,
+                },
+            })
+        if stop < last:
+            truncated = True
+            break
+    _print_payload({
+        "ok": True,
+        "dataset": {"source": paths.source, "symbol": paths.symbol, "timeframe": paths.timeframe},
+        "manifest_revision": dataset.manifest.manifest_revision,
+        "requested_range": {
+            "from": quality_iso_utc(start) if start is not None else None,
+            "to": quality_iso_utc(end) if end is not None else None,
+            "from_ms": start, "to_ms": end, "boundary": "[from,to)",
+        },
+        "limit": args.limit,
+        "count": len(rows),
+        "truncated": truncated,
+        "rows": rows,
+    }, args.json)
+    return 0
+
+
 def _quality_binding(args: argparse.Namespace, *, strict: bool) -> int:
     if not args.report_id:
         raise DataError(DataErrorCode.INVALID_ARGUMENT, "--quality requires --report-id")
@@ -922,6 +1009,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 argv[i - 1:i + 1] = [f"{argv[i - 1]}={argv[i]}"]
     args = None
     early = argv[:2] == ["quality", "early-history"]
+    inspect = argv[:1] == ["inspect"]
     binding_json = (
         "--json" in argv and argv[0] in ("status", "verify")
         and any(
@@ -930,7 +1018,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     )
     try:
-        args = _parser(data_errors=early or binding_json).parse_args(argv)
+        args = _parser(data_errors=early or inspect or binding_json).parse_args(argv)
         if args.command == "doctor":
             return _doctor(args)
         if args.command == "ranges":
@@ -939,6 +1027,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _backfill(args)
         if args.command == "import":
             return _import_store(args)
+        if args.command == "inspect":
+            return _inspect(args)
         if args.command in ("status", "verify"):
             if args.quality:
                 return _quality_binding(args, strict=args.command == "verify")
@@ -957,6 +1047,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _recover(args)
         return _update(args)
     except DataError as error:
+        if inspect and args is None:
+            # argparse includes raw input in syntax errors.
+            error = DataError(
+                DataErrorCode.INVALID_ARGUMENT,
+                "inspect requires one --timeframe and valid options. See 'quant-data inspect --help'.",
+            )
         if early and error.code == DataErrorCode.INVALID_ARGUMENT:
             # argparse and timestamp parsing may include raw input in messages.
             error = DataError(
@@ -964,7 +1060,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "quality early-history requires --root <dir> --all-timeframes and "
                 "valid options (optional UTC --from must precede --to); see --help",
             )
-        if binding_json or (early and "--json" in argv) or getattr(args, "json", False):
+        if binding_json or ((early or inspect) and "--json" in argv) or getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": error.as_dict()}, indent=2))
         else:
             print(f"quant-data: {error}", file=sys.stderr)
