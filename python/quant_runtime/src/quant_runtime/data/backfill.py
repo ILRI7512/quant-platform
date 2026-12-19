@@ -1,9 +1,9 @@
 """Bounded historical pagination and idempotent accumulation.
 
-The pagination loop is deliberately boring: a fixed page span, an explicit
-maximum page count, one bar of overlap between pages, and key-based dedupe.
-An empty page advances the cursor; it never terminates the whole range, because
-a weekend inside a requested month is not the end of history.
+Each request has a fixed maximum span and page count. Pages overlap by
+one bar when possible. Short pages cover the window continuously, and
+key-based deduplication removes overlap. An empty page advances the cursor
+because a weekend inside a requested month does not end the history.
 """
 
 from __future__ import annotations
@@ -122,10 +122,13 @@ def collect_range(
                 )
         if page_end >= end_ms:
             break
-        # One bar of overlap is deliberate: the next page starts at the last
-        # aligned bar of the previous page, and key dedupe removes it.
-        aligned_tail = floor_to_timeframe(page_end, timeframe)
-        next_cursor = max(cursor + duration, aligned_tail)
+        if page_span_ms <= duration:
+            # Advancing a full bar can skip an open on a shorter page.
+            # MT5 requires start < end even for a lone inclusive endpoint.
+            next_cursor = min(page_end + 1, end_ms - 1)
+        else:
+            # Re-read the last aligned bar when possible and dedupe by key.
+            next_cursor = max(cursor + duration, floor_to_timeframe(page_end, timeframe))
         if next_cursor <= cursor:
             raise DataError(
                 DataErrorCode.PAGINATION_NO_PROGRESS,

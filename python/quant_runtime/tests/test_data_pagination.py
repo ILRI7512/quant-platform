@@ -48,6 +48,23 @@ class FakePages:
 
 
 class TestPaginationShape:
+    def test_hour_pages_inside_h4_do_not_skip_opens_or_send_a_zero_length_tail(self) -> None:
+        opens = [BASE + 4 * HOUR, BASE + 8 * HOUR]
+        client = FakePages(opens)
+        fetch = collect_range(
+            client, timeframe="H4", start_ms=BASE + HOUR, end_ms=opens[-1], page_span_ms=HOUR
+        )
+        assert [bar.timestamp for bar in fetch.bars] == opens
+        assert all(BASE + HOUR <= a < b <= opens[-1] and b - a < HOUR for a, b in client.calls)
+
+    def test_single_bar_pages_include_the_closed_end_with_a_valid_final_request(self) -> None:
+        client = FakePages([BASE, BASE + HOUR])
+        fetch = collect_range(
+            client, timeframe="H1", start_ms=BASE, end_ms=BASE + HOUR, page_span_ms=HOUR
+        )
+        assert len(fetch.bars) == 2
+        assert all(BASE <= a < b <= BASE + HOUR and b - a < HOUR for a, b in client.calls)
+
     def test_single_page(self) -> None:
         client = FakePages([BASE, BASE + HOUR])
         fetch = collect_range(

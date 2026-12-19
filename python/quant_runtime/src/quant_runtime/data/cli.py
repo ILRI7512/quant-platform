@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import NoReturn, Sequence
 
 from quant_runtime.broker.mt5 import Mt5Client
-from quant_runtime.data.backfill import classify_empty, collect_range, now_ms
+from quant_runtime.data.backfill import DEFAULT_PAGE_SPAN_MS, classify_empty, collect_range, now_ms
 from quant_runtime.data.calendar import load_calendar, unavailable_calendar
 from quant_runtime.data.contract import (
     SOURCE,
@@ -68,7 +68,7 @@ from quant_runtime.data.store_maintenance import (
     recover_lock,
     recover_store,
 )
-from quant_runtime.data.timeframes import TIMEFRAME_ORDER, timeframe_ms
+from quant_runtime.data.timeframes import DAY_MS, TIMEFRAME_ORDER, timeframe_ms
 
 
 def _print_payload(payload: object, as_json: bool) -> None:
@@ -97,6 +97,40 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
         default=30.0,
         help="hard per-child timeout in seconds (default: %(default)s)",
     )
+
+
+def _add_fetch_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--page-span-days", type=int, help="maximum days per MT5 page (default: 7)")
+    parser.add_argument(
+        "--page-span-hours", type=int,
+        help="positive hours per MT5 page, mutually exclusive with --page-span-days",
+    )
+    # Before hours were added, every prefix from --p to --page-span- meant days.
+    prefix = "--page-span-"
+    parser.add_argument(
+        *(prefix[:n] for n in range(3, len(prefix) + 1)),
+        dest="page_span_days", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--no-range-probe", action="store_true",
+        help="skip extra history boundary queries on an empty result, including during dry-run",
+    )
+
+
+def _page_span_ms(args: argparse.Namespace) -> int:
+    if args.page_span_hours is not None:
+        if args.page_span_days is not None:
+            raise DataError(
+                DataErrorCode.INVALID_ARGUMENT, "choose either --page-span-days or --page-span-hours"
+            )
+        span = args.page_span_hours * 3_600_000
+    elif args.page_span_days is not None:
+        span = args.page_span_days * DAY_MS
+    else:
+        return DEFAULT_PAGE_SPAN_MS
+    if span <= 0:
+        raise DataError(DataErrorCode.INVALID_ARGUMENT, "page span must be positive")
+    return span
 
 
 class _DataArgumentParser(argparse.ArgumentParser):
@@ -128,9 +162,7 @@ def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
     backfill.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
     backfill.add_argument("--from", dest="from_text", required=True, help="UTC ISO start")
     backfill.add_argument("--to", dest="to_text", required=True, help="UTC ISO end")
-    backfill.add_argument(
-        "--page-span-days", type=int, default=7, help="maximum days per MT5 page"
-    )
+    _add_fetch_options(backfill)
     backfill.add_argument(
         "--store",
         action="store_true",
@@ -145,9 +177,7 @@ def _parser(*, data_errors: bool = False) -> argparse.ArgumentParser:
     update.add_argument("--timeframe", required=True, choices=TIMEFRAME_ORDER)
     update.add_argument("--from", dest="from_text", default=None, help="UTC ISO start override")
     update.add_argument("--to", dest="to_text", default=None, help="UTC ISO end (default: now)")
-    update.add_argument(
-        "--page-span-days", type=int, default=7, help="maximum days per MT5 page"
-    )
+    _add_fetch_options(update)
     update.add_argument(
         "--dry-run", action="store_true",
         help="fetch from MT5 and plan without writing staging or Store data",
@@ -417,7 +447,7 @@ def _classify(
 ) -> str:
     oldest_ms: int | None = None
     latest_ms: int | None = None
-    if getattr(fetch, "empty", False):
+    if not args.no_range_probe and getattr(fetch, "empty", False):
         # Bounds turn "empty" into an honest history/source diagnosis. This is a
         # read-only extra probe and only runs for an empty range.
         try:
@@ -478,15 +508,14 @@ def _selection_payload(selection: StagingSelection) -> dict[str, object]:
 def _backfill(args: argparse.Namespace) -> int:
     start = parse_utc_ms(args.from_text)
     end = parse_utc_ms(args.to_text)
-    if args.page_span_days <= 0:
-        raise DataError(DataErrorCode.INVALID_ARGUMENT, "page span must be positive")
+    page_span_ms = _page_span_ms(args)
     client = _client(args)
     fetch = collect_range(
         client,
         timeframe=args.timeframe,
         start_ms=start,
         end_ms=end,
-        page_span_ms=args.page_span_days * 86_400_000,
+        page_span_ms=page_span_ms,
     )
     path = _stage(args, fetch.bars, start, end)
     store_import = None
@@ -518,6 +547,7 @@ def _backfill(args: argparse.Namespace) -> int:
 
 
 def _update(args: argparse.Namespace) -> int:
+    page_span_ms = _page_span_ms(args)
     end = now_ms() if args.to_text is None else parse_utc_ms(args.to_text)
     paths = StorePaths(
         root=args.root,
@@ -569,7 +599,7 @@ def _update(args: argparse.Namespace) -> int:
         timeframe=args.timeframe,
         start_ms=start,
         end_ms=end,
-        page_span_ms=args.page_span_days * 86_400_000,
+        page_span_ms=page_span_ms,
     )
     reconciled = merge_bars(previous_bars, fetch.bars)
     if args.dry_run:
