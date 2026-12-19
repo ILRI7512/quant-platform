@@ -1,3 +1,6 @@
+import { Forecast, QuickView } from "./Forecast";
+import { BacktestPanel } from "./BacktestPanel";
+import { availableStudy, type Study } from "./study";
 import { Button, Input, Select } from "./Controls";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -8,6 +11,7 @@ import { Gold, Icon, type SymbolName } from "./Icons";
 import { Plot, Spark } from "./Plot";
 import "../styles.css";
 import "./research.css";
+import "./study.css";
 
 function Tool({icon, label, onClick, active, disabled}:{
   icon:SymbolName; label:string; onClick:()=>void; active?:boolean; disabled?:boolean;
@@ -71,7 +75,15 @@ function Workspace({data:source,openFile,restore}:{data:Snapshot;openFile:()=>vo
     return {...source,from,to,series};
   },[source,from,to]);
   const {series}=data;
-  const [frame,setFrame] = useState<Frame>("M1");
+  const [view,setView]=useState<"market"|"forecast"|"backtest">("market");
+  const [horizon,selectHorizon]=useState(5);
+  const study=availableStudy(packagedStudy,source.sha256,source.kind==="demo");
+  const selected=study?.series.find(s=>s.horizon===horizon);
+  function visit(target: typeof view) {
+    play(false); expand(false); onHover(undefined); setView(target);
+  }
+  const [chartFrame,setFrame] = useState<Frame>("M1");
+  const frame=view==="market"?chartFrame:"M1";
   const [time,setTime] = useState(data.kind==="demo" ? from+Math.floor((to-from)*.61/MINUTE)*MINUTE : to);
   const [playing,play] = useState(false);
   const [speed,setSpeed] = useState(1);
@@ -129,7 +141,7 @@ function Workspace({data:source,openFile,restore}:{data:Snapshot;openFile:()=>vo
     const handle=(e:KeyboardEvent)=>{
       if(panel || e.ctrlKey || e.metaKey || e.altKey) return;
       if(e.key==="Escape"){expand(false);return;}
-      if((e.target as HTMLElement)?.closest("input, select") || (e.code==="Space" && (e.target as HTMLElement)?.closest("button"))) return;
+      if((e.target as HTMLElement)?.closest("input, select") || (e.code==="Space" && (e.target as HTMLElement)?.closest("button,summary"))) return;
       if(e.code==="Space") toggle();
       else if(e.key==="ArrowRight") seek(time+MINUTE);
       else if(e.key==="ArrowLeft") seek(time-MINUTE);
@@ -140,7 +152,7 @@ function Workspace({data:source,openFile,restore}:{data:Snapshot;openFile:()=>vo
     return ()=>window.removeEventListener("keydown",handle);
   });
 
-  return <main className={"qp"+(expanded?" focus":"")}>
+  return <main className={"qp view-"+view+(expanded?" focus":"")}>
     <header className="top">
       <div className="wordmark">
         <svg width="31" height="31" viewBox="0 0 32 32" aria-hidden="true">
@@ -148,7 +160,10 @@ function Workspace({data:source,openFile,restore}:{data:Snapshot;openFile:()=>vo
           <path fill="currentColor" d="m11 17 5-5 15 16h-8z"/>
         </svg>Quant Platform
       </div>
-      <nav><span className="active"><Icon name="chart"/>行情回放</span>
+      <nav aria-label="工作台">
+        {([["market","chart","行情回放"],["forecast","line","预测研究"],["backtest","layers","历史回测"]] as const).map(([key,icon,name])=>
+          <Button key={key} className={view===key?"active":""} aria-pressed={view===key}
+            onClick={()=>visit(key)}><Icon name={icon}/>{name}</Button>)}
         <Button onClick={()=>show("quality")}><Icon name="db"/>数据检查</Button></nav>
       <div className="top-actions">
         <span className="offline"><i/>离线模式</span>
@@ -162,16 +177,18 @@ function Workspace({data:source,openFile,restore}:{data:Snapshot;openFile:()=>vo
         <div className="symbol"><h1>XAUUSDm</h1><span>黄金 / 美元</span></div>
         <span className="badge">{data.kind==="demo"?"合成样本":"离线快照"}</span>
         <div className="quote">
+          {view!=="market" && <small>M1 收盘</small>}
           {last ? <><strong>{price(last.close)}</strong>
             <span className={tone(last)} title={frame+" 最近收盘相对开盘的变动"}>{signed(last.close-last.open)} · {change(last)}</span></> : <strong>—</strong>}
           {stale && <small className="warn">最近一根缺失</small>}
         </div>
+        {view==="market" && study && <QuickView study={study} time={time} open={()=>visit("forecast")}/>}
         <div className="mode">
           <span className={history?"":"gold"}><Icon name="time"/>{history?"完整历史":playing?"正在回放":"回放已暂停"}</span>
           <Button className="outline" onClick={()=>seek(history?from:to)}>{history?"回到起点":"查看完整历史"}<Icon name="right" size={14}/></Button>
         </div>
       </section>
-      <div className="canvas-row">
+      {view==="market" ? <div className="canvas-row">
         <section className="chart panel">
           <div className="toolbar">
             <div className="frames">{FRAMES.map(f=><Button key={f} onClick={()=>switchFrame(f)} aria-pressed={frame===f}>{f}</Button>)}</div>
@@ -220,7 +237,16 @@ function Workspace({data:source,openFile,restore}:{data:Snapshot;openFile:()=>vo
             <Button className="origin" disabled={!last} onClick={()=>show("source",last)}><Icon name="cross" size={16}/>定位最新 K 线来源</Button>
           </section>
         </aside>
-      </div>
+      </div> : !study || !selected ?
+        <section className="panel gated">
+          <Icon name="shield" size={34}/><h2>当前文件仅供行情回放</h2>
+          <p>预测与回测绑定内置合成样本的完整摘要，不会套用在其他文件上。</p>
+          <Button className="primary" onClick={restore}>重新打开内置样本</Button>
+        </section> :
+        view==="forecast" ? <Forecast study={study} time={time} from={from} to={to} seek={seek}
+          selected={selected} select={selectHorizon}/> :
+        <BacktestPanel study={study} time={time} from={from} selected={selected} select={selectHorizon}
+          reveal={()=>{windowBounds([source.from,source.to]);seek(source.to,source.from,source.to);}}/>}
       <section className="panel player" aria-label="历史回放控制">
         <div className="player-controls">
           <Tool icon="reset" label="回到起点" onClick={()=>seek(from)}/>
@@ -242,7 +268,7 @@ function Workspace({data:source,openFile,restore}:{data:Snapshot;openFile:()=>vo
           <Icon name="calendar" size={18}/><span data-testid="time">{formatUTC(time)}</span><small>UTC</small><Icon name="down" size={14}/>
         </Button>
       </section>
-      <footer><span>仅展示已收盘 K 线 · 时间为 UTC</span><span>滚轮缩放 · 拖动平移 · 点击 K 线查看来源</span><span>Quant Platform · V0.1</span></footer>
+      <footer><span>仅展示已收盘 K 线 · 时间为 UTC</span><span>{view==="market"?"滚轮缩放 · 拖动平移 · 点击 K 线查看来源":"离线实验 · 无交易功能"}</span><span>Quant Platform · V0.2</span></footer>
     </div>
 
     {panel==="time" && <TimePicker data={source} min={from} max={to} now={time}
@@ -272,11 +298,13 @@ function Workspace({data:source,openFile,restore}:{data:Snapshot;openFile:()=>vo
       <h3>历史回放</h3><p>点击时间可精确定位到 UTC 分钟。播放速度 1× 表示每秒前进一个行情分钟。高周期只在收盘后出现。</p>
       <h3>图表操作</h3><p>滚轮缩放，拖动查看更早的行情。点击 K 线查看原始行号。金色虚线标记时间缺口。涨跌按本根收盘与开盘比较。</p>
       <h3>键盘</h3><p>图表区域使用空格播放或暂停，左右方向键步进一分钟，Esc 退出专注模式。</p>
+      <h3>预测与回测</h3><p>在预测研究中，点击期限切换评估，选择“回放至到期”比较同一时点的预测和实际值。历史回测仅向完整内置样本开放，导出含假设和逐笔明细。</p>
       <h3>离线快照</h3><p>仅打开由本地导出器生成的 XAUUSDm JSON 文件。内置样本为合成行情，仅用于验证操作和程序逻辑。</p>
     </Modal>}
   </main>;
 }
 
+const packagedStudy: Study=JSON.parse(document.getElementById("study")!.textContent!);
 const sample=document.getElementById("sample")!.textContent!;
 function ResearchApp() {
   const file=useRef<HTMLInputElement>(null);

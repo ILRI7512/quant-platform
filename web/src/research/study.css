@@ -1,0 +1,125 @@
+/* Research views share the market clock and the slate platform shell. */
+.qp {--muted-pane: #191f27; --glow:#f4c66b0e; --warm-edge:#f4c66b69}
+.qp .top nav button.active {border-radius:0; border-bottom:0.125rem solid var(--gold)}
+.qp .top nav button.active:hover {border-bottom-color:var(--gold)}
+.qp .forecast-quick {gap:1rem;font-size:0.75rem;color:var(--dim);border:0.0625rem solid var(--edge);padding:0.5rem 0.875rem;margin-left:auto;background:var(--surface)}
+.qp .forecast-quick b {margin-left:0.375rem;font:600 0.8125rem var(--num);color:var(--gold)}
+.qp .forecast-quick svg:first-child {color:var(--gold)}
+.qp .desk {display:flex;flex-direction:column}
+.qp .instrument {order:-3}
+.qp .research-space {display:grid;gap:0.875rem}
+.qp .study-line,.qp .prob,.qp .outcome,.qp .quantiles,.qp .pager,.qp .pnl-legend,.qp .pnl {display:flex;align-items:center;justify-content:space-between;gap:0.75rem}
+.qp .study-line {flex-wrap:wrap}
+.qp .study-line h2 {font-size:1.1875rem;line-height:1.5;margin:0;font-weight:600}
+.qp .study-line h2 small {margin-left:0.625rem;font-weight:400;font-size:0.8125rem}
+.qp .horizons {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1rem}
+.qp .horizon {min-width:0;position:relative;padding:0.9375rem 1.25rem 0.75rem}
+.qp .horizon .horizon-pick {width:100%;min-height:1.5625rem;justify-content:space-between;padding:0;font-size:1rem}
+.qp .horizon-pick::after {content:"";position:absolute;inset:0;border-radius:0.75rem}
+.qp .horizon-pick:hover::after {box-shadow:inset 0 0 0 0.0625rem var(--warm-edge)}
+.qp .horizon.chosen,.qp .bt-choice.chosen {border-color:var(--warm-edge);background:linear-gradient(125deg,var(--glow),transparent 90%),var(--surface)}
+.qp .chosen strong:first-child {color:var(--gold)}
+.qp .prob {align-items:end;margin-top:0.9375rem}
+.qp .prob b {font-size:1.9375rem;font-weight:600;line-height:1.1;margin-right:0.5rem}
+.qp .prob span {margin-left:0.4375rem;font:0.875rem var(--num)}
+.qp .meter {height:0.3125rem;background:var(--edge);position:relative;margin:0.75rem 0 0.9375rem;border-radius:0.375rem}
+.qp .meter span {display:block;border-radius:0.375rem;height:100%;background:var(--gold)}
+.qp .meter:after {content:"";position:absolute;left:50%;top:-0.125rem;width:0.0625rem;height:0.5625rem;background:var(--text)}
+.qp .quantiles span {font:0.875rem var(--num);display:flex;align-items:center;gap:0.375rem}
+.qp .outcome {font-size:0.8125rem;margin-top:0.75rem;border-top:0.0625rem solid var(--edge);padding-top:0.4375rem;min-height:2.5rem}
+.qp .outcome button {position:relative}
+.qp .method {display:block;margin-top:0.1875rem}
+.qp .study-grid {display:grid;grid-template-columns:1fr 1.06fr;gap:1rem;min-width:0}
+.qp .research-space table {width:100%;border-spacing:0;line-height:1.5;font-size:0.8125rem}
+.qp .research-space th,.qp .research-space td {text-align:right;padding:0.5rem 1rem;border-bottom:0.0625rem solid var(--edge);font-weight:400}
+.qp .research-space th {font-size:0.75rem;color:var(--dim);background:var(--muted-pane)}
+.qp .research-space th:first-child,.qp .research-space td:first-child {text-align:left}
+.qp .research-space td:not(:first-child),.qp .predictions td button {font-family:var(--num)}
+.qp .predictions td button {min-height:0}
+.qp .research-space tr:last-child td {border-bottom:0}
+.qp .research-space .notes,.qp .research-space details,.qp .study-line small,.qp .gated p {font-size:0.8125rem;line-height:1.7;color:var(--dim)}
+.qp .research-space details,.qp .research-space .notes {padding:0.625rem 1rem}
+.qp .research-space .notice {margin:0}
+.qp .research-space p {line-height:1.75}
+.qp .research-space .scores details {border-top:0.0625rem solid var(--edge)}
+.qp .research-space .study-line .frames {flex-wrap:wrap}
+.qp .view-note {max-width:40rem}
+.qp .gated {text-align:center;padding:3.75rem 1.25rem;display:flex;flex-direction:column;align-items:center}
+.qp .gated svg {color:var(--gold)}
+.qp .gated h2 {margin:0.875rem 0 0;font-size:1.25rem}
+.qp .gated p {margin:0.5rem 0 1.375rem}
+.qp .gated button {padding:0.5625rem 1.25rem}
+.qp .bt-choice {display:grid;text-align:left;grid-template-columns:1fr auto;justify-items:start;align-items:center;gap:0.25rem;padding:1rem 1.25rem;background:var(--surface);border:0.0625rem solid var(--edge);border-radius:0.75rem}
+.qp .bt-choice strong {font-size:1rem}
+.qp .bt-choice b {font-size:1.375rem;font-weight:600;grid-row:span 2}
+.qp .bt-choice:hover:not(:disabled) {border-color:var(--warm-edge)}
+.qp .pnl {padding:0.5rem 1.25rem 0 1rem}
+.qp .pnl-legend {font:0.8125rem var(--num);padding:1.125rem 1rem 0;flex-wrap:wrap}
+.qp .pnl svg {flex:1;min-width:0;height:10.875rem}
+.qp .pnl polyline {fill:none;stroke-width:2;vector-effect:non-scaling-stroke;stroke-linejoin:round}
+.qp .pnl-axis {height:10rem;display:flex;flex-direction:column;justify-content:space-between;color:var(--dim);font:0.75rem var(--num)}
+.qp .pager {justify-content:center;padding:0.5rem}
+.qp .ledger {overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--border) transparent}
+.qp .ledger table {white-space:nowrap}
+.qp .ledger .pager,.qp .ledger .qp-heading {position:sticky;left:0}
+.qp.view-forecast .player,.qp.view-backtest .player {order:-1;margin:0 0 1rem}
+.qp.view-forecast footer,.qp.view-backtest footer {margin-top:0.375rem}
+@media(min-width:60.0625rem) {
+  .qp.view-forecast .instrument,.qp.view-backtest .instrument {min-height:4.75rem}
+  .qp.view-forecast .player,.qp.view-backtest .player {min-height:4.375rem;padding-top:0.625rem;padding-bottom:0.625rem}
+}
+@media(max-width:80rem) {
+  .qp .forecast-quick {gap:0.625rem;padding:0.375rem 0.625rem}
+  .qp .forecast-quick + .mode span {display:none}
+  .qp .quantiles span {flex-direction:column;align-items:start}
+  .qp .horizon {padding:0.75rem 1rem}
+  .qp .top {gap:1.5rem}
+  .qp nav {gap:0.875rem}
+}
+@media(max-width:70rem) {
+  .qp .forecast-quick {display:none}
+  .qp .top nav {gap:0.75rem}
+  .qp .prob div {display:grid;gap:0.25rem}
+  .qp .prob span {margin-left:0}
+  .qp .research-space th,.qp .research-space td {padding:0.5rem 0.6875rem}
+}
+@media(max-width:60rem) {
+  .qp .top {padding:0 0.875rem;gap:1rem}
+  .qp .top .offline,.qp .top nav button svg {display:none}
+  .qp .top-actions {gap:0.625rem}
+  .qp .study-grid {grid-template-columns:minmax(0,1fr)}
+  .qp .bt-choice {display:flex;flex-direction:column;align-items:start}
+  .qp .horizons {gap:0.5625rem}
+  .qp .quantiles span {font-size:0.75rem}
+  .qp .horizon-pick small {font-size:0.6875rem}
+  .qp .horizon .horizon-pick {font-size:0.875rem}
+  .qp .horizon {padding:0.6875rem}
+}
+@media(max-width:47.5rem) {
+  .qp .top {height:auto;flex-wrap:wrap;row-gap:0;padding:0.5rem 0.75rem 0;column-gap:0}
+  .qp .top nav {order:3;display:flex;height:2.625rem;width:100%;gap:0.25rem;justify-content:space-between}
+  .qp .top nav button {font-size:0.8125rem;font-weight:500}
+  .qp .horizons {grid-template-columns:1fr}
+  .qp .horizon {padding:0.6875rem 1rem}
+  .qp .horizon-pick::after {border-radius:0.625rem}
+  .qp .quantiles span {flex-direction:row}
+  .qp .prob {margin-top:0.4375rem}
+  .qp .prob div {display:flex;align-items:baseline}
+  .qp .prob b {font-size:1.4375rem}
+  .qp .meter {margin:0.5rem 0 0.625rem}
+  .qp .outcome {margin-top:0.5rem;padding-top:0;min-height:2.0625rem}
+  .qp .method {margin:0;font-size:0.6875rem}
+  .qp .bt-choice {display:grid;align-items:center;padding:0.625rem 0.9375rem}
+  .qp .research-space {grid-template-columns:minmax(0,1fr)}
+  .qp .study-line h2 {font-size:1rem}
+  .qp .study-line h2 small {display:block;margin:0;font-size:0.6875rem}
+  .qp .research-space th,.qp .research-space td {padding:0.375rem;font-size:0.6875rem}
+  .qp .predictions td button {font-size:0.6875rem}
+  .qp .research-space .qp-heading {padding:0 0.625rem}
+  .qp .research-space .qp-heading strong {font-size:0.8125rem}
+  .qp .pnl-legend {font-size:0.6875rem}
+  .qp .top-actions {gap:0.375rem}
+  .qp .study-line .frames button {font-size:0.75rem;min-width:0;padding:0.3125rem}
+  .qp .study-line {gap:0.375rem}
+  .qp .study-line .outline {padding:0.375rem 0.5rem}
+}
