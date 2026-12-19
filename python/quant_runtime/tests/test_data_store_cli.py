@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from quant_runtime.data import cli
@@ -59,15 +61,23 @@ def test_import_then_status_then_verify(tmp_path: Path, capsys) -> None:
 
 def test_repeat_import_via_cli_is_unchanged(tmp_path: Path, capsys) -> None:
     staging = stage(tmp_path, bars(3))
-    assert cli.main(["import", *base_args(tmp_path), "--staging", str(staging)]) == 0
-    capsys.readouterr()
+    code, first = run(capsys, "import", *base_args(tmp_path), "--staging", str(staging))
+    assert code == 0
+    before = paths(tmp_path).manifest_path.read_bytes()
     code, payload = run(
         capsys, "import", *base_args(tmp_path), "--staging", str(staging)
     )
     assert code == 0
     assert payload["import"]["status"] == "unchanged"
     assert payload["import"]["inserted"] == 0
+    assert payload["import"]["revisions"] == 0
     assert payload["import"]["manifest_revision_after"] == 1
+    assert paths(tmp_path).manifest_path.read_bytes() == before
+    code, verified = run(capsys, "verify", *base_args(tmp_path))
+    assert code == 0
+    assert verified["orphans"] == []
+    expected_hash = first["import"]["affected_months"][0]["content_hash"]
+    assert verified["files"][0]["content_hash"] == expected_hash
 
 
 def test_verify_single_file(tmp_path: Path, capsys) -> None:
@@ -75,13 +85,27 @@ def test_verify_single_file(tmp_path: Path, capsys) -> None:
     cli.main(["import", *base_args(tmp_path), "--staging", str(staging)])
     capsys.readouterr()
     target = tmp_path / "market/exness-mt5/XAUUSDm/M1/v1/2026/2026-01.g0001.parquet"
-    code, payload = run(
-        capsys, "verify", "--root", str(tmp_path), "--json", "--file", str(target)
-    )
+    standalone = tmp_path / "standalone"
+    standalone.mkdir()
+    copy = standalone / target.name
+    copy.write_bytes(target.read_bytes())
+    args = ("verify", "--root", str(standalone), "--json", "--file", str(copy))
+    code, payload = run(capsys, *args)
     assert code == 0
     assert payload["status"] == "verified"
     assert payload["rows"] == 2
     assert payload["month"] == "2026-01"
+
+    table = pq.read_table(copy)
+    index = table.schema.get_field_index("logical_hash")
+    hashes = table.column(index).to_pylist()
+    hashes[0] = bytes(32)
+    field = table.schema.field(index)
+    pq.write_table(table.set_column(index, field, pa.array(hashes, type=field.type)), copy)
+    code, payload = run(capsys, *args)
+    assert code == 6
+    assert payload["error"]["code"] == "file_integrity"
+    assert "logical_hash" in payload["error"]["message"]
 
 
 def test_import_dry_run_writes_nothing(tmp_path: Path, capsys) -> None:

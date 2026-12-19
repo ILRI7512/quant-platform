@@ -202,6 +202,7 @@ class TestBackfill:
         body = payload(result)
         assert body["status"] == "ok"
         assert body["bars"] == 6
+        assert body["store_import"] is None
         staged = Path(body["staging"])
         assert staged.is_file()
         lines = staged.read_text(encoding="utf-8").splitlines()
@@ -314,6 +315,9 @@ class TestUpdate:
     ) -> None:
         self._backfill(tmp_path, {"rates": rows(4)})
         body = self._update(tmp_path, {"rates": rows(4)})
+        assert body["authoritative"] is False
+        assert body["store_import"] is None
+        assert not (tmp_path / self.ROOT / "market").exists()
         assert body["fetched_bars"] == 2
         assert body["bars"] == 4
         assert body["unchanged"] == 2
@@ -441,6 +445,37 @@ class TestStoreCli:
         assert manifest["rows_total"] == 4
         assert manifest["generation"] == 2
 
+    def test_increment_then_repeat_writes_only_staging(self, tmp_path: Path) -> None:
+        self._backfill_store(tmp_path, {"rates": rows(3, last_close=2003.5)})
+        scenario = {"rates": rows(4)}
+        first = self._update(tmp_path, scenario)
+        assert first.returncode == 0, first.stderr
+        committed = payload(first)["store_import"]
+        assert committed["inserted"] == 1
+        assert committed["revisions"] == 1
+
+        def snapshot():
+            return {
+                p: (p.stat().st_mtime_ns, p.read_bytes())
+                for p in self._dataset(tmp_path).rglob("*") if p.is_file()
+            }
+
+        before = snapshot()
+        second = self._update(tmp_path, scenario)
+        assert second.returncode == 0, second.stderr
+        body = payload(second)
+        assert body["authoritative"] is True
+        assert body["fetched_bars"] == 2
+        assert body["wrote"] is True
+        assert Path(body["staging"]).is_file()
+        unchanged = body["store_import"]
+        assert unchanged["status"] == "unchanged"
+        assert unchanged["inserted"] == unchanged["revisions"] == 0
+        assert unchanged["affected_months"] == []
+        assert unchanged["manifest_revision_before"] == committed["manifest_revision_after"]
+        assert unchanged["manifest_revision_after"] == committed["manifest_revision_after"]
+        assert snapshot() == before
+
     def test_update_dry_run_does_not_write_staging_or_generation(self, tmp_path: Path) -> None:
         self._backfill_store(tmp_path, {"rates": rows(4)})
         before = {p for p in (tmp_path / self.ROOT).rglob("*") if p.is_file()}
@@ -448,6 +483,9 @@ class TestStoreCli:
         assert result.returncode == 0, result.stderr
         body = payload(result)
         assert body["wrote"] is False
+        assert body["authoritative"] is True
+        assert body["fetched_bars"] == 2
+        assert body["store_import"] is None
         assert body["staging"] is None
         after = {p for p in (tmp_path / self.ROOT).rglob("*") if p.is_file()}
         assert before == after

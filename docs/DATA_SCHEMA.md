@@ -276,6 +276,42 @@ quant-data verify --file <file.parquet> --month 2026-01
 2 argument, 3 MT5/terminal, 4 data/schema, 5 timeout, 6 manifest/file/hash,
 7 lock conflict.
 
+#### Inspect committed bars (M4-A2-4)
+
+```powershell
+quant-data inspect --root $root --timeframe M1 --from 2026-01-31T23:59:00Z --to 2026-02-01T00:01:00Z --limit 2 --json
+```
+
+`inspect` reads one selected timeframe (M1, M5, M15, H1 or H4). The root
+defaults to `QUANT_DATA_ROOT` or `data`. It validates that timeframe's
+manifest, **all** committed months and referenced revisions before returning
+any rows, even when a bound excludes a corrupt month. It uses that one
+validated snapshot without taking a write lock, scanning other timeframes,
+fetching from a terminal, publishing reports or modifying files. Limit and
+time bounds constrain output only. Use an isolated approved sample if access
+to the full selected dataset has not been authorized.
+
+Both bounds are optional. Use ISO timestamps with an explicit UTC offset
+and whole milliseconds. The open-time interval is `[from,to)` with
+`from < to` when both are given. One positive integer `--limit` defaults to
+100. Rows are in ascending open-time order. This filter can include a bar
+whose **close** is later than the cutoff. Check close times separately
+before using the result as evidence for a completed interval.
+
+The result contains `ok`, `dataset`, `manifest_revision`, `requested_range`
+(normalized UTC, epoch milliseconds, boundary and null for absent bounds),
+`limit`, `count`, `truncated` and `rows`. Each item holds a v1 `bar` and
+`locator`. For example, `{"path":"v1/2026/2026-02.g0001.parquet","row_index":0,"generation":1}`
+locates the first row of that file relative to the timeframe directory.
+The index counts from zero within the whole file, before filtering. Generation
+belongs to the monthly file. A later import can change the active generation.
+`count` is the number returned. `truncated` means at least one further row
+matched. A valid snapshot with no matches returns 0 with an empty array.
+Bad arguments exit 2, invalid bars exit 4, and a missing, empty or corrupt
+manifest or failed file verification exits 6. With `--json`, errors return
+`ok=false` and `error` on stdout without partial rows. `lock inspect` is a
+separate command for the writer lock.
+
 ### 3.1.2 Maintenance, recovery and incremental writes (M4-A2-2, implemented)
 
 `manifest.json` remains the only commit authority. Everything below is an
@@ -341,10 +377,22 @@ then fall back to an older complete nonempty file and move the next
 request start earlier. Without any eligible file, supply an explicit
 start for the first update. Selection still uses market time.
 
+By default `backfill` only writes staging and returns `store_import=null`.
 `backfill --store` keeps the original A1 staging flow and then explicitly imports
 that complete staging file through `import_staging_file(command="backfill")`.
 An empty batch is not imported and a partial staging file is refused by the same
 batch validation as `import`; staging remains independently inspectable.
+
+For acceptance, check the nested `store_import` result. Top-level counts
+describe the fetch or reconciliation. A non-empty repeated `update` can
+write staging (`wrote=true`) and briefly acquire a lock while leaving all
+committed data unchanged. Require `authoritative=true`, positive
+`fetched_bars`, `store_import.status=unchanged`, zero inserted rows and
+revisions, empty `affected_months`, equal manifest revisions and unchanged
+manifest, generation and revision bytes. A fetch with no bars exits 4.
+Neither an empty fetch nor a staging-only run proves an idempotent Store
+update. Even `update --dry-run` fetches from the terminal. Use isolated
+fixtures for offline tests.
 
 `audit/` and `quarantine/` are deliberately excluded from store scans and are
 never treated as authoritative data. Exit codes: 0 success, 2 argument or unsafe

@@ -1,6 +1,6 @@
 # M4-A2 技术决策与实施任务书
 
-**2026-12-15 状态更新**　A2-1、A2-2 及 A2-3.1 至 3.3 已合入 main。A2-3 分期工程结论已接受，整体验收仍保留。已批准第一批只读规则对齐及确定性口径修订。A2-4 尚未启动。
+**2026-12-19 状态更新**　截至 `main@342fdff` 的 A2-3 工程交付及 11 项规则必要性裁决已获批准。现阶段采用独立报告和当前快照核对，取消强制 manifest 月级质量回写，不建派生索引。真实日历、早期分钟完整性及未满足的整体验收条件继续保留。A2-4 仅批准第一阶段离线工程，见[验收对照](M4-A2-4_OFFLINE.md)。
 
 本文保留原始设计基线及未获修订的目标。已批准的确定性口径见 §8.6、§11 与 §12 第 9 项。其他设计差异见[阶段验收报告](M4-A2-3_ACCEPTANCE_REPORT.md)。第一批实际边界见[只读规则对齐报告](M4-A2-3_READONLY_ALIGNMENT_REPORT.md)和[数据契约](DATA_SCHEMA.md)。A2-1 和 A2-2 的交付记录仍见附录 D、E。
 
@@ -24,7 +24,7 @@
 | 质量状态 | `PASS / PASS_WITH_WARNINGS / INCOMPLETE / INVALID / UNKNOWN`，启发式休市不得伪装成已校验日历 |
 | A1-D09 | 识别并保留证据，标记 `early_history_daily_like` 与 `minute_completeness=UNKNOWN`；不删除、不合成、不用 M1 聚合冒充高周期权威数据 |
 | A2 拆分 | A2-1 存储与 Manifest；A2-2 恢复、并发与 CLI 写路径；A2-3 质量与多周期；A2-4 真实验收、文档与互操作 |
-| 实施建议 | **批准进入 A2-1**；A2-2～A2-4 分阶段授权，不在本轮自动启动 |
+| 当前授权 | A2-4 离线工程及隔离测试。真实终端取数、真实数据验收另行批准 |
 
 ---
 
@@ -148,7 +148,7 @@ staging 的性质：**可检查的中间产物，不是权威存储**。它没�
 **风险**
 
 - 大文件写入内存峰值；通过按月、按 row group、一次性写一个 month 控制。
-- Windows 上读者持有 manifest 时 `os.replace` 可能失败；用 generation 文件 + 重试 + 明确 `StoreBusy` 处理，旧 manifest 保持有效。
+- Windows 上读者持有 manifest 时 `os.replace` 可能失败。替换失败报 `store_io`，旧清单保持有效，不自动重试。
 
 ### 2.2 方案 B：Rust + arrow-rs / parquet
 
@@ -197,9 +197,9 @@ A2-4 增加一个 **dev-only、只读** 的 Rust 集成测试或示例：用 `pa
 | L0 MT5 原始读取 | 子进程内存/numpy | 终端返回的原始 rates；规范化前 | 一次调用 | 否，不落盘 |
 | L1 NDJSON staging | `data/staging/...` | 可检查的规范化批次、离线导入输入、审计 | 保留，可重放/覆盖同范围 | 否 |
 | L2 Parquet | `data/market/...` | 权威 Bar 数据，按月 generation | 长期；旧 generation 保留 | **是** |
-| L3 Manifest | 每个 symbol+timeframe 一个 `manifest.json` | 提交记录、当前 generation 指针、质量摘要、revision 引用 | 每次提交原子替换 | **是（提交记录）** |
+| L3 Manifest | 每个 symbol+timeframe 一个 `manifest.json` | 提交记录、当前 generation 指针、质量占位、revision 引用 | 每次提交原子替换 | **是（提交记录）** |
 | L4 Revision 文件 | `.../revisions/<txn>.json` | 旧值/新值、changed fields、证据 | 不可变，长期保留 | 审计权威（不参与行情读取） |
-| L5 质量报告 | 按需生成，`report --output` 可写 | 派生质量结论 | 可重建 | 否（派生） |
+| L5 质量报告 | 按需生成，`quality report --persist` 显式发布 | 派生质量结论 | 旧记录只读 | 否（派生） |
 
 ### 3.2 禁止
 
@@ -440,7 +440,7 @@ data/
    - 计算文件 SHA256；
    - `os.replace` 到最终 generation 路径（不覆盖旧 generation）。
 5. 若有 revision：写 `revisions/<txn_id>.json.tmp.<pid>`，fsync，rename；计算 SHA256。
-6. 构造新 manifest（内存中）：更新受影响月 entry、追加 `revision_files` 引用、bump `manifest_revision`、更新 `last_committed_at`/totals/quality 摘要。
+6. 构造新 manifest，更新受影响月、修订引用、清单版本、提交时间与汇总。保留现有质量占位字段，不写入报告结论。
 7. 写 `manifest.json.tmp.<pid>`，fsync，close，`os.replace` 到 `manifest.json`。
 8. 释放锁。
 
@@ -458,26 +458,20 @@ data/
 | 5 rename 后、7 前 | 旧 manifest + 新 generation + revision orphan | 报 orphan；旧数据可读 | 否（revision 未提交） |
 | 7 写 manifest tmp 中 | 旧 manifest + 全部新文件 | 旧数据可读；orphan 报告 | 否 |
 | 7 rename 后 | 新 manifest + 全部新文件 | 新数据可读；完整 | 否（提交成功） |
-| 锁持有者崩溃 | 锁文件残留 | 写入拒绝；`recover --force-unlock` 需人工确认 | 否 |
+| 锁持有者崩溃 | 锁文件残留 | 写入拒绝，`lock inspect` 后按令牌和最小年龄执行 `lock recover` | 否 |
 
 ### 6.6 并发
 
 - **单写者**：每个 `symbol+timeframe` 一个锁文件 `.../M1/.write.lock`。第二个写者 `StoreLocked` 退出 7。
 - 不同 timeframe 可并行写；它们有独立 manifest 和锁。
 - 读者不加锁：manifest 原子替换 + generation 不删除，读者要么读旧 manifest+旧文件，要么读新 manifest+新文件；不会读到半个文件。
-- 读者打开 manifest 失败（极小窗口/文件被占用）重试一次；仍失败报 `MANIFEST_BUSY`，不猜测。
-- 锁内容不写主机名/用户名；只写 pid、started_at、tool version。陈旧锁不自动抢占；`--force-unlock` 必须人工确认没有 writer。
-- `verify` / `status` / `report` / `inspect` 不获取写锁，不创建目录，不写 manifest。
+- 读取清单字节失败报 `manifest_invalid`，无自动重试。只读校验不能保证返回时清单仍是最新版本。
+- 锁含 pid、host、started_at、tool 和 token。陈旧锁不自动抢占，恢复需核实同机 PID 已不存在、锁龄和确认令牌。共享材料应脱敏。
+- `verify`、`status`、默认 `quality report` 和 `inspect` 不获取写锁，不创建目录，不写 manifest。
 
 ### 6.7 恢复
 
-`recover` 是显式写命令，支持 `--dry-run`：
-
-- 扫描 `*.tmp.*`：默认只报告；`--remove-temp` 删除。
-- 扫描未引用的 `*.g*.parquet`：默认报告；`--quarantine-orphans` 移到 `_orphans/<timestamp>/`（不删除）；`--remove-orphans` 仅在文件通过完整校验且用户明确时删除。
-- 扫描未引用的 revision 文件：报告；`--quarantine-orphans` 一并隔离。
-- manifest 缺失/损坏：`--rebuild-manifest` 才重建。它只接受**完整校验通过**的 generation；按月份选最高有效 generation；写新 manifest 并在 `repair` 记录中写明来源与丢失的 revision 历史。若最高有效 generation 低于当前引用（文件损坏），必须再加 `--allow-rollback`，并记录 `rollback` 事件；否则拒绝。
-- 不自动删除任何通过校验的 Parquet；不自动把 orphan 当权威数据。
+`recover` 默认预检，`--report` 可写报告，只有 `--apply --confirm` 执行恢复。有效清单下隔离未提交的临时文件、generation 和修订到 `quarantine/`，保留已引用文件。缺失或损坏清单的限制见 §7.5。清理、恢复陈旧锁与恢复数据是独立操作。
 
 ---
 
@@ -537,13 +531,13 @@ data/
         "bars": 10080
       },
       "quality": {
-        "status": "PASS_WITH_WARNINGS",
+        "status": "UNKNOWN",
         "errors": 0,
-        "warnings": 2,
-        "gaps": 2,
+        "warnings": 0,
+        "gaps": 0,
         "unexplained_gaps": 0,
         "minute_completeness": "unknown",
-        "flags": ["early_history_daily_like"]
+        "flags": []
       }
     }
   ],
@@ -589,15 +583,17 @@ data/
 1. 解析 manifest，检查 schema/版本/字段。
 2. 对每个月：文件存在、SHA256、文件 footer schema、rows、升序、唯一键、first/last、footer `content_hash`。
 3. 月份之间：无重叠、无重复 key、时间顺序一致。
-4. revision 文件：存在、SHA、entries 哈希链、key 对应月份。
+4. 核验修订文件存在性、SHA、引用 ID、条目数、各条旧新行的逻辑哈希及键对应月份。未校验跨修订的哈希链。
 5. 不引用未列出的 `.g*.parquet`；发现 orphan 报告，不自动采用。
-6. 任一失败退出 6；全部通过退出 0。
+6. 完整性失败通常退出 6，无效 Bar 可退出 4。通过退出 0，仍需检查孤立项。
 
-`verify --repair-manifest`：仅在 manifest 缺失/损坏时使用；扫描通过完整校验的 generation，选每月最高有效 generation，重建 manifest 并记录 `repair`；若需要降低 generation，必须 `--allow-rollback`。它不修复 Parquet 文件，不删除数据。
+原设想的 `verify --repair-manifest` 与按最高 generation 重建未实施。使用现有 `recover` 预检，正式清单有效时仅隔离未提交文件。正式清单缺失或损坏时须存在唯一合格的临时清单才可考虑晋升，执行另需 `--apply --confirm`。详见[恢复契约](DATA_SCHEMA.md#312-maintenance-recovery-and-incremental-writes-m4-a2-2-implemented)。
 
 ---
 
 ## 8. 数据质量体系
+
+§8.1–8.5 保留初始规则设计供追溯。实际实现和后续取舍分别见[数据契约](DATA_SCHEMA.md)和[工程收口裁决](M4-A2-4_OFFLINE.md)。跳价阈值、额外缺口分类等未实施项不参与当前评级。
 
 ### 8.1 基础校验（写入前 + verify）
 
@@ -668,17 +664,15 @@ data/
 
 A2 的处理：
 
-1. **检测**（不修改数据）：
-   - 对每个 TF，取观测最早起的前 N 根（默认 20）；
-   - 若连续 K 根（默认 5）`timestamp` 间隔恰为 86,400,000 ms，且 OHLC/tick_volume 完全相同；
-   - 且至少 3 个 TF 同时满足，首根时间相同/相邻一天；
-   - 标记区间 `early_history_daily_like`。
-2. **记录**：quality report 写入每个 TF 的 first/last/count、相同字段、step_ms、样本 key；manifest 月 quality `flags` 含 `early_history_daily_like`，`minute_completeness="unknown"`。
-3. **状态**：该月最多 `PASS_WITH_WARNINGS`；若用户请求“分钟级完整”结论，返回 `UNKNOWN`，不得 PASS。
+1. **检测**　五周期联合诊断在各周期最早 20 根中查找连续 5 根、开盘间隔恰为 86,400,000 毫秒的窗口。比较相同 UTC 开盘点上各周期的 OHLC 和 tick 量。组内首根最多相差一天，组间重叠不能拼成五周期共同命中。参与至少三周期共同窗口的周期可见风险标记。
+2. **记录**　由独立 `quality early-history --all-timeframes` 输出各周期输入、样本、间隔和共同窗口。五周期共同命中为 `MATCH`，部分风险单列。普通区间报告独立生成，清单不回写。
+3. **状态**　联合诊断的分钟完整性始终为 `UNKNOWN`。普通区间评级即使通过也不证明分钟完整。
 4. **禁止**：删除、截断、合成、用 M1 聚合补高周期、把 `oldest known` 当完整证明。
 5. **A3 扩展**：用真实交易日历、更多历史窗口和多周期一致性做最终判定；A2 只做检测和证据保留。
 
 ### 8.5 质量状态与使用限制
+
+以下保留原设计的研究使用目标。当前区间评级以[实际契约](DATA_SCHEMA.md)为准，可能同时出现 `PASS` 和 `minute_completeness=UNKNOWN`。不能按下表从单个评级自动推断研究准入。
 
 优先级：`INVALID > INCOMPLETE > UNKNOWN > PASS_WITH_WARNINGS > PASS`。
 
@@ -699,7 +693,7 @@ A2 的处理：
 - `report_hash` 对移除该字段后的整份外层记录求哈希，包含创建时间。按文件逐份校验，不要求跨时钟相等。历史 v1 保留原 ID 和字节。
 - 方案 A 保持只读绑定。报告为独立派生文件，权威清单不引用报告，不回写月摘要。仅 `quality report --persist` 显式发布。
 
-原设计的 `--output`、`--fail-on-incomplete` 及 `INVALID` 退出 4 仍待单独裁定。当前 `quality report` 生成成功即退出 0，脚本必须检查 JSON 中的质量结论。
+本阶段取消任意路径 `--output` 扩展，延期严格退出模式。当前 `quality report` 生成成功即退出 0，脚本必须检查 JSON 中的质量结论。
 
 ---
 
@@ -726,41 +720,37 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 | --- | --- | --- | --- | --- | --- |
 | `doctor` | 只读 | 终端/symbol | 连接、版本、maxbars、范围探测 | 否 | 0/3/5 |
 | `ranges` | 只读 | symbol/TF | latest/oldest/status | 否 | 0/3/4 |
-| `status` | 只读 | root/symbol/TF | manifest 状态、月份、rows、first/last、quality、lock/orphan | 否 | 0/6 |
-| `backfill` | 写 | TF/from/to | 拉取 + staging + store 导入 | 是 | 0/2/3/4/5/6/7 |
+| `status` | 只读 | root/symbol/TF | 数据集状态，带 `--quality --report-id` 时核对绑定 | 否 | 0/2/4/6 |
+| `backfill` | 写 | TF/from/to | 拉取到 staging，显式 `--store` 导入 | 是 | 0/2/3/4/5/6/7 |
 | `import` | 写 | staging 文件 | 离线导入权威 store | 是 | 0/2/4/6/7 |
 | `update` | 写 | TF/可选 from/to | 从 manifest last bar 增量更新 | 是 | 0/2/3/4/5/6/7 |
-| `verify` | 只读（默认） | root/TF/--all-generations/--file | 完整性/质量 | 默认否；`--repair-manifest` 写 manifest | 0/4/6 |
+| `verify` | 只读 | TF 或 `--file`，绑定用 TF 和 `--quality --report-id` | 当前引用、独立文件或指定报告绑定 | 否 | 0/2/4/6 |
 | `inspect` | 只读 | TF/from/to/limit | 行、来源文件、locator | 否 | 0/2/4/6 |
-| `report` | 只读 | TF/from/to | 质量 JSON/表；`--output` 写派生文件 | 仅 `--output` | 0/4 |
-| `recover` | 写 | root/TF/flags | temp/orphan/manifest 修复计划与执行 | 是 | 0/2/6/7 |
+| `quality report` | 默认只读 | TF/from/to | 区间质量 JSON | 发布用 `--persist` | 出报告即 0，另查质量五态 |
+| `quality early-history` | 只读 | 显式 root 和 `--all-timeframes` | 五周期独立诊断 | 否 | 完成即 0，另查风险和证据 |
+| `recover` | 默认预检 | root/TF/flags | 隔离或临时清单晋升计划 | 报告或确认执行 | 0/2/6/7 |
 
 说明：
 
-- `backfill` 保留 A1 的 staging 行为；默认同时导入 store（A2 目标）。`--staging-only` 保留旧行为，便于对照/回滚。
-- `import` 是唯一离线写入口：读 staging、校验、merge、写 Parquet；测试可用它避免 MT5。
-- `update` **不再**从 staging 选上一状态；它读 manifest 的 last bar，回退一个 Bar 重叠，拉取到 now/指定 to，再走同一 import 核心。没有 manifest 时明确报错“先 backfill”，不隐式创建。
+- 兼容 A1。默认 `backfill` 只暂存，非空批次用 `--store` 并检查 `store_import`。离线从 staging 导入使用 `import`。
+- 有清单时 `update` 默认从末根开盘前一个周期重叠取数。无清单时按显式起点或合格暂存文件取数，仅暂存。验收须检查 `authoritative` 和 `store_import`，顶层 `wrote` 可能只表示暂存写入。
 - `verify --file <path>` 独立校验单个 Parquet（footer schema、rows、sort、unique、content_hash、logical_hash），不需要 manifest；满足“Parquet 文件可独立校验”。
-- `verify --all-generations` 校验历史 generation；默认只校验 manifest 当前引用。
-- `inspect` 的 locator 输出相对路径 + row index + generation，便于定位 revision 证据。
-- 不增加 `gaps` 独立命令；缺口在 `report` / `status` 中输出，避免重复实现。
+- `verify` 校验当前引用。没有 `--all-generations` 或 `--repair-manifest` 入口。
+- `inspect` 先校验一个周期全部已提交月份及修订，再按开盘时间 `[from,to)` 返回最多 `--limit` 行（默认 100）。定位信息含相对周期目录的路径、文件内零基行号和月文件 generation。详见[查询契约](DATA_SCHEMA.md#inspect-committed-bars-m4-a2-4)。
+- 缺口证据由 `quality report` 提供，不另建 `gaps` 命令。
 - 不增加 `replay`；确定性 replay 属于 A3（需要完整 CLI 与真实数据验收）。
 - 不增加任何 `--trade`/`--live`/`--order` 参数，连 stub 都没有。
 
 ### 10.2 公共参数与输出
 
-- `--root` 默认 `data`；`--symbol XAUUSDm`；`--timeframe`；`--from`/`--to` ISO8601 带 UTC offset；`--json`；`--log-level`。
-- `--dry-run`：写命令执行全部校验、打印计划（月份、generation、inserted/revisions、目标文件），不获取/不写盘；不创建 root、不建锁。
-- 人类输出短表；`--json` 稳定机器 JSON 到 stdout；错误到 stderr，JSON 模式含 `error.code`。
-- 退出码：0 成功/通过/带 warning；2 参数/配置；3 MT5/终端/symbol/API；4 数据/schema/质量 INVALID；5 超时；6 完整性/manifest/hash；7 锁冲突。
-- 只读命令不创建 data root、不建锁、不写 manifest、不写 report（除显式 `--output`）。
+- `--root` 通常默认 `QUANT_DATA_ROOT` 或 `data`。五周期联合诊断要求显式根目录。时间界限须带 UTC 偏移，具体参数见各命令帮助。
+- `import --dry-run` 离线预检。**`update --dry-run` 仍访问终端取数**，不写 staging 或 Store，不能用于未授权的离线验收。
+- 使用完整选项和 `--json`。读取命令退出码、错误、实际检查数量及对应质量字段。绑定 `MATCH` 仅说明输入匹配，联合诊断 `MATCH` 提示可疑日线样。
 
 ### 10.3 写命令的共同规则
 
-- 先校验参数/root/锁；再读 manifest；再决定写哪些月。
-- 所有写命令都受 `symbol+timeframe` 锁保护；`--dry-run` 除外。
-- 写命令失败不留下“部分权威数据”；按 §6.4 旧 manifest 保持有效。
-- 输出必须列出：affected_months、generations、inserted、unchanged、revisions、manifest_revision_before/after、orphans（如有）。
+- 导入前校验 staging，正式提交在单周期写锁下重读清单并验证已提交文件，按 §6.4 最后替换清单。
+- 检查导入结果中的 `affected_months`、`inserted`、`unchanged`、`revisions`、`manifest_revision_before/after`。用 `verify` 独立核查文件和孤立项。
 
 ---
 
@@ -810,9 +800,9 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 
 **范围**
 
-- `recover`、`status`、`verify --repair-manifest`、`backfill`/`update` 写路径。
+- `recover`、`status`、只读 `verify`、`backfill`/`update` 写路径。
 - 多月份事务、orphan 扫描/隔离、陈旧锁、读者/写者并发。
-- `update` 从 manifest last bar 增量；`backfill --staging-only` 保持旧行为。
+- 有清单时 `update` 从末根重叠取数，`backfill` 默认保持旧暂存行为。
 
 **代码边界**
 
@@ -823,11 +813,11 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 **测试**
 
 - 模拟写进程在 generation/revision/manifest 各阶段退出；旧 store 可读。
-- `recover --remove-temp`、`--quarantine-orphans`、`--rebuild-manifest`。
+- `recover` 预检、确认后隔离和唯一合格临时清单的晋升边界。
 - 两个写者并发：一个成功，一个退出 7。
 - 读者在写者提交前后读取：只看到完整旧/新状态。
 - 多月份 backfill 中途失败：旧 manifest 不变，无部分月提交。
-- `update` 无 manifest 明确报错；有 manifest 时只取一 Bar 重叠。
+- `update` 无清单时验证暂存回退和缺少起点时的报错，有清单且未指定起点时验证从末根前一个周期取数。
 
 **验收**
 
@@ -844,8 +834,8 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 **范围**
 
 - 新增 `quality.py`：基础校验、缺口分类、跨周期、A1-D09 detector、状态机、报告确定性。
-- `report`、`verify --quality`、`status` 质量摘要。
-- manifest 月 quality 摘要（status/errors/warnings/gaps/unexplained/flags/minute_completeness）。
+- `quality report` 独立报告、`verify --quality` 和 `status --quality` 当前快照核对。
+- 已取消本阶段强制 manifest 月级质量回写。保留兼容占位，不建设派生索引。
 
 **代码边界**
 
@@ -867,7 +857,7 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 
 - 所有状态都有 fixture；没有“所有间隔都是缺失”的误报。
 - A1-D09 真实早期窗口（A2-4）可标记；本阶段用 fixture 验收。
-- 原 CLI 退出策略仍待单独裁定。现行命令按[数据契约](DATA_SCHEMA.md)分别验证参数、文件完整性、绑定和质量五态。
+- 保留现行退出策略，按[数据契约](DATA_SCHEMA.md)分别验证参数、文件完整性、绑定和质量五态。
 
 **停止条件**
 
@@ -877,7 +867,7 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 
 **范围**
 
-- 完整 CLI：status/import/backfill/update/verify/inspect/report/recover。
+- CLI 收尾沿用 §10，报告使用 `quality report`。
 - 真实一周跨月验收（五周期）+ 早期窗口 A1-D09 验收 + 重复回填/增量/verify/report。
 - CI 安装 pyarrow；性能/体积记录；文档；Rust 只读互操作测试（dev-only）。
 - 技术债登记。
@@ -892,7 +882,7 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 
 - §12 的 12 条全部通过。
 - 真实一周：五周期 rows/first/last、重复 backfill content_hash 相同、verify 通过、report 状态可解释。
-- 增量：连续两次 update，第二次无新 Bar 时 0 写/0 revision。
+- 增量验收连续两次 `update`。2026-12-19 已批准“0 写入”按权威数据零变更验收。第二次取得非空且内容未变的重叠样本时，须确认权威导入零新增、零修订、无受影响月份，清单版本及权威清单、行情和修订文件均不变。允许正常的暂存写入和临时锁活动。仅暂存或空返回不能作为通过证据。
 - 早期窗口：A1-D09 标记 + 证据 + 行数不丢。
 - Rust dev-only 读取 fixture 成功；或明确登记未做原因。
 - 性能：记录 M1 单月写入/verify 时间、文件大小、内存峰值；不设虚构上限。
@@ -937,9 +927,9 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 | --- | --- | --- |
 | pyarrow 安装体积/时间 | 开发/CI 变慢 | 可选 `data` extra；仅 data job 安装；固定版本 |
 | pyarrow 版本变化导致字节不同 | 误报文件损坏 | 逻辑 content_hash 独立于字节；manifest 记录 writer 版本；验收固定 26.0.1 |
-| Windows 读者占用 manifest，replace 失败 | 写失败 | generation 不覆盖；manifest 重试；`StoreBusy`；旧状态有效 |
+| Windows 读者占用 manifest，replace 失败 | 写失败 | 不覆盖旧 generation，报 `store_io`，旧清单继续有效 |
 | 掉电丢失最后一次 rename | 极端情况下回退到旧提交 | crash-consistent 语义；verify 发现 orphan；不出现半文件 |
-| 陈旧锁 | 写入阻塞 | 不自动抢占；`recover --force-unlock` 人工确认 |
+| 陈旧锁 | 写入阻塞 | 不自动抢占，`lock recover` 需核实持有者并确认令牌 |
 | orphan generation 占磁盘 | 磁盘增长 | `status`/`recover` 报告；隔离/显式删除；不自动删 |
 | 缺口启发式误判真实故障为休市 | 质量过乐观 | 全部标 `heuristic`；`unexplained` 保留；报告人工复核 |
 | A1-D09 被误当数据丢失 | 误删/误补 | 只标记 `UNKNOWN`；不删/不补；A3 再判 |
@@ -951,7 +941,7 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 ### 13.2 回滚
 
 - 代码回滚：A2 新增 store/quality/CLI 路径；回滚代码不影响 `data/` 已有文件；A1 staging/CLI 仍可用。
-- 数据回滚：旧 generation 保留；manifest `previous` + generation 文件可人工指回；`recover --allow-rollback` 仅用于 manifest 重建，不自动改数据。
+- 保留旧 generation 和 `previous` 引用供审计。现有恢复命令不提供任意代次回滚，也不会选择文件名中最高的 generation 作为权威数据。
 - 格式回滚：`v1/` 不原地迁移；未来 v2 可并存；删除 `v2/` 不影响 v1。
 - 不做破坏性迁移；不删除旧 Parquet；不覆盖 generation。
 
@@ -959,7 +949,7 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 
 - A2 只改 `python/quant_runtime/data`、`pyproject.toml`、测试、文档；不触碰 D33-A～F 的客户端恢复边界、WebSocket/journal/event bus、D30 的客户端 resync 设计。
 - 不修改 MT5 adapter 的只读 allowlist；不新增 account/order/trade 调用。
-- 不修改 Rust/proto/Web/engine-server；A2 是离线批量文件管线，不引入跨进程事件总线（D-04 仍留给 M4-B）。
+- 不修改 Rust 生产代码、proto、Web 或 engine-server。Rust 仅增加开发测试及其依赖。跨进程事件总线 D-04 仍留给 M4-B。
 - `data/` 已忽略；A2 不改变运行时网络/协议/客户端状态机。
 - D-30-A 仍由 M3_4 B-5 阻塞，与本任务无关；A2 不声称关闭 D-30。
 - M4-A1 已合并代码保持稳定；A2 只消费其 `Bar`/hash/merge/staging。
@@ -975,11 +965,11 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 | pyarrow | `==26.0.1` | Apache-2.0 | Parquet 读写、Arrow schema、zstd | cp313 win_amd64 wheel 28,989,592 bytes；无运行时依赖；Python >=3.11；安装约数十秒内（按机器） |
 | pytest 等 | 既有 | 既有 | 测试 | 无新增 |
 | MetaTrader5 | `==5.0.6231`（既有 optional） | 券商包 | 真实验收 | 仅 operator 安装；CI 不装 |
-| Rust `parquet`/arrow（dev-only，A2-4 可选） | 固定版本 | Apache-2.0/MIT | 只读互操作测试 | 仅测试编译；不进入生产二进制 |
+| Rust `parquet`（dev-only） | `=59.3.3` | Apache-2.0 | 只读互操作测试 | 仅启用 Zstd，不进入生产二进制 |
 
 - 不引入 SQLite/DuckDB/Kafka/Redis/消息总线/云服务。
 - pyarrow 作为 `data` extra，不强制所有 `quant-runtime` 用户安装；`quant-data` 在缺失时返回明确 `DATA_EXTRA_MISSING`（退出 2），不 ImportError 崩溃。
-- CI：Python job 改为 `pip install -e ".[test,data]"`；Rust/Web job 不变。
+- CI 的 `.[test]` 已含与 `data` 相同的 PyArrow 和 tzdata。现有工作区测试会收集 Rust 互操作测试，沿用现有工作流。
 
 ### 14.2 存储/运行成本估算
 
@@ -1041,8 +1031,8 @@ A1-D09 不是“修数据”，而是“不得把未证明的分钟级历史当�
 | `python/quant_runtime/tests/test_data_store_cli.py` | A2-2/4 | CLI 写路径/退出码/JSON |
 | `docs/DATA_SCHEMA.md` | A2-1 | §3 更新为本文 schema；说明与旧设计的差异 |
 | `docs/adr/0018-python-pyarrow-authoritative-store.md` | A2-1 | 记录唯一写入者决策 |
-| `.github/workflows/*.yml` | A2-4 | Python job 安装 `.[test,data]`（仅此改动） |
-| `crates/*/tests/parquet_read.rs`（dev-only，可选） | A2-4 | Rust 只读互操作证明 |
+| `.github/workflows/*.yml` | A2-4 | 现有 `.[test]` 已覆盖，无需重复安装 |
+| `crates/engine/tests/a2_parquet.rs` | A2-4 | Rust 只读互操作证明，仅测试依赖 |
 
 **不修改**：`broker/mt5.py`、D33/D30 文档、Web、proto、engine-server、worker-supervisor、Ruleset。
 
